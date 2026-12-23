@@ -50,6 +50,36 @@ class OverlayMap {
   /// Reads a little-endian unsigned integer ONLY if every byte in [va, va+width) is Constant.
   std::optional<uint64_t> read_const_uint(VA va, size_t width) const;
 
+  /// Cursor caching the most recent single-span Constant region for repeated `read_const_uint_cached`
+  /// lookups. Valid only while the `OverlayMap` is not modified.
+  struct ConstSpanCursor {
+    VA start = 0;
+    VA end_inclusive = 0;
+    const uint8_t* data = nullptr;
+    bool valid = false;
+  };
+
+  /// Reads a little-endian unsigned integer (1, 2, 4, or 8 bytes) ONLY if every byte in [va, va+width)
+  /// is Constant, using `cursor` to avoid repeated interval-map lookups inside the same Constant span.
+  inline std::optional<uint64_t> read_const_uint_cached(VA va, size_t width, ConstSpanCursor& cursor) const {
+    if (width != 1 && width != 2 && width != 4 && width != 8) {
+      return std::nullopt;
+    }
+    if (cursor.valid && va >= cursor.start && va <= cursor.end_inclusive && (cursor.end_inclusive - va) >= width - 1) {
+      const uint8_t* p = cursor.data + static_cast<size_t>(va - cursor.start);
+      uint64_t val = 0;
+      for (size_t i = 0; i < width; ++i) {
+        val |= static_cast<uint64_t>(p[i]) << (8 * i);
+      }
+      return val;
+    }
+    return read_const_uint_cached_slow(va, width, cursor);
+  }
+
+  /// True iff `[va, va+bytes)` (with 32-bit wraparound when `arch == Arch::X86`) intersects any
+  /// Constant span in this overlay.
+  bool has_any_constant_overlap(VA va, uint64_t bytes, Arch arch) const;
+
   /// True iff every byte in [va, va+size) is mapped and marked Constant.
   bool is_constant(VA va, size_t size) const;
 
@@ -84,6 +114,9 @@ class OverlayMap {
     size_t region_off = 0;
     MemoryMutability mutability = MemoryMutability::Mutable;
   };
+
+  std::optional<uint64_t> read_uint_impl(VA va, size_t width, bool require_const) const;
+  std::optional<uint64_t> read_const_uint_cached_slow(VA va, size_t width, ConstSpanCursor& cursor) const;
 
   std::vector<OverlayRegion> regions_;
   std::map<VA, FlatSpan> spans_;

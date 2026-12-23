@@ -631,3 +631,59 @@ def test_phase6_1_fast_watchpoints_wildcard_pattern_operands_and_batch_concolic(
     eq1 = proj.func(0x140001000).verify_by_emulation(inputs=[karyo.InputCase(args=[5, 0]), karyo.InputCase(args=[5, 1])])
     eq2 = proj.func(0x140001200).verify_by_emulation(inputs=[karyo.InputCase(args=[0, 5]), karyo.InputCase(args=[1, 5])])
     assert eq1.passed and eq2.passed
+
+
+def test_emulate_watch_read_ranges_project_and_function(tmp_path: Path) -> None:
+    """Verifies symmetric `watch_read_ranges` / `MemReadEvent` on `Project.emulate` and `Function.emulate`."""
+    code = (
+        b"\x8A\x08"  # mov cl, byte ptr [rax]
+        b"\x66\x8B\x10"  # mov dx, word ptr [rax]
+        b"\x44\x8B\x00"  # mov r8d, dword ptr [rax]
+        b"\x4C\x8B\x08"  # mov r9, qword ptr [rax]
+        b"\x48\x83\x00\x01"  # add qword ptr [rax], 1
+        b"\xC3"  # ret
+    )
+    proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code, tmp_path / "read_watch_ws")
+    ov = proj.overlay
+    ov.add_mutable(0x140003000, struct.pack("<Q", 0x8877665544332211) + b"\x00" * 0xFF8, label="rw_data")
+
+    emu = proj.emulate(
+        0x140001000,
+        regs={"rax": 0x140003000, "rbx": 0xDEADBEEF11223344},
+        overlay=ov,
+        record_trace=False,
+        watch_read_ranges=[(0x140003000, 8), (0x140003004, 8)],
+        watch_write_ranges=[(0x140003000, 8)],
+        capture_read_regs=True,
+    )
+    assert emu.halted_cleanly
+    assert len(emu.executed_pcs) == 0
+    assert len(emu.mem_reads) == 5
+    assert all(isinstance(r, karyo.MemReadEvent) for r in emu.mem_reads)
+    assert [(r.size, r.value) for r in emu.mem_reads] == [
+        (1, 0x11),
+        (2, 0x2211),
+        (4, 0x44332211),
+        (8, 0x8877665544332211),
+        (8, 0x8877665544332211),
+    ]
+    assert [r.pc for r in emu.mem_reads] == [0x140001000, 0x140001002, 0x140001005, 0x140001008, 0x14000100B]
+    assert all(r.addr == 0x140003000 for r in emu.mem_reads)
+    assert all(isinstance(r.step, int) for r in emu.mem_reads)
+    assert emu.mem_reads[0].regs["rbx"] == 0xDEADBEEF11223344
+    assert emu.mem_reads[4].regs["rip"] == 0x14000100B
+    assert len(emu.mem_writes) == 1
+    assert emu.mem_writes[0].value == 0x8877665544332212
+
+    fn_emu = proj.func(0x140001000).emulate(
+        regs={"rax": 0x140003000},
+        overlay=ov,
+        record_trace=False,
+        watch_read_ranges=[(0x140003000, 8)],
+        max_read_events=2,
+        capture_read_regs=False,
+    )
+    assert fn_emu.halted_cleanly
+    assert len(fn_emu.mem_reads) == 2
+    assert [(r.size, r.value) for r in fn_emu.mem_reads] == [(1, 0x11), (2, 0x2211)]
+    assert fn_emu.mem_reads[0].regs == {}

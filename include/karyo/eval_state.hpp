@@ -18,12 +18,20 @@ struct EvalCell {
   /// Known  = concrete byte `byte`.
   /// Part   = byte `index` (0..63) of `value` in ValueGraph.
   /// Opaque = explicitly invalidated/clobbered (MUST NOT fall back to base image bytes).
+  ///          `byte == 0` marks bulk-clobbered/invalidated cells (e.g. call out-param clobber
+  ///          windows, unnarrowed whole-stack wipes, opaque instructions, entry caller stack);
+  ///          `byte == 1` marks caller-written opaque cells (targeted scalar symbolic stores or
+  ///          join merges widening a caller-written byte).
   enum Kind : uint8_t { Unset = 0, Known = 1, Part = 2, Opaque = 3 };
 
   ValueId value = 0;
   uint8_t index = 0;
   uint8_t byte = 0;
   uint8_t kind = Unset;
+
+  static constexpr EvalCell bulk_opaque() { return EvalCell{0, 0, 0, Opaque}; }
+  static constexpr EvalCell written_opaque() { return EvalCell{0, 0, 1, Opaque}; }
+  constexpr bool is_caller_written() const { return kind == Known || kind == Part || (kind == Opaque && byte != 0); }
 
   bool operator==(const EvalCell&) const = default;
 };
@@ -77,6 +85,10 @@ class EvalState {
   /// Returns true iff any byte in `[at, at + size)` is non-`Unset`.
   bool has_written_mem(uint64_t at, uint32_t size) const;
 
+  /// Returns true iff any byte in `[at, at + size)` is caller-written (`Known`, `Part`, or
+  /// caller-written `Opaque` with `byte != 0`, excluding `Unset` and bulk-clobbered `Opaque`).
+  bool has_defined_mem(uint64_t at, uint32_t size) const;
+
   /// Reassembles `size` cells (`1 <= size <= kMaxValueBytes`) into a `ValueId`, or `std::nullopt` on `Unset`/`Opaque`.
   static std::optional<ValueId> value_of(ValueGraph& g, const EvalCell* cells, uint32_t size);
 
@@ -84,8 +96,11 @@ class EvalState {
   void forget_mem(uint64_t lo, uint64_t hi);
 
   /// Marks `[lo, hi)` memory cells as `Opaque` (reusing a shared static page for aligned 256-byte spans when
-  /// `mark_unset == true && log == nullptr`). When `mark_unset == false`, only marks populated non-`Unset` cells.
-  void mark_mem_opaque(uint64_t lo, uint64_t hi, bool mark_unset = true, std::vector<EvalChange>* log = nullptr);
+  /// `mark_unset == true && log == nullptr && !caller_written`). When `mark_unset == false`, only marks populated
+  /// non-`Unset` cells. When `caller_written == true`, marks cells as caller-written `Opaque` (`byte == 1`);
+  /// otherwise marks them as bulk-clobbered `Opaque` (`byte == 0`).
+  void mark_mem_opaque(uint64_t lo, uint64_t hi, bool mark_unset = true, std::vector<EvalChange>* log = nullptr,
+                       bool caller_written = false);
 
   /// Marks populated memory cells matching `pred(va)` as `Opaque` (preserves constant sections & arenas).
   void mark_mem_opaque_if(const std::function<bool(uint64_t)>& pred, std::vector<EvalChange>* log = nullptr);

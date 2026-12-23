@@ -24,6 +24,28 @@ bool constraints_equal(const ValueFacts::Constraints& a, const ValueFacts::Const
   return true;
 }
 
+uint64_t make_deterministic_synthetic_tag(uint64_t kind_tag, const WalkNodeKey& from_key, uint64_t edge_tag,
+                                          uint64_t extra1, uint64_t extra2) {
+  auto mix_u64 = [](uint64_t h, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+      h ^= (v & 0xFFULL);
+      h *= kFnv1aPrime;
+      v >>= 8;
+    }
+    return h;
+  };
+  uint64_t h = kFnv1aOffset;
+  h = mix_u64(h, kind_tag);
+  h = mix_u64(h, from_key.base.addr);
+  h = mix_u64(h, static_cast<uint64_t>(from_key.insn_idx));
+  h = mix_u64(h, static_cast<uint64_t>(from_key.op_idx));
+  h = mix_u64(h, from_key.decides_tag);
+  h = mix_u64(h, edge_tag);
+  h = mix_u64(h, extra1);
+  h = mix_u64(h, extra2);
+  return h;
+}
+
 }  // namespace
 
 void append_unique_constraints(ValueFacts::Constraints& dst, const ValueFacts::Constraints& extra) {
@@ -58,6 +80,9 @@ EvalWalk::EvalWalk(EvalWalkEnv& env)
     stack_base_val_ =
         alloc_unknown(env_.ptr_bits(), UnknownOrigin{UnknownOrigin::Kind::StackBase, 0, 0, 0, 0, env_.ptr_bytes(), 0});
     stack_derived_values_.insert(stack_base_val_);
+    caller_stack_base_val_ = alloc_unknown(
+        env_.ptr_bits(), UnknownOrigin{UnknownOrigin::Kind::CallerStackBase, 0, 0, 0, 0, env_.ptr_bytes(), 0});
+    stack_derived_values_.insert(caller_stack_base_val_);
   }
 }
 
@@ -130,7 +155,7 @@ void EvalWalk::seed_entry_state(EvalState& out_state, WalkPathMeta& out_meta) {
       out_meta.reg_stack_taint.erase(off + i);
 
     out_state.write_reg(graph_, off, sz, graph_.constant(val, sz * 8u));
-    const bool is_stk = opts.fresh_stack && sz == pb && is_stack_ptr && env_.is_local_stack_va(val);
+    const bool is_stk = opts.fresh_stack && sz == pb && is_stack_ptr && env_.is_stack_frame_va(val);
     if (is_stk) {
       out_meta.reg_stack_ptr[off] = sz;
       for (uint32_t i = 0; i < sz; ++i)
@@ -167,8 +192,9 @@ void EvalWalk::seed_entry_state(EvalState& out_state, WalkPathMeta& out_meta) {
     }
   }
 
-  const uint32_t fn_arg_count =
-      (env_.arch() == Arch::X86_64) ? 4u : ((opts.num_args == 0 && opts.symbolic_regs.empty()) ? 0u : 2u);
+  const uint32_t fn_arg_count = (env_.arch() == Arch::X86_64)
+                                    ? (opts.symbolic_regs.empty() ? std::min<uint32_t>(opts.num_args, 4u) : 4u)
+                                    : ((opts.num_args == 0 && opts.symbolic_regs.empty()) ? 0u : 2u);
 
   std::unordered_set<std::string> explicit_init_or_arg;
   for (const auto& [rname, _] : opts.initial_regs) {
@@ -286,6 +312,15 @@ void EvalWalk::seed_entry_state(EvalState& out_state, WalkPathMeta& out_meta) {
 // Worklist & graph management
 // ---------------------------------------------------------------------------
 
+uint64_t EvalWalk::alloc_deterministic_synthetic_tag(WalkNodeKey& key, uint64_t kind_tag, const WalkNodeKey& from_key,
+                                                     uint64_t edge_tag, uint64_t extra1, uint64_t extra2) const {
+  key.decides_tag = make_deterministic_synthetic_tag(kind_tag, from_key, edge_tag, extra1, extra2);
+  while (key.decides_tag == 0 || key_to_node_.contains(key)) {
+    key.decides_tag = (key.decides_tag ^ 1ULL) * kFnv1aPrime;
+  }
+  return key.decides_tag;
+}
+
 uint32_t EvalWalk::get_or_create_node(const WalkNodeKey& key, uint32_t topo_depth) {
   if (auto it = key_to_node_.find(key); it != key_to_node_.end()) {
     return it->second;
@@ -300,6 +335,7 @@ uint32_t EvalWalk::get_or_create_node(const WalkNodeKey& key, uint32_t topo_dept
   n.op_idx = key.op_idx;
   n.topo_depth = topo_depth;
   key_to_node_.emplace(key, id);
+  dirty_nodes_.insert(id);
   return id;
 }
 
@@ -415,6 +451,7 @@ void EvalWalk::cleanup_dropped_successor(uint32_t seed_id) {
     WalkNode& n = nodes_[nid];
     if (n.dead) continue;
     if (n.incoming.empty()) {
+      record_torn_down_expanded_site(n);
       n.dead = true;
       unqueue_node(nid);
       key_to_node_.erase(n.key);
@@ -436,13 +473,40 @@ void EvalWalk::cleanup_dropped_successor(uint32_t seed_id) {
         if (seen.insert(sid).second) q.push_back(sid);
       }
     } else if (!n.evaluated) {
+      dirty_nodes_.insert(nid);
       rebuild_node_entry_state(n);
     } else if (!n.is_loop_header) {
+      dirty_nodes_.insert(nid);
       sync_way_phi_domain(n);
       const uint32_t drop_revisit_lim = std::max<uint32_t>(env_.opts().budgets.max_node_revisits, 4u);
       if (n.revisit_count < drop_revisit_lim) {
         n.pending_rebuild = true;
         enqueue_ready(nid);
+      }
+    } else if (!n.has_seen_back_edge) {
+      dirty_nodes_.insert(nid);
+      const uint32_t lim = std::max<uint32_t>(env_.opts().budgets.max_node_revisits, 4u);
+      if (n.incoming.size() == 1 && n.revisit_count <= lim) {
+        n.is_loop_header = false;
+        n.pending_rebuild = true;
+        enqueue_ready(nid);
+      } else if (n.revisit_count < lim) {
+        n.pending_rebuild = true;
+        enqueue_ready(nid);
+      } else {
+        update_loop_header_phi_domains(n);
+      }
+    } else {
+      dirty_nodes_.insert(nid);
+      bool has_back_edge = false;
+      bool has_non_back_edge = false;
+      for (const WalkIncoming& inc : n.incoming) {
+        const bool is_back = inc.is_back_edge || inc.from_node == nid || can_reach(nid, inc.from_node, nodes_.size());
+        if (is_back) has_back_edge = true;
+        else has_non_back_edge = true;
+      }
+      if (has_non_back_edge && has_back_edge) {
+        update_loop_header_phi_domains(n);
       }
     }
   }
@@ -471,6 +535,7 @@ void EvalWalk::clear_outgoing_edges(uint32_t from_id) {
       // Recursively tear down orphaned synthetic child nodes (case transfers, mid-block forks, post-call tails)
       // so stale edges & site IDs never pollute live joins upon re-evaluation.
       if (!succ.dead && !succ.key.is_block_entry() && succ.incoming.empty() && succ_id != entry_node_id_) {
+        record_torn_down_expanded_site(succ);
         succ.dead = true;
         unqueue_node(succ_id);
         key_to_node_.erase(succ.key);
@@ -482,11 +547,17 @@ void EvalWalk::clear_outgoing_edges(uint32_t from_id) {
         succ.ret_sites.clear();
         clear_q.push_back(succ_id);
       } else if (!succ.dead && succ.key.is_block_entry() && succ_id != from_id) {
+        dirty_nodes_.insert(succ_id);
+        if (succ.incoming.empty()) {
+          record_torn_down_expanded_site(succ);
+        }
         if (cur_id == from_id) {
           reemit_prev_outgoing_.insert(succ_id);
         } else {
           deferred_dropped_succs_.insert(succ_id);
         }
+      } else if (!succ.dead && succ_id != from_id) {
+        dirty_nodes_.insert(succ_id);
       }
     }
   }
@@ -516,6 +587,153 @@ bool EvalWalk::can_reach(uint32_t src_id, uint32_t dst_id, size_t max_visit) con
         reach_gen_[nxt] = gen;
         reach_q_.push_back(nxt);
         ++visited;
+      }
+    }
+  }
+  return false;
+}
+
+bool EvalWalk::can_reach_nontrivial(uint32_t src_id, uint32_t dst_id, size_t max_visit) const {
+  const size_t n_nodes = nodes_.size();
+  if (src_id >= n_nodes || dst_id >= n_nodes || nodes_[src_id].dead) return false;
+  if (reach_gen_.size() < n_nodes) reach_gen_.resize(n_nodes, 0);
+  if (++reach_epoch_ == 0) {
+    std::fill(reach_gen_.begin(), reach_gen_.end(), 0);
+    reach_epoch_ = 1;
+  }
+  const uint32_t gen = reach_epoch_;
+  reach_q_.clear();
+  reach_gen_[src_id] = gen;
+  size_t visited = 0;
+  for (uint32_t nxt : nodes_[src_id].outgoing) {
+    if (nxt == dst_id) return true;
+    if (nxt < n_nodes && !nodes_[nxt].dead && reach_gen_[nxt] != gen) {
+      reach_gen_[nxt] = gen;
+      reach_q_.push_back(nxt);
+      ++visited;
+    }
+  }
+  size_t head = 0;
+  while (head < reach_q_.size() && visited <= max_visit) {
+    const uint32_t cur = reach_q_[head++];
+    for (uint32_t nxt : nodes_[cur].outgoing) {
+      if (nxt == dst_id) return true;
+      if (nxt < n_nodes && !nodes_[nxt].dead && reach_gen_[nxt] != gen) {
+        reach_gen_[nxt] = gen;
+        reach_q_.push_back(nxt);
+        ++visited;
+      }
+    }
+  }
+  return false;
+}
+
+bool EvalWalk::is_post_call_divergent_reentry(uint32_t cand_id, uint32_t from_id, const EvalState& st_cur,
+                                              const WalkPathMeta& meta_cur) const {
+  if (external_calls_ == 0 || cand_id == from_id) return false;
+  const size_t n_nodes = nodes_.size();
+  if (cand_id >= n_nodes || from_id >= n_nodes) return false;
+  const WalkNode& cn = nodes_[cand_id];
+  if (cn.dead || !cn.evaluated || nodes_[from_id].dead) return false;
+  if (reemit_prev_outgoing_.contains(cand_id) ||
+      (!nodes_[from_id].key.is_block_entry() && deferred_dropped_succs_.contains(cand_id))) {
+    return false;
+  }
+
+  // Only candidates that can reach `from_id` can form a cycle on merge.
+  if (!can_reach(cand_id, from_id, n_nodes)) return false;
+
+  // Mark every live node that can reach `cand_id` (`rev_reach_gen_ == rev_gen`). Any external
+  // call node outside this set lies strictly downstream of `cand_id`'s current SCC.
+  if (rev_reach_gen_.size() < n_nodes) rev_reach_gen_.resize(n_nodes, 0);
+  if (++rev_reach_epoch_ == 0) {
+    std::fill(rev_reach_gen_.begin(), rev_reach_gen_.end(), 0);
+    rev_reach_epoch_ = 1;
+  }
+  const uint32_t rev_gen = rev_reach_epoch_;
+  reach_q_.clear();
+  rev_reach_gen_[cand_id] = rev_gen;
+  reach_q_.push_back(cand_id);
+  for (size_t head = 0; head < reach_q_.size(); ++head) {
+    const uint32_t cur = reach_q_[head];
+    for (const WalkIncoming& inc : nodes_[cur].incoming) {
+      const uint32_t pred = inc.from_node;
+      if (pred < n_nodes && !nodes_[pred].dead && rev_reach_gen_[pred] != rev_gen) {
+        rev_reach_gen_[pred] = rev_gen;
+        reach_q_.push_back(pred);
+      }
+    }
+  }
+
+  const bool from_is_outside_call = nodes_[from_id].call.has_value() && rev_reach_gen_[from_id] != rev_gen;
+
+  // Collect the pre-call subgraph `reach_q_` reachable from `cand_id` without traversing any
+  // external-call node strictly outside `cand_id`'s SCC. If `from_id` is reached cleanly, a
+  // path exists that never crosses an outside-SCC external call.
+  if (reach_gen_.size() < n_nodes) reach_gen_.resize(n_nodes, 0);
+  if (++reach_epoch_ == 0) {
+    std::fill(reach_gen_.begin(), reach_gen_.end(), 0);
+    reach_epoch_ = 1;
+  }
+  const uint32_t gen = reach_epoch_;
+  reach_q_.clear();
+  reach_q_.push_back(cand_id);
+  reach_gen_[cand_id] = gen;
+  for (size_t head = 0; head < reach_q_.size(); ++head) {
+    const uint32_t cur = reach_q_[head];
+    for (uint32_t nxt : nodes_[cur].outgoing) {
+      if (nxt == from_id) {
+        if (!from_is_outside_call) return false;
+        continue;
+      }
+      if (nxt < n_nodes && !nodes_[nxt].dead && reach_gen_[nxt] != gen) {
+        if (nodes_[nxt].call.has_value() && rev_reach_gen_[nxt] != rev_gen) continue;
+        reach_gen_[nxt] = gen;
+        reach_q_.push_back(nxt);
+      }
+    }
+  }
+
+  // Every path from `cand_id` to `from_id` crosses an outside-SCC external call. Distinguish
+  // genuine guarded in-loop API calls from post-call re-entries into shared loops/helpers by
+  // checking divergence on key expressions, code-pointer registers, code-pointer memory slots
+  // read in the pre-call subgraph, or concrete control-flow dependencies of indirect-transfer
+  // or dispatcher nodes in the pre-call subgraph.
+  const auto& opts = env_.opts();
+  const uint32_t pb = env_.ptr_bytes();
+  if (!opts.node_key.key_exprs.empty()) {
+    EvalStateView pv(cn.entry_state, cn.entry_meta, env_.overlay(), env_.layout(), opts, env_.arenas(), cn.addr);
+    EvalStateView sv(st_cur, meta_cur, env_.overlay(), env_.layout(), opts, env_.arenas(), cn.addr);
+    for (const auto& ke : opts.node_key.key_exprs) {
+      if (!ke) continue;
+      auto pkv = pv.eval(*ke);
+      auto skv = sv.eval(*ke);
+      if (pkv.has_value() != skv.has_value() || (pkv && *pkv != *skv)) return true;
+    }
+  }
+  if (!agrees_on_code_ptr_regs(cn.entry_state, st_cur)) return true;
+
+  for (uint32_t u_id : reach_q_) {
+    const WalkNode& u = nodes_[u_id];
+    if (!u.evaluated || !u.key.is_block_entry()) continue;
+    const bool u_indirect_or_disp = env_.get_or_lift_block(u.addr).has_indirect_transfer ||
+                                    in_va_ranges(u.addr, opts.node_key.dispatcher_ranges) ||
+                                    (opts.node_key.vpc_expr && u.key.base.vpc == 0);
+    for (const auto& [mva, sz] : u.cf_deps.mems) {
+      const auto pv = env_.read_concrete_mem_u64(cn.entry_state, cn.entry_meta, mva, sz);
+      const auto cv = env_.read_concrete_mem_u64(st_cur, meta_cur, mva, sz);
+      if (sz == pb) {
+        const bool p_code = pv && env_.is_exec_code_va(*pv);
+        const bool c_code = cv && env_.is_exec_code_va(*cv);
+        if ((p_code || c_code) && pv != cv) return true;
+      }
+      if (u_indirect_or_disp && (pv.has_value() != cv.has_value() || (pv && *pv != *cv))) return true;
+    }
+    if (u_indirect_or_disp) {
+      for (const auto& [coff, sz] : u.cf_deps.regs) {
+        const auto pv = cn.entry_state.read_known_reg(coff, sz);
+        const auto cv = st_cur.read_known_reg(coff, sz);
+        if (pv.has_value() != cv.has_value() || (pv && *pv != *cv)) return true;
       }
     }
   }
@@ -601,6 +819,7 @@ void EvalWalk::drain_ready_queue() {
         n.term.kind = WalkTerminator::Kind::Unexplored;
         n.term.unexplored_va = n.addr;
         n.term.unexplored_reason = "max_nodes_cap";
+        dirty_nodes_.insert(nid);
       }
     }
   }
@@ -608,6 +827,7 @@ void EvalWalk::drain_ready_queue() {
   if (ready_queue_.empty()) {
     prune_unreachable_nodes();
   }
+  rebuild_torn_down_targets_.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -641,6 +861,7 @@ void EvalWalk::evaluate_node(uint32_t node_id) {
     WalkNode& n = nodes_[node_id];
     if (n.dead) return;
     if (n.incoming.empty() && node_id != entry_node_id_) return;
+    dirty_nodes_.insert(node_id);
     if (n.pending_rebuild) {
       n.pending_rebuild = false;
       ++n.revisit_count;
@@ -652,11 +873,9 @@ void EvalWalk::evaluate_node(uint32_t node_id) {
       }
       rebuild_node_entry_state(n);
       bool carried_dom_changed = false;
-      for (const auto& m : n.merges) {
-        auto bit = before_doms.find(m.phi_value);
-        if (bit == before_doms.end()) continue;
-        const auto* d = facts_.registered_values(m.phi_value);
-        if ((d != nullptr) != bit->second.has_value() || (d != nullptr && *d != *bit->second)) {
+      for (const auto& [phi_val, old_dom] : before_doms) {
+        const auto* d = facts_.registered_values(phi_val);
+        if ((d != nullptr) != old_dom.has_value() || (d != nullptr && *d != *old_dom)) {
           carried_dom_changed = true;
           break;
         }
@@ -713,6 +932,7 @@ void EvalWalk::evaluate_node(uint32_t node_id) {
       [this](ValueId v) { return expand_for_facts(v); },
       next_clobber_site_id_,
       stack_base_val_,
+      caller_stack_base_val_,
       node_id,
       node_addr,
       entry_known,
@@ -899,7 +1119,7 @@ uint32_t EvalWalk::create_unexplored_leaf(uint32_t from_id, uint32_t edge_tag, V
   uk.base.addr = addr;
   uk.base.vpc = vpc;
   uk.insn_idx = std::numeric_limits<size_t>::max();
-  uk.decides_tag = next_synthetic_tag_++;
+  alloc_deterministic_synthetic_tag(uk, /*kind_tag=*/4, nodes_[from_id].key, edge_tag, addr, vpc);
   const uint32_t uid = get_or_create_node(uk, nodes_[from_id].topo_depth + 1);
   WalkNode& un = nodes_[uid];
   un.evaluated = true;
@@ -929,7 +1149,7 @@ uint32_t EvalWalk::create_mid_block_node(uint32_t from_id, uint32_t edge_tag, VA
   mk.base.addr = block_addr;
   mk.insn_idx = arm.insn_idx;
   mk.op_idx = arm.op_idx;
-  mk.decides_tag = next_synthetic_tag_++;
+  alloc_deterministic_synthetic_tag(mk, /*kind_tag=*/1, nodes_[from_id].key, edge_tag, arm.insn_idx, arm.op_idx);
 
   const uint32_t mid_id = get_or_create_node(mk, nodes_[from_id].topo_depth + 1);
   WalkNode& mn = nodes_[mid_id];
@@ -968,7 +1188,7 @@ uint32_t EvalWalk::create_case_transfer_node(uint32_t from_id, uint32_t edge_tag
   ck.base = nodes_[from_id].key.base;
   ck.base.addr = site_pc;
   ck.insn_idx = std::numeric_limits<size_t>::max();
-  ck.decides_tag = next_synthetic_tag_++;
+  alloc_deterministic_synthetic_tag(ck, /*kind_tag=*/2, nodes_[from_id].key, edge_tag, site_pc, target_va);
 
   const uint32_t cid = get_or_create_node(ck, nodes_[from_id].topo_depth + 1);
   {
@@ -1037,7 +1257,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
   }
 
   WalkNodeKey tk;
-  tk.base = env_.make_node_key(st_cur, meta_cur, next_addr, next_vpc, next_rsp, 0);
+  tk.base = env_.make_node_key(st_cur, meta_cur, next_addr, next_vpc, next_rsp, 0, from_addr);
   tk.decides_tag = decides_tag;
 
   const bool in_disp_node =
@@ -1066,6 +1286,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
     joined.merge(graph_, s1_st, [](bool, uint64_t, uint32_t) -> ValueId { return 0; });
     WalkPathMeta jmeta = s0_meta;
     jmeta.writable_image_invalidated |= s1_meta.writable_image_invalidated;
+    jmeta.constant_memory_invalidated |= s1_meta.constant_memory_invalidated;
     return preserves_key_exprs(s0_st, s0_meta, joined, jmeta);
   };
 
@@ -1124,46 +1345,86 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
         if (!facts_.values(expand_for_facts(*prev_v), kMaxIndirectTargets, pptr).has_value()) return true;
       }
     }
-    return from_depth >= cn.topo_depth && can_reach(cand_id, from_id, nodes_.size());
+    if (can_reach(cand_id, from_id, nodes_.size())) {
+      if (from_depth >= cn.topo_depth || can_reach_nontrivial(cand_id, cand_id, nodes_.size())) {
+        return true;
+      }
+    }
+    return false;
   };
 
-  auto agrees_on_deps = [&](uint32_t cand_id) -> bool {
+  auto agrees_on_key_exprs = [&](uint32_t cand_id) -> bool {
+    if (!in_disp_node || opts.node_key.key_exprs.empty()) return true;
     const WalkNode& cn = nodes_[cand_id];
-    if (in_disp_node && !opts.node_key.key_exprs.empty()) {
-      EvalStateView pv(cn.entry_state, cn.entry_meta, env_.overlay(), env_.layout(), opts, env_.arenas(), next_addr);
-      EvalStateView sv(st_cur, meta_cur, env_.overlay(), env_.layout(), opts, env_.arenas(), next_addr);
-      for (const auto& ke : opts.node_key.key_exprs) {
-        if (!ke) continue;
-        auto pkv = pv.eval(*ke);
-        if (!pkv) continue;
-        auto skv = sv.eval(*ke);
-        if (!skv || *pkv != *skv) return false;
-      }
-    }
-    if (cn.key.base.split_id == 0 || !cn.evaluated) {
-      if (!opts.node_key.vpc_expr) {
-        return agrees_on_full_concrete_state(cn.entry_state, cn.entry_meta, st_cur, meta_cur);
-      }
-      if (!agrees_on_code_ptr_regs(cn.entry_state, st_cur)) return false;
-      if (!cn.evaluated) return true;
-    }
-    for (const auto& [coff, sz] : cn.cf_deps.regs) {
-      const auto pv = cn.entry_state.read_known_reg(coff, sz);
-      if (!pv) continue;
-      const auto cv = st_cur.read_known_reg(coff, sz);
-      if (!cv || *pv != *cv) return false;
-    }
-    for (const auto& [mva, sz] : cn.cf_deps.mems) {
-      const auto pv = env_.read_concrete_mem_u64(cn.entry_state, cn.entry_meta, mva, sz);
-      if (!pv) continue;
-      const auto cv = env_.read_concrete_mem_u64(st_cur, meta_cur, mva, sz);
-      if (!cv || *pv != *cv) return false;
+    EvalStateView pv(cn.entry_state, cn.entry_meta, env_.overlay(), env_.layout(), opts, env_.arenas(), next_addr);
+    EvalStateView sv(st_cur, meta_cur, env_.overlay(), env_.layout(), opts, env_.arenas(), next_addr);
+    for (const auto& ke : opts.node_key.key_exprs) {
+      if (!ke) continue;
+      auto pkv = pv.eval(*ke);
+      auto skv = sv.eval(*ke);
+      if (pkv.has_value() != skv.has_value() || (pkv && *pkv != *skv)) return false;
     }
     return true;
   };
 
+  auto agrees_on_deps = [&](uint32_t cand_id) -> bool {
+    const WalkNode& cn = nodes_[cand_id];
+    if (!agrees_on_key_exprs(cand_id)) return false;
+    if (!agrees_on_code_ptr_regs(cn.entry_state, st_cur)) return false;
+    if (cn.key.base.split_id == 0 || !cn.evaluated) {
+      if (!opts.node_key.vpc_expr) {
+        return agrees_on_full_concrete_state(cn.entry_state, cn.entry_meta, st_cur, meta_cur);
+      }
+      if (!cn.evaluated) return true;
+    }
+    for (const auto& [coff, sz] : cn.cf_deps.regs) {
+      const auto pv = cn.entry_state.read_known_reg(coff, sz);
+      const auto cv = st_cur.read_known_reg(coff, sz);
+      if (pv.has_value() != cv.has_value() || (pv && *pv != *cv)) return false;
+    }
+    for (const auto& [mva, sz] : cn.cf_deps.mems) {
+      const auto pv = env_.read_concrete_mem_u64(cn.entry_state, cn.entry_meta, mva, sz);
+      const auto cv = env_.read_concrete_mem_u64(st_cur, meta_cur, mva, sz);
+      if (pv.has_value() != cv.has_value() || (pv && *pv != *cv)) return false;
+    }
+    return true;
+  };
+
+  // Back-edges returning to an already-widened loop header inside its own loop (without crossing
+  // a divergent post-call boundary) may carry concrete non-code-pointer values for `cf_deps` slots
+  // that the header has already widened to symbolic, without forcing spurious header splits.
+  auto is_compatible_loop_header_backedge = [&](uint32_t cand_id) -> bool {
+    const WalkNode& cn = nodes_[cand_id];
+    if (!cn.is_loop_header || !cn.evaluated) return false;
+    if (!can_reach(cand_id, from_id, nodes_.size())) return false;
+    if (!agrees_on_key_exprs(cand_id)) return false;
+    if (!agrees_on_code_ptr_regs(cn.entry_state, st_cur)) return false;
+    for (const auto& [coff, sz] : cn.cf_deps.regs) {
+      const auto pv = cn.entry_state.read_known_reg(coff, sz);
+      const auto cv = st_cur.read_known_reg(coff, sz);
+      if (pv) {
+        if (!cv || *pv != *cv) return false;
+      } else if (sz == pb && cv && env_.is_exec_code_va(*cv)) {
+        return false;
+      }
+    }
+    for (const auto& [mva, sz] : cn.cf_deps.mems) {
+      const auto pv = env_.read_concrete_mem_u64(cn.entry_state, cn.entry_meta, mva, sz);
+      const auto cv = env_.read_concrete_mem_u64(st_cur, meta_cur, mva, sz);
+      if (pv) {
+        if (!cv || *pv != *cv) return false;
+      } else if (sz == pb && cv && env_.is_exec_code_va(*cv)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const bool base_post_call_reentry = opts.budgets.max_node_splits > 0 && base_node_id != UINT32_MAX &&
+                                      is_post_call_divergent_reentry(base_node_id, from_id, st_cur, meta_cur);
+
   bool split_capped = false;
-  const bool consider_split = in_disp_node || has_indirect_xfer || is_concrete_loop_reentry;
+  const bool consider_split = in_disp_node || has_indirect_xfer || is_concrete_loop_reentry || base_post_call_reentry;
   if (opts.budgets.max_node_revisits > 0 && consider_split) {
     const uint32_t max_splits = is_concrete_loop
                                     ? std::max(opts.budgets.max_node_splits, opts.budgets.max_concrete_loop_iters)
@@ -1178,7 +1439,23 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
       }
       const uint32_t cid = it->second;
       const bool orphaned_own_succ = reemit_prev_outgoing_.contains(cid) && nodes_[cid].incoming.empty();
-      if (orphaned_own_succ || agrees_on_deps(cid) || !should_split_candidate(cid)) {
+      if (orphaned_own_succ) {
+        found = true;
+        break;
+      }
+      if (is_post_call_divergent_reentry(cid, from_id, st_cur, meta_cur)) {
+        continue;
+      }
+      const bool prev_edge_to_header =
+          nodes_[cid].is_loop_header &&
+          (reemit_prev_outgoing_.contains(cid) ||
+           (!nodes_[from_id].key.is_block_entry() && deferred_dropped_succs_.contains(cid))) &&
+          can_reach(cid, from_id, nodes_.size());
+      if (prev_edge_to_header || is_compatible_loop_header_backedge(cid)) {
+        found = true;
+        break;
+      }
+      if (agrees_on_deps(cid) || !should_split_candidate(cid)) {
         found = true;
         break;
       }
@@ -1253,6 +1530,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
     std::optional<UnknownOrigin> origin;
   };
   bool prev_is_loop_header = false;
+  bool prev_has_seen_back_edge = false;
   ValueId prev_way_phi = 0;
   std::vector<WalkMerge> prev_merges;
   std::vector<WalkIncoming> prev_incoming;
@@ -1265,6 +1543,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
   std::unordered_map<ValueId, std::optional<std::vector<uint64_t>>> prev_phi_domains;
   if (need_snapshot) {
     prev_is_loop_header = target.is_loop_header;
+    prev_has_seen_back_edge = target.has_seen_back_edge;
     prev_way_phi = target.way_phi;
     prev_merges = target.merges;
     prev_incoming = target.incoming;
@@ -1323,6 +1602,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
 
   if (!existed || !prev_evaluated) {
     if (existed && lost_concrete) ++merge_widens_;
+    dirty_nodes_.insert(target_id);
     enqueue_ready(target_id);
     reemit_reattached_.insert(target_id);
     return target_id;
@@ -1347,6 +1627,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
                        carried_phi_domain_changed || target.domain_dirty;
 
   if (!changed) {
+    dirty_nodes_.insert(target_id);
     reemit_reattached_.insert(target_id);
     return target_id;
   }
@@ -1360,6 +1641,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
       facts_.clear_values(m.phi_value);
     }
     tn.is_loop_header = prev_is_loop_header;
+    tn.has_seen_back_edge = prev_has_seen_back_edge;
     tn.way_phi = prev_way_phi;
     tn.merges = prev_merges;
     tn.incoming = prev_incoming;
@@ -1393,6 +1675,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
     ++target.revisit_count;
     if (lost_concrete) ++merge_widens_;
     if (carried_phi_domain_changed) mark_reachable_domain_dirty(target_id);
+    dirty_nodes_.insert(target_id);
     enqueue_ready(target_id);
     reemit_reattached_.insert(target_id);
     return target_id;

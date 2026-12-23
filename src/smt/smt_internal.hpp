@@ -4,6 +4,7 @@
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/smt_engine.hpp>
 
+#include <llvm/ADT/APInt.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
@@ -19,6 +20,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -70,20 +72,6 @@ inline std::string resolve_unique_arg_key(const llvm::Argument* arg, unsigned i,
   return key;
 }
 
-inline bool is_overflow_intrinsic(llvm::Intrinsic::ID id) {
-  switch (id) {
-    case llvm::Intrinsic::uadd_with_overflow:
-    case llvm::Intrinsic::sadd_with_overflow:
-    case llvm::Intrinsic::usub_with_overflow:
-    case llvm::Intrinsic::ssub_with_overflow:
-    case llvm::Intrinsic::umul_with_overflow:
-    case llvm::Intrinsic::smul_with_overflow:
-      return true;
-    default:
-      return false;
-  }
-}
-
 inline uint32_t remaining_budget_ms(std::chrono::steady_clock::time_point deadline) {
   const auto now = std::chrono::steady_clock::now();
   if (now >= deadline) return 0;
@@ -103,6 +91,96 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
                                          const std::map<std::string, uint64_t>& inputs, const OverlayMap* overlay,
                                          const std::vector<std::string>* arg_keys = nullptr, uint32_t max_steps = 2048,
                                          uint64_t ret_addr_va = kDefaultConcreteRetAddr);
+
+/// Concrete assignment mapping Bitwuzla symbolic constant IDs (`Term::id()`) to concrete values.
+struct ConcreteTermEnv {
+  std::unordered_map<uint64_t, llvm::APInt> bv_vals;
+  std::unordered_map<uint64_t, bool> bool_vals;
+};
+
+/// Result value produced by concrete evaluation of a Bitwuzla Bool or BV term.
+struct ConcreteTermVal {
+  bool is_bool = false;
+  bool bool_val = false;
+  llvm::APInt bv_val = llvm::APInt::getZero(1);
+
+  static ConcreteTermVal make_bool(bool b) {
+    ConcreteTermVal v;
+    v.is_bool = true;
+    v.bool_val = b;
+    return v;
+  }
+
+  static ConcreteTermVal make_bv(llvm::APInt ap) {
+    ConcreteTermVal v;
+    v.is_bool = false;
+    v.bv_val = std::move(ap);
+    return v;
+  }
+};
+
+/// Per-environment memo table caching concrete evaluation results by `bitwuzla::Term::id()`.
+struct ConcreteTermMemo {
+  std::unordered_map<uint64_t, std::optional<ConcreteTermVal>> entries;
+};
+
+/// Collects all symbolic leaf constants (`t.is_const()`) reachable from `roots`.
+/// Returns false if any term has an unsupported sort/kind or BV width > 128,
+/// or if visited node count exceeds `max_nodes`.
+bool collect_concrete_term_leaves(const std::vector<bitwuzla::Term>& roots, std::vector<bitwuzla::Term>& out_leaves,
+                                  size_t max_nodes = 4096);
+
+/// Generates `num_samples` deterministic concrete environments for `leaves` (including boundary
+/// values 0, 1, -1, INT_MIN, INT_MAX plus SplitMix64 pseudo-random patterns).
+std::vector<ConcreteTermEnv> make_concrete_term_samples(const std::vector<bitwuzla::Term>& leaves,
+                                                        size_t num_samples = 24);
+
+/// Evaluates a Bitwuzla BV or Bool `Term` under `env`, failing closed (`std::nullopt`) on
+/// unsupported sorts/kinds, missing leaves, BV width > 128, or division/remainder by 0 / INT_MIN/-1.
+/// When `memo` is non-null, results are cached by `Term::id()` for reuse across terms alive under `env`.
+/// When `readonly_memo` is non-null, precomputed subterm values are consulted without mutating it.
+std::optional<ConcreteTermVal> eval_concrete_term(const bitwuzla::Term& root, const ConcreteTermEnv& env,
+                                                  ConcreteTermMemo* memo = nullptr,
+                                                  const ConcreteTermMemo* readonly_memo = nullptr);
+
+/// Evaluates a Bitwuzla Bool `Term` under `env`, returning `std::nullopt` if evaluation fails or
+/// produces a non-Bool value.
+std::optional<bool> eval_concrete_bool(const bitwuzla::Term& root, const ConcreteTermEnv& env,
+                                       ConcreteTermMemo* memo = nullptr,
+                                       const ConcreteTermMemo* readonly_memo = nullptr);
+
+/// Materializes LLVM's lazy read-only caches (`DominatorTree` DFS numbers, `BasicBlock` instruction
+/// ordering, and `DataLayout` struct layouts) on the main thread before concurrent read-only access.
+void prepare_function_for_parallel_read(const llvm::Function& F, llvm::DominatorTree& DT);
+
+/// Executes `worker` across up to 4 threads (including the calling thread) when `num_items >= 4`,
+/// materializing read-only LLVM caches on the main thread first and joining all workers on exit.
+template <typename WorkerFn>
+void run_parallel_smt_workers(size_t num_items, const llvm::Function& F, llvm::DominatorTree& DT, WorkerFn&& worker) {
+  const unsigned hw_threads = std::thread::hardware_concurrency();
+  const size_t num_workers =
+      (num_items >= 4 && hw_threads > 1) ? std::min<size_t>(num_items, std::min<unsigned>(4u, hw_threads)) : 1u;
+  if (num_workers <= 1) {
+    worker();
+    return;
+  }
+  prepare_function_for_parallel_read(F, DT);
+  struct ThreadJoinGuard {
+    std::vector<std::thread>& threads;
+    ~ThreadJoinGuard() {
+      for (std::thread& th : threads) {
+        if (th.joinable()) th.join();
+      }
+    }
+  };
+  std::vector<std::thread> threads;
+  threads.reserve(num_workers - 1);
+  ThreadJoinGuard join_guard{threads};
+  for (size_t t = 1; t < num_workers; ++t) {
+    threads.emplace_back(worker);
+  }
+  worker();
+}
 
 struct SymFunctionResult {
   smt::Expr ret_expr;

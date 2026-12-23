@@ -175,12 +175,26 @@ llvm::FunctionCallee get_or_insert_x86_cpuid(llvm::Module& mod) {
   llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx);
   auto* ret_ty = llvm::StructType::get(ctx, {i32_ty, i32_ty, i32_ty, i32_ty});
   auto* fn_ty = llvm::FunctionType::get(ret_ty, {i32_ty, i32_ty}, false);
-  return mod.getOrInsertFunction(kX86Cpuid, fn_ty);
+  auto fn_cal = mod.getOrInsertFunction(kX86Cpuid, fn_ty);
+  if (auto* fdecl = llvm::dyn_cast<llvm::Function>(fn_cal.getCallee())) {
+    // Accesses only inaccessible hardware state: never clobbers IR memory (`alloca`/globals/addrspace(1)),
+    // while preventing GVN/CSE/LICM/DCE from merging, hoisting, or silently deleting distinct calls.
+    fdecl->setMemoryEffects(llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
+    fdecl->setDoesNotThrow();
+    fdecl->setWillReturn();
+  }
+  return fn_cal;
 }
 
 llvm::FunctionCallee get_or_insert_x86_rdtsc(llvm::Module& mod) {
   auto* fn_ty = llvm::FunctionType::get(llvm::Type::getInt64Ty(mod.getContext()), {}, false);
-  return mod.getOrInsertFunction(kX86Rdtsc, fn_ty);
+  auto fn_cal = mod.getOrInsertFunction(kX86Rdtsc, fn_ty);
+  if (auto* fdecl = llvm::dyn_cast<llvm::Function>(fn_cal.getCallee())) {
+    fdecl->setMemoryEffects(llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
+    fdecl->setDoesNotThrow();
+    fdecl->setWillReturn();
+  }
+  return fn_cal;
 }
 
 llvm::FunctionCallee get_or_insert_x86_rdtscp(llvm::Module& mod) {
@@ -188,7 +202,13 @@ llvm::FunctionCallee get_or_insert_x86_rdtscp(llvm::Module& mod) {
   llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx);
   auto* ret_ty = llvm::StructType::get(ctx, {i32_ty, i32_ty, i32_ty});
   auto* fn_ty = llvm::FunctionType::get(ret_ty, {}, false);
-  return mod.getOrInsertFunction(kX86Rdtscp, fn_ty);
+  auto fn_cal = mod.getOrInsertFunction(kX86Rdtscp, fn_ty);
+  if (auto* fdecl = llvm::dyn_cast<llvm::Function>(fn_cal.getCallee())) {
+    fdecl->setMemoryEffects(llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
+    fdecl->setDoesNotThrow();
+    fdecl->setWillReturn();
+  }
+  return fn_cal;
 }
 
 llvm::FunctionCallee get_or_insert_x86_sys_insn(llvm::Module& mod, unsigned ptr_bits) {

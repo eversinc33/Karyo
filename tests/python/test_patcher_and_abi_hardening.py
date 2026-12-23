@@ -1328,7 +1328,8 @@ def test_concolic_subbuffer_splitting_folds_stack_xor_string_loop(tmp_path):
         has_bytes = all(f"store i8 {b}," in res.ir.text for b in b"ACE-CORE")
         assert has_qword or has_bytes, res.ir.text
         assert "12339" in res.ir.text, res.ir.text
-        assert "declare i64 @__karyo_va_140001080(i64, i64, i64, i64)" in res.ir.text, res.ir.text
+        assert "declare i64 @__karyo_va_140001080(i64, i64)" in res.ir.text, res.ir.text
+        assert "@karyo.intrinsic.entry_reg" not in res.ir.text, res.ir.text
         exp.commit("stack_xor_fold_ok")
 
 

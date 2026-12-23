@@ -1,3 +1,4 @@
+#include <karyo/ir_semantics.hpp>
 #include <karyo/smt_ir_eval.hpp>
 
 #include <llvm/IR/Constants.h>
@@ -381,11 +382,7 @@ SmtEvalResult smt_eval_pure_instruction(const llvm::Instruction* inst, const Smt
       return SmtEvalResult::make_unsupported("Unsupported ExtractValueInst index");
     }
     llvm::Intrinsic::ID iid = intr->getIntrinsicID();
-    const bool is_supported_ovf =
-        (iid == llvm::Intrinsic::uadd_with_overflow || iid == llvm::Intrinsic::sadd_with_overflow ||
-         iid == llvm::Intrinsic::usub_with_overflow || iid == llvm::Intrinsic::ssub_with_overflow ||
-         iid == llvm::Intrinsic::umul_with_overflow || iid == llvm::Intrinsic::smul_with_overflow);
-    if (!is_supported_ovf) {
+    if (!ir::is_overflow_intrinsic(iid)) {
       return SmtEvalResult::make_unsupported("Unsupported overflow intrinsic");
     }
     smt::Expr a = eval_ctx.eval_operand(intr->getArgOperand(0));

@@ -12,7 +12,7 @@ Reconstructs the virtualized function strictly in memory via `karyo.from_raw_cod
         return v2;
     }
 
-Runs the actual `examples/vm-vmp3.9.4/devirtualize.py` pipeline and verifies:
+Runs the actual `examples/vm_e/devirtualize.py` pipeline and verifies:
   1. Concolic exploration completes with 0 unresolved sites and valid LLVM IR.
   2. The recovered LLVM IR preserves the clean 36-iteration loop (`phi` + `xor` + `add`
      + `icmp eq i32 ..., 36` + back-edge) and is NOT unrolled or SIMD-vectorized.
@@ -32,7 +32,7 @@ import karyo
 import karyo.smt as karyo_smt
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEVIRT_SCRIPT = REPO_ROOT / "examples" / "vm-vmp3.9.4" / "devirtualize.py"
+DEVIRT_SCRIPT = REPO_ROOT / "examples" / "vm_e" / "devirtualize.py"
 
 IMAGE_BASE = 0x140000000
 ENTRY_VA = 0x140001000
@@ -1128,7 +1128,7 @@ _REF_LOOP_IR = """
 target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-pc-windows-msvc"
 
-define i64 @sub_140001000(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+define i64 @sub_140001000(i64 %rcx) {
 entry:
   %a1 = trunc i64 %rcx to i32
   br label %loop

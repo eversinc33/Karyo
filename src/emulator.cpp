@@ -36,6 +36,7 @@ constexpr uint32_t KARYO_UC_PROT_EXEC = 4;
 constexpr uint32_t KARYO_UC_PROT_ALL = 7;
 constexpr int KARYO_UC_HOOK_CODE = 4;
 constexpr int KARYO_UC_HOOK_BLOCK = 8;
+constexpr int KARYO_UC_HOOK_MEM_READ = 1024;
 constexpr int KARYO_UC_HOOK_MEM_WRITE = 2048;
 constexpr int KARYO_UC_HOOK_INSN = 2;
 constexpr int KARYO_UC_X86_INS_CPUID = 113;
@@ -237,6 +238,7 @@ struct TraceHookCtx {
   VA last_pc = 0;
   const EmulationOptions* opts = nullptr;
   std::vector<MemWriteEvent>* mem_writes = nullptr;
+  std::vector<MemReadEvent>* mem_reads = nullptr;
   std::vector<BreakpointHit>* bp_hits = nullptr;
   uint32_t indirect_jumps_seen = 0;
   uint64_t ret_sentinel = 0;
@@ -280,20 +282,14 @@ void block_hook_cb(uc_engine* uc, uint64_t address, uint32_t size, void* user_da
   ctx->count += n;
 }
 
-void mem_write_hook_cb(uc_engine* uc, int /*type*/, uint64_t address, int size, int64_t value, void* user_data) {
-  auto* ctx = static_cast<TraceHookCtx*>(user_data);
-  if (!ctx->opts || ctx->opts->watch_write_ranges.empty()) return;
-  if (ctx->mem_writes && ctx->mem_writes->size() >= ctx->opts->max_write_events) return;
-
-  bool matched = false;
-  for (const auto& [r_va, r_sz] : ctx->opts->watch_write_ranges) {
-    if (r_sz == 0 || (address >= r_va && address < r_va + r_sz)) {
-      matched = true;
-      break;
-    }
+bool match_watch_range(const std::vector<std::pair<VA, size_t>>& ranges, uint64_t address) {
+  for (const auto& [r_va, r_sz] : ranges) {
+    if (r_sz == 0 || (address >= r_va && (address - r_va) < r_sz)) return true;
   }
-  if (!matched) return;
+  return false;
+}
 
+VA read_current_pc(uc_engine* uc, const TraceHookCtx* ctx) {
   VA pc = ctx->last_pc;
   if (uc) {
     if (ctx->arch == Arch::X86_64) {
@@ -304,16 +300,90 @@ void mem_write_hook_cb(uc_engine* uc, int /*type*/, uint64_t address, int size, 
       if (uc_reg_read(uc, KARYO_UC_REG_EIP, &eip) == KARYO_UC_ERR_OK && eip != 0) pc = eip;
     }
   }
+  return pc;
+}
 
-  uint64_t uval =
-      (size >= 8) ? static_cast<uint64_t>(value) : (static_cast<uint64_t>(value) & ((1ULL << (size * 8)) - 1));
-  if (ctx->mem_writes) {
-    MemWriteEvent ev{ctx->count, pc, static_cast<VA>(address), static_cast<uint32_t>(size), uval, {}};
-    if (ctx->opts->capture_write_regs && uc && ctx->rtable) {
-      ev.regs = read_all_gprs(uc, ctx->arch, *ctx->rtable);
-      ev.regs[ctx->arch == Arch::X86_64 ? "rip" : "eip"] = pc;
+std::map<std::string, uint64_t> capture_event_regs(uc_engine* uc, const TraceHookCtx* ctx, VA pc, bool enabled) {
+  std::map<std::string, uint64_t> regs;
+  if (enabled && uc && ctx->rtable) {
+    regs = read_all_gprs(uc, ctx->arch, *ctx->rtable);
+    regs[ctx->arch == Arch::X86_64 ? "rip" : "eip"] = pc;
+  }
+  return regs;
+}
+
+template <typename CheckFn>
+bool install_mem_watch_hooks(uc_engine* uc, int hook_type, void* cb, TraceHookCtx* hook_ctx,
+                             const std::vector<std::pair<VA, size_t>>& ranges, const char* label, CheckFn&& check_uc) {
+  if (ranges.empty()) return true;
+  for (const auto& [r_va, r_sz] : ranges) {
+    if (r_sz == 0) {
+      uc_hook hh = 0;
+      return check_uc(uc_hook_add(uc, &hh, hook_type, cb, hook_ctx, 1, 0), label);
     }
-    ctx->mem_writes->push_back(std::move(ev));
+  }
+  std::vector<std::pair<uint64_t, uint64_t>> intervals;
+  intervals.reserve(ranges.size());
+  for (const auto& [r_va, r_sz] : ranges) {
+    const uint64_t r_end = (r_sz - 1 > std::numeric_limits<uint64_t>::max() - r_va)
+                               ? std::numeric_limits<uint64_t>::max()
+                               : (r_va + r_sz - 1);
+    intervals.emplace_back(r_va, r_end);
+  }
+  std::sort(intervals.begin(), intervals.end());
+  std::vector<std::pair<uint64_t, uint64_t>> merged;
+  for (const auto& [lo, hi] : intervals) {
+    if (!merged.empty() &&
+        (merged.back().second == std::numeric_limits<uint64_t>::max() || lo <= merged.back().second + 1)) {
+      merged.back().second = std::max(merged.back().second, hi);
+    } else {
+      merged.emplace_back(lo, hi);
+    }
+  }
+  for (const auto& [lo, hi] : merged) {
+    uc_hook hh = 0;
+    if (!check_uc(uc_hook_add(uc, &hh, hook_type, cb, hook_ctx, lo, hi), label)) return false;
+  }
+  return true;
+}
+
+void mem_write_hook_cb(uc_engine* uc, int /*type*/, uint64_t address, int size, int64_t value, void* user_data) {
+  auto* ctx = static_cast<TraceHookCtx*>(user_data);
+  if (!ctx->opts || ctx->opts->watch_write_ranges.empty()) return;
+  if (ctx->mem_writes && ctx->mem_writes->size() >= ctx->opts->max_write_events) return;
+  if (!match_watch_range(ctx->opts->watch_write_ranges, address)) return;
+
+  VA pc = read_current_pc(uc, ctx);
+  uint64_t uval = (size >= 8) ? static_cast<uint64_t>(value)
+                              : (size > 0 ? (static_cast<uint64_t>(value) & ((1ULL << (size * 8)) - 1)) : 0ULL);
+  if (ctx->mem_writes) {
+    auto regs = capture_event_regs(uc, ctx, pc, ctx->opts->capture_write_regs);
+    ctx->mem_writes->push_back(MemWriteEvent{ctx->count, pc, static_cast<VA>(address),
+                                             static_cast<uint32_t>(std::max(size, 0)), uval, std::move(regs)});
+  }
+}
+
+void mem_read_hook_cb(uc_engine* uc, int /*type*/, uint64_t address, int size, int64_t /*value*/, void* user_data) {
+  auto* ctx = static_cast<TraceHookCtx*>(user_data);
+  if (!ctx->opts || ctx->opts->watch_read_ranges.empty()) return;
+  if (ctx->mem_reads && ctx->mem_reads->size() >= ctx->opts->max_read_events) return;
+  if (!match_watch_range(ctx->opts->watch_read_ranges, address)) return;
+
+  VA pc = read_current_pc(uc, ctx);
+  uint64_t uval = 0;
+  const size_t read_sz = (size > 0) ? std::min<size_t>(static_cast<size_t>(size), 8) : 0;
+  if (uc && read_sz > 0) {
+    std::array<uint8_t, 8> buf{};
+    if (uc_mem_read(uc, address, buf.data(), read_sz) == KARYO_UC_ERR_OK) {
+      for (size_t i = 0; i < read_sz; ++i) {
+        uval |= static_cast<uint64_t>(buf[i]) << (i * 8);
+      }
+    }
+  }
+  if (ctx->mem_reads) {
+    auto regs = capture_event_regs(uc, ctx, pc, ctx->opts->capture_read_regs);
+    ctx->mem_reads->push_back(MemReadEvent{ctx->count, pc, static_cast<VA>(address),
+                                           static_cast<uint32_t>(std::max(size, 0)), uval, std::move(regs)});
   }
 }
 
@@ -669,13 +739,18 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
   };
   auto queue_map = [&](VA va, size_t sz) { queue_perm(va, sz, KARYO_UC_PROT_READ | KARYO_UC_PROT_WRITE); };
 
+  auto mem_perm_to_uc_prot = [](MemPerm perm) -> uint32_t {
+    uint32_t uc_perms = KARYO_UC_PROT_NONE;
+    if (has_perm(perm, MemPerm::Read)) uc_perms |= KARYO_UC_PROT_READ;
+    if (has_perm(perm, MemPerm::Write)) uc_perms |= KARYO_UC_PROT_WRITE;
+    if (has_perm(perm, MemPerm::Exec)) uc_perms |= KARYO_UC_PROT_EXEC;
+    return uc_perms;
+  };
+
   uint64_t first_sec_page = UINT64_MAX;
   for (const auto& sec : image.sections()) {
     size_t sz = static_cast<size_t>(std::max<uint64_t>(sec.virtual_size, sec.raw_size));
-    uint32_t perms = KARYO_UC_PROT_NONE;
-    if (has_perm(sec.perm, MemPerm::Read)) perms |= KARYO_UC_PROT_READ;
-    if (has_perm(sec.perm, MemPerm::Write)) perms |= KARYO_UC_PROT_WRITE;
-    if (has_perm(sec.perm, MemPerm::Exec)) perms |= KARYO_UC_PROT_EXEC;
+    uint32_t perms = mem_perm_to_uc_prot(sec.perm);
     uint64_t p_start = sec.va & ~0xFFFULL;
     uint64_t p_end = (sec.va + std::max<size_t>(1, sz == 0 ? 0x1000 : sz) + 0xFFFULL) & ~0xFFFULL;
     if (p_end > p_start) {
@@ -790,6 +865,83 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       coalesced_perms.back().end = hi;
     } else {
       coalesced_perms.push_back({lo, hi, perms});
+    }
+  }
+
+  // Apply explicit VirtualProtect-style page protection overrides (last-writer-wins) on
+  // already-mapped page-aligned ranges while keeping strict W^X defaults when empty.
+  if (!opts.protect_ranges.empty()) {
+    auto push_coalesced = [](std::vector<PermInterval>& dst, uint64_t lo, uint64_t hi, uint32_t perms) {
+      if (hi <= lo) return;
+      if (!dst.empty() && dst.back().end == lo && dst.back().perms == perms) {
+        dst.back().end = hi;
+      } else {
+        dst.push_back({lo, hi, perms});
+      }
+    };
+
+    for (const auto& pr : opts.protect_ranges) {
+      if ((static_cast<uint8_t>(pr.perm) & ~0x7u) != 0) {
+        res.error = "protect_ranges contains invalid MemPerm bits";
+        return res;
+      }
+      if (pr.size == 0) continue;
+      const uint64_t p_start = pr.va & ~0xFFFULL;
+      const uint64_t sz = static_cast<uint64_t>(pr.size);
+      if (sz > std::numeric_limits<uint64_t>::max() - pr.va) {
+        res.error = "protect_ranges address + size overflow";
+        return res;
+      }
+      const uint64_t end_va = pr.va + sz;
+      uint64_t p_end = 0;
+      if ((end_va & 0xFFFULL) == 0) {
+        p_end = end_va;
+      } else {
+        if (end_va > std::numeric_limits<uint64_t>::max() - 0xFFFULL) {
+          res.error = "protect_ranges page-aligned end overflow";
+          return res;
+        }
+        p_end = (end_va + 0xFFFULL) & ~0xFFFULL;
+      }
+      if (arch_ == Arch::X86 && p_end > (uint64_t{1} << 32)) {
+        std::ostringstream oss;
+        oss << "protect_ranges [0x" << std::hex << p_start << ", 0x" << p_end << ") exceeds 32-bit x86 address space";
+        res.error = oss.str();
+        return res;
+      }
+
+      bool fully_mapped = false;
+      for (const auto& [iv_lo, iv_hi] : map_ivs) {
+        if (iv_lo <= p_start && iv_hi >= p_end) {
+          fully_mapped = true;
+          break;
+        }
+      }
+      if (!fully_mapped) {
+        std::ostringstream oss;
+        oss << "protect_ranges covers unmapped memory [0x" << std::hex << p_start << ", 0x" << p_end << ")";
+        res.error = oss.str();
+        return res;
+      }
+
+      const uint32_t uc_perms = mem_perm_to_uc_prot(pr.perm);
+
+      std::vector<PermInterval> next_perms;
+      next_perms.reserve(coalesced_perms.size() + 2);
+      for (const auto& iv : coalesced_perms) {
+        if (iv.end <= p_start || iv.start >= p_end) {
+          push_coalesced(next_perms, iv.start, iv.end, iv.perms);
+        } else {
+          if (iv.start < p_start) {
+            push_coalesced(next_perms, iv.start, p_start, iv.perms);
+          }
+          push_coalesced(next_perms, std::max(iv.start, p_start), std::min(iv.end, p_end), uc_perms);
+          if (iv.end > p_end) {
+            push_coalesced(next_perms, p_end, iv.end, iv.perms);
+          }
+        }
+      }
+      coalesced_perms = std::move(next_perms);
     }
   }
 
@@ -1027,6 +1179,7 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       0,
       &opts,
       &res.mem_writes,
+      &res.mem_reads,
       &res.bp_hits,
       0,
       ret_sentinel,
@@ -1091,21 +1244,13 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
     }
   }
 
-  for (const auto& [r_va, r_sz] : opts.watch_write_ranges) {
-    uc_hook hh_write = 0;
-    if (r_sz == 0) {
-      if (!check_uc(uc_hook_add(guard.uc, &hh_write, KARYO_UC_HOOK_MEM_WRITE,
-                                reinterpret_cast<void*>(&mem_write_hook_cb), &hook_ctx, 1, 0),
-                    "uc_hook_add(mem_write)")) {
-        return res;
-      }
-      break;
-    }
-    if (!check_uc(uc_hook_add(guard.uc, &hh_write, KARYO_UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(&mem_write_hook_cb),
-                              &hook_ctx, r_va, r_va + r_sz - 1),
-                  "uc_hook_add(mem_write)")) {
-      return res;
-    }
+  if (!install_mem_watch_hooks(guard.uc, KARYO_UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(&mem_write_hook_cb),
+                               &hook_ctx, opts.watch_write_ranges, "uc_hook_add(mem_write)", check_uc)) {
+    return res;
+  }
+  if (!install_mem_watch_hooks(guard.uc, KARYO_UC_HOOK_MEM_READ, reinterpret_cast<void*>(&mem_read_hook_cb), &hook_ctx,
+                               opts.watch_read_ranges, "uc_hook_add(mem_read)", check_uc)) {
+    return res;
   }
 
   for (VA nr_va : noreturn_stub_vas) {

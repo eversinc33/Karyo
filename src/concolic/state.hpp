@@ -1,6 +1,7 @@
 #pragma once
 
 #include <karyo/concolic_explorer.hpp>
+#include <karyo/ir_semantics.hpp>
 #include <karyo/pcode_lowering.hpp>
 
 #include <llvm/IR/CallingConv.h>
@@ -59,7 +60,7 @@ struct CachedBlock {
 llvm::Type* resolve_call_ret_ty(Arch arch, uint32_t ret_bits, llvm::LLVMContext& ctx, llvm::Type* iptr_ty);
 
 /// Returns the number of register arguments (`ECX`/`EDX`) for an x86 LLVM calling convention.
-int x86_cc_reg_arg_count(llvm::CallingConv::ID cc);
+using ir::x86_cc_reg_arg_count;
 
 /// Returns true iff `cc` is an x86-32 callee-cleanup calling convention (`stdcall`/`thiscall`/`fastcall`).
 bool is_x86_callee_cleanup_cc(llvm::CallingConv::ID cc);
@@ -78,9 +79,9 @@ bool reconcile_x86_stack_pop_arity(llvm::CallingConv::ID llvm_cc, uint32_t stdca
 void finalize_x86_calling_conv(X86CallingConv eff_cc, int arity, bool allow_synth_pop, uint32_t& io_stdcall_pop,
                                llvm::CallingConv::ID& io_cc, int x86_reg_arg_count);
 
-/// Fills unspecified `win32_abi_db` / COFF `@N` ABI defaults (`calling_conv`, `stdcall_pop_bytes`,
-/// `is_variadic`) on an explicit `CallEffect` after stripping any `__karyo_iat_` prefix, without
-/// overwriting caller-specified `arity`, `calling_conv`, or `stdcall_pop_bytes`.
+/// Fills unspecified `win32_abi_db` / COFF `@N` ABI defaults (`arity`, `calling_conv`, `stdcall_pop_bytes`,
+/// `is_variadic`, and `is_noreturn` when `arity < 0`) on an explicit `CallEffect` after stripping any
+/// `__karyo_iat_` prefix, without overwriting caller-specified `arity`, `calling_conv`, or `stdcall_pop_bytes`.
 void apply_default_win32_abi_to_explicit_effect(Arch arch, CallEffect& eff);
 
 }  // namespace karyo::concolic

@@ -409,6 +409,11 @@ TEST(PCodeEvalPrimitivesTest, EvalStateCowOpaqueCrossPageAndRunLimitedMerge) {
   EXPECT_EQ(s1.read_mem(g, cross_va, 8), sym64);
   EXPECT_TRUE(s1.has_written_mem(cross_va + 7, 1));
   EXPECT_FALSE(s1.has_written_mem(cross_va + 8, 8));
+  EXPECT_TRUE(s1.has_defined_mem(cross_va, 8));
+  EXPECT_TRUE(s1.has_defined_mem(cross_va + 7, 1));
+  EXPECT_FALSE(s1.has_defined_mem(cross_va + 8, 8));
+  EXPECT_FALSE(s1.has_defined_mem(cross_va, 0));
+  EXPECT_FALSE(s1.has_defined_mem(UINT64_MAX - 1ULL, 4));
 
   // Partial overwrite of low 2 bytes of symbolic slot reassembles via `PIECE(SUBPIECE(sym64, 2), const16)`.
   s1.write_mem(g, cross_va, 2, g.constant(0xBEEF, 16));
@@ -426,6 +431,11 @@ TEST(PCodeEvalPrimitivesTest, EvalStateCowOpaqueCrossPageAndRunLimitedMerge) {
   EXPECT_EQ(s1.mem_cell(0x200100ULL).kind, karyo::EvalCell::Opaque);  // aligned interior page uses shared opaque page
   EXPECT_EQ(s1.mem_cell(0x20020FULL).kind, karyo::EvalCell::Opaque);
   EXPECT_EQ(s1.mem_cell(0x200210ULL).kind, karyo::EvalCell::Unset);
+  EXPECT_TRUE(s1.has_written_mem(0x200014ULL, 8));
+  EXPECT_FALSE(s1.has_defined_mem(0x200014ULL, 8));
+  EXPECT_TRUE(s1.has_written_mem(0x200100ULL, 8));
+  EXPECT_FALSE(s1.has_defined_mem(0x200100ULL, 8));
+  EXPECT_TRUE(s1.has_defined_mem(0x200010ULL, 8));  // low 4 bytes Known, high 4 bytes Opaque
   EXPECT_FALSE(s1.read_mem(g, 0x200010ULL, 8).has_value());
   EXPECT_EQ(s1.read_known_mem(0x200010ULL, 4), 0xCAFEBABEULL);
 
@@ -508,8 +518,124 @@ TEST(PCodeEvalPrimitivesTest, EvalStateCowOpaqueCrossPageAndRunLimitedMerge) {
     return g.unknown(sz * 8u);
   }));
   EXPECT_EQ(la.mem_cell(0x500000ULL).kind, karyo::EvalCell::Opaque);
+  EXPECT_EQ(la.mem_cell(0x500000ULL), karyo::EvalCell::written_opaque());
   ASSERT_EQ(sym_runs.size(), 1u);
   EXPECT_EQ(sym_runs[0], std::make_tuple(true, uint64_t{0x500001ULL}, 1u));
+}
+
+TEST(PCodeEvalPrimitivesTest, EvalStateCallerWrittenOpaqueLatticeAndMerge) {
+  karyo::ValueGraph g;
+
+  // `EvalCell` tag invariants: `bulk_opaque` vs `written_opaque`.
+  const auto bulk = karyo::EvalCell::bulk_opaque();
+  const auto written = karyo::EvalCell::written_opaque();
+  EXPECT_EQ(bulk.kind, karyo::EvalCell::Opaque);
+  EXPECT_EQ(bulk.byte, 0u);
+  EXPECT_FALSE(bulk.is_caller_written());
+  EXPECT_EQ(written.kind, karyo::EvalCell::Opaque);
+  EXPECT_EQ(written.byte, 1u);
+  EXPECT_TRUE(written.is_caller_written());
+  EXPECT_NE(bulk, written);
+  EXPECT_FALSE(karyo::EvalCell{}.is_caller_written());
+  EXPECT_TRUE((karyo::EvalCell{0, 0, 0x42, karyo::EvalCell::Known}).is_caller_written());
+  EXPECT_TRUE((karyo::EvalCell{1, 0, 0, karyo::EvalCell::Part}).is_caller_written());
+
+  // `has_defined_mem` distinguishes `bulk_opaque` (false) from `written_opaque` (true),
+  // and `mark_mem_opaque(..., caller_written=true)` never aliases the shared bulk-opaque page.
+  karyo::EvalState s(64);
+  s.mark_mem_opaque(0x600000ULL, 0x600008ULL, /*mark_unset=*/true, nullptr, /*caller_written=*/false);
+  EXPECT_TRUE(s.has_written_mem(0x600000ULL, 8));
+  EXPECT_FALSE(s.has_defined_mem(0x600000ULL, 8));
+  EXPECT_EQ(s.mem_cell(0x600000ULL), bulk);
+
+  s.mark_mem_opaque(0x600010ULL, 0x600018ULL, /*mark_unset=*/true, nullptr, /*caller_written=*/true);
+  EXPECT_TRUE(s.has_written_mem(0x600010ULL, 8));
+  EXPECT_TRUE(s.has_defined_mem(0x600010ULL, 8));
+  EXPECT_EQ(s.mem_cell(0x600010ULL), written);
+
+  // Full aligned 256-byte span with `caller_written=true` must populate `written_opaque`, not `opaque_mem_page()`.
+  s.mark_mem_opaque(0x600100ULL, 0x600200ULL, /*mark_unset=*/true, nullptr, /*caller_written=*/true);
+  EXPECT_EQ(s.mem_cell(0x600100ULL), written);
+  EXPECT_EQ(s.mem_cell(0x6001FFULL), written);
+  EXPECT_TRUE(s.has_defined_mem(0x600100ULL, 8));
+
+  // `mark_mem_opaque(..., mark_unset=false, caller_written=false)` downgrades `WrittenOpaque -> BulkOpaque`
+  // while leaving `Unset` cells untouched, and logs only changed cells.
+  std::vector<karyo::EvalChange> log;
+  s.mark_mem_opaque(0x600000ULL, 0x600020ULL, /*mark_unset=*/false, &log, /*caller_written=*/false);
+  EXPECT_EQ(log.size(), 8u);  // only [0x600010..0x600018) downgraded; [0x600000..0x600008) was already bulk_opaque
+  EXPECT_EQ(s.mem_cell(0x600008ULL).kind, karyo::EvalCell::Unset);
+  EXPECT_EQ(s.mem_cell(0x600010ULL), bulk);
+  EXPECT_FALSE(s.has_defined_mem(0x600010ULL, 8));
+
+  // `mark_mem_opaque(..., mark_unset=false, caller_written=true)` upgrades populated `BulkOpaque -> WrittenOpaque`
+  // while leaving `Unset` cells untouched.
+  s.mark_mem_opaque(0x600000ULL, 0x600010ULL, /*mark_unset=*/false, nullptr, /*caller_written=*/true);
+  EXPECT_EQ(s.mem_cell(0x600000ULL), written);
+  EXPECT_TRUE(s.has_defined_mem(0x600000ULL, 8));
+  EXPECT_EQ(s.mem_cell(0x600008ULL).kind, karyo::EvalCell::Unset);
+
+  // `mark_mem_opaque_if` downgrades matching `WrittenOpaque` cells to `BulkOpaque` and preserves non-matching ones.
+  log.clear();
+  s.mark_mem_opaque_if([](uint64_t va) { return va >= 0x600100ULL && va < 0x600108ULL; }, &log);
+  EXPECT_EQ(log.size(), 8u);
+  EXPECT_EQ(s.mem_cell(0x600100ULL), bulk);
+  EXPECT_FALSE(s.has_defined_mem(0x600100ULL, 8));
+  EXPECT_EQ(s.mem_cell(0x600108ULL), written);
+  EXPECT_TRUE(s.has_defined_mem(0x600108ULL, 8));
+
+  // `EvalState::merge` on shared `opaque_mem_page()` vs populated page:
+  //   `BulkOpaque ⊔ Unset == BulkOpaque`
+  //   `BulkOpaque ⊔ (Known | Part | WrittenOpaque) == WrittenOpaque`
+  //   Commutative (`ab == ba`) and idempotent.
+  auto zero_merge = [](bool, uint64_t, uint32_t) -> karyo::ValueId { return 0u; };
+  karyo::EvalState p_bulk(64);
+  p_bulk.mark_mem_opaque(0x700000ULL, 0x700100ULL, /*mark_unset=*/true, nullptr, /*caller_written=*/false);
+
+  karyo::EvalState p_pop(64);
+  const auto sym64 = g.unknown(64);
+  p_pop.write_mem(g, 0x700010ULL, 8, g.constant(0x1122334455667788ULL, 64));
+  p_pop.write_mem(g, 0x700020ULL, 8, sym64);
+  p_pop.mark_mem_opaque(0x700030ULL, 0x700038ULL, /*mark_unset=*/true, nullptr, /*caller_written=*/true);
+
+  karyo::EvalState ab = p_bulk;
+  EXPECT_TRUE(ab.merge(g, p_pop, zero_merge));
+  EXPECT_EQ(ab.mem_cell(0x700000ULL), bulk);
+  EXPECT_FALSE(ab.has_defined_mem(0x700000ULL, 8));
+  EXPECT_EQ(ab.mem_cell(0x700010ULL), written);
+  EXPECT_TRUE(ab.has_defined_mem(0x700010ULL, 8));
+  EXPECT_EQ(ab.mem_cell(0x700020ULL), written);
+  EXPECT_TRUE(ab.has_defined_mem(0x700020ULL, 8));
+  EXPECT_EQ(ab.mem_cell(0x700030ULL), written);
+  EXPECT_TRUE(ab.has_defined_mem(0x700030ULL, 8));
+  EXPECT_FALSE(ab.merge(g, p_pop, zero_merge));
+  EXPECT_FALSE(ab.merge(g, p_bulk, zero_merge));
+
+  karyo::EvalState ba = p_pop;
+  EXPECT_TRUE(ba.merge(g, p_bulk, zero_merge));
+  EXPECT_EQ(ab, ba);
+  EXPECT_FALSE(ba.merge(g, p_bulk, zero_merge));
+  EXPECT_FALSE(ba.merge(g, p_pop, zero_merge));
+
+  // `Unset ⊔ opaque_mem_page() == opaque_mem_page()`, commutative and idempotent.
+  karyo::EvalState empty_st(64);
+  karyo::EvalState u_merged = empty_st;
+  EXPECT_TRUE(u_merged.merge(g, p_bulk, zero_merge));
+  EXPECT_EQ(u_merged, p_bulk);
+  EXPECT_FALSE(u_merged.has_defined_mem(0x700000ULL, 8));
+  EXPECT_FALSE(u_merged.merge(g, p_bulk, zero_merge));
+  karyo::EvalState bulk_with_empty = p_bulk;
+  EXPECT_FALSE(bulk_with_empty.merge(g, empty_st, zero_merge));
+  EXPECT_EQ(bulk_with_empty, u_merged);
+
+  // `flush_run` returning `0` on `Known ⊔ Unset` widens to `WrittenOpaque` (caller-written preserved).
+  karyo::EvalState kw(64);
+  kw.write_mem(g, 0x710000ULL, 8, g.constant(0xCAFEBABEULL, 64));
+  karyo::EvalState ku(64);
+  EXPECT_TRUE(ku.merge(g, kw, zero_merge));
+  EXPECT_EQ(ku.mem_cell(0x710000ULL), written);
+  EXPECT_TRUE(ku.has_defined_mem(0x710000ULL, 8));
+  EXPECT_FALSE(ku.merge(g, kw, zero_merge));
 }
 
 TEST(PCodeEvalPrimitivesTest, ValueFactsCorrelationConstraintsProjectionAndWithKnown) {

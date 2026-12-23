@@ -8,21 +8,6 @@
 
 namespace karyo::concolic {
 
-namespace {
-
-void mark_mem_opaque_safe(EvalState& st, VA start, uint32_t sz) {
-  if (sz == 0) return;
-  if (start <= UINT64_MAX - sz) {
-    st.mark_mem_opaque(start, start + sz, /*mark_unset=*/true);
-    return;
-  }
-  for (uint32_t b = 0; b < sz && start + b >= start; ++b) {
-    st.set_mem_cell(start + b, EvalCell{0, 0, 0, EvalCell::Opaque});
-  }
-}
-
-}  // namespace
-
 bool EvalWalk::is_stack_derived_val(ValueId id, bool is_stk_flag) const {
   if (!env_.opts().fresh_stack || id == 0) return false;
   if (graph_.constant_of(id)) {
@@ -296,6 +281,7 @@ void EvalWalk::update_loop_header_phi_domains(const WalkNode& node) {
 }
 
 void EvalWalk::mark_node_as_loop_header(WalkNode& node) {
+  node.has_seen_back_edge = true;
   if (node.is_loop_header) return;
   node.is_loop_header = true;
   for (const auto& m : node.merges) {
@@ -322,6 +308,11 @@ bool EvalWalk::agrees_on_code_ptr_regs(const EvalState& prev, const EvalState& c
 
 bool EvalWalk::agrees_on_full_concrete_state(const EvalState& prev, const WalkPathMeta& prev_meta, const EvalState& cur,
                                              const WalkPathMeta& cur_meta) const {
+  if (prev_meta.writable_image_invalidated != cur_meta.writable_image_invalidated ||
+      prev_meta.constant_memory_invalidated != cur_meta.constant_memory_invalidated ||
+      prev_meta.reg_stack_ptr != cur_meta.reg_stack_ptr || prev_meta.mem_stack_ptr != cur_meta.mem_stack_ptr) {
+    return false;
+  }
   const auto& flags = env_.layout().flag_sleigh_offsets();
   for (const auto& cr : env_.layout().compact_regs()) {
     if (flags.contains(cr.sleigh_off)) continue;
@@ -341,7 +332,7 @@ bool EvalWalk::agrees_on_full_concrete_state(const EvalState& prev, const WalkPa
     if (cc.kind == EvalCell::Known) {
       if (cc.byte != pc.byte) mem_equal = false;
     } else if (cc.kind == EvalCell::Unset) {
-      auto b = env_.read_base_image_byte(va, cur_meta.writable_image_invalidated);
+      auto b = env_.read_base_image_byte(va, cur_meta.writable_image_invalidated, cur_meta.constant_memory_invalidated);
       if (!b || *b != pc.byte) mem_equal = false;
     } else {
       mem_equal = false;
@@ -355,7 +346,8 @@ bool EvalWalk::agrees_on_full_concrete_state(const EvalState& prev, const WalkPa
     if (pc.kind == EvalCell::Known) {
       if (pc.byte != cc.byte) mem_equal = false;
     } else if (pc.kind == EvalCell::Unset) {
-      auto b = env_.read_base_image_byte(va, prev_meta.writable_image_invalidated);
+      auto b =
+          env_.read_base_image_byte(va, prev_meta.writable_image_invalidated, prev_meta.constant_memory_invalidated);
       if (!b || *b != cc.byte) mem_equal = false;
     } else {
       mem_equal = false;
@@ -372,13 +364,12 @@ void EvalWalk::concretize_state_under_known(EvalState& st, WalkPathMeta& meta, c
                                             const ValueFacts::Constraints& constraints) {
   if (known.empty() && constraints.empty()) return;
   const uint32_t pb = env_.ptr_bytes();
-  const unsigned pbits = env_.ptr_bits();
   const auto& opts = env_.opts();
   const ValueFacts::Constraints* cptr = constraints.empty() ? nullptr : &constraints;
   std::unordered_map<ValueId, ValueId> memo;
 
   auto is_proven_stack_ptr = [&](ValueId orig_val, VA cval, uint32_t sz) -> bool {
-    if (!opts.fresh_stack || sz != pb || !env_.is_local_stack_va(cval)) return false;
+    if (!opts.fresh_stack || sz != pb || !env_.is_stack_frame_va(cval)) return false;
     if (auto wit = merge_way_phi_.find(orig_val); wit != merge_way_phi_.end()) {
       if (auto kit = known.find(wit->second); kit != known.end()) {
         if (auto sit = merge_arm_is_stack_ptr_.find(orig_val);
@@ -404,8 +395,7 @@ void EvalWalk::concretize_state_under_known(EvalState& st, WalkPathMeta& meta, c
       return c;
     }
     if (opts.fresh_stack && stack_base_val_ != 0 && sz == pb) {
-      if (auto sb_va = try_extract_stack_base_va(graph_, simp, stack_base_val_, opts.stack_base, env_.stack_arena_end(),
-                                                 pbits)) {
+      if (auto sb_va = try_extract_stack_frame_va(graph_, simp, stack_base_val_, caller_stack_base_val_, env_)) {
         out_is_stk = true;
         return *sb_va;
       }
@@ -517,6 +507,7 @@ void EvalWalk::concretize_state_under_known(EvalState& st, WalkPathMeta& meta, c
 
 void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete) {
   if (out_lost_concrete) *out_lost_concrete = false;
+  const size_t k = node.incoming.size();
   // Snapshot previous merge PHIs so loop-header fixpoint iteration reuses their `phi_value`s
   // (including diamond merges newly promoted to loop headers on a back-edge).
   std::map<std::tuple<bool, uint64_t, uint32_t>, std::pair<ValueId, uint64_t>> prev_carried_phis;
@@ -524,7 +515,9 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
     merge_defs_.erase(m.phi_value);
     merge_way_phi_.erase(m.phi_value);
     merge_arm_is_stack_ptr_.erase(m.phi_value);
-    if (m.carried || node.is_loop_header) {
+    if (k <= 1) {
+      facts_.clear_values(m.phi_value);
+    } else if (m.carried || node.is_loop_header) {
       const uint64_t seq = m.carried ? m.phi_created_seq : 0;
       prev_carried_phis.emplace(std::make_tuple(m.memory, m.at, m.size), std::make_pair(m.phi_value, seq));
     }
@@ -536,7 +529,6 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
     inc.merge_is_stack_ptr.clear();
   }
 
-  const size_t k = node.incoming.size();
   if (k == 0) return;
   if (k == 1) {
     node.incoming[0].way_value = 0;
@@ -548,7 +540,6 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
   }
 
   const uint32_t pb = env_.ptr_bytes();
-  const unsigned pbits = env_.ptr_bits();
   const auto& opts = env_.opts();
   const auto& layout = env_.layout();
 
@@ -557,6 +548,7 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
   for (size_t i = 1; i < k; ++i) {
     const WalkPathMeta& im = node.incoming[i].meta;
     joined_meta.writable_image_invalidated |= im.writable_image_invalidated;
+    joined_meta.constant_memory_invalidated |= im.constant_memory_invalidated;
     joined_meta.stack_addr_escaped |= im.stack_addr_escaped;
     joined_meta.sym_stack_ptr_spilled |= im.sym_stack_ptr_spilled;
     if (joined_meta.branch_tag != im.branch_tag) joined_meta.branch_tag = 0;
@@ -676,7 +668,7 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
     base_st.for_each_mem_cell([&](uint64_t va, const EvalCell& c0) {
       if (c0.kind == EvalCell::Opaque) {
         for (size_t i = 1; i < k; ++i) {
-          if (node.incoming[i].state.mem_cell(va).kind != EvalCell::Opaque) {
+          if (node.incoming[i].state.mem_cell(va) != c0) {
             diff_mem.insert(va);
             break;
           }
@@ -703,15 +695,22 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
       }
     }
   }
-  // Expand any differing register/memory slot touching a `stack_ptr` on any arm to full `ptr_bytes`.
+  // Expand any differing register/memory slot touching a `stack_ptr` on any arm to full `ptr_bytes`,
+  // and mark any slot where `stack_ptr` provenance itself disagrees across arms as differing so a
+  // runtime stack pointer is never collapsed with a numerically-equal non-pointer integer.
   std::set<VA> stack_ptr_mem_starts;
   for (size_t i = 0; i < k; ++i) {
     for (const auto& [roff, rsz] : node.incoming[i].meta.reg_stack_ptr) {
       bool any = false;
-      for (uint32_t b = 0; b < rsz && roff + b < diff_reg.size(); ++b) {
+      for (size_t j = 0; j < k && !any; ++j) {
+        auto jit = node.incoming[j].meta.reg_stack_ptr.find(roff);
+        if (jit == node.incoming[j].meta.reg_stack_ptr.end() || jit->second != rsz) {
+          any = true;
+        }
+      }
+      for (uint32_t b = 0; b < rsz && roff + b < diff_reg.size() && !any; ++b) {
         if (diff_reg[roff + b]) {
           any = true;
-          break;
         }
       }
       if (any) {
@@ -721,8 +720,18 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
       }
     }
     for (const auto& [mva, msz] : node.incoming[i].meta.mem_stack_ptr) {
-      auto it = diff_mem.lower_bound(mva);
-      if (it != diff_mem.end() && *it < mva + msz) {
+      bool any = false;
+      for (size_t j = 0; j < k && !any; ++j) {
+        auto jit = node.incoming[j].meta.mem_stack_ptr.find(mva);
+        if (jit == node.incoming[j].meta.mem_stack_ptr.end() || jit->second != msz) {
+          any = true;
+        }
+      }
+      if (!any) {
+        auto it = diff_mem.lower_bound(mva);
+        if (it != diff_mem.end() && *it < mva + msz) any = true;
+      }
+      if (any) {
         stack_ptr_mem_starts.insert(mva);
         for (uint32_t b = 0; b < msz; ++b) {
           diff_mem.insert(mva + b);
@@ -852,7 +861,8 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
       EvalCell c = inc.state.mem_cell(at + b);
       if (c.kind == EvalCell::Opaque) return 0;
       if (c.kind == EvalCell::Unset) {
-        auto mb = env_.read_base_image_byte(at + b, inc.meta.writable_image_invalidated);
+        auto mb = env_.read_base_image_byte(at + b, inc.meta.writable_image_invalidated,
+                                            inc.meta.constant_memory_invalidated);
         if (!mb) return 0;
         c = EvalCell{0, 0, *mb, EvalCell::Known};
       }
@@ -878,6 +888,7 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
     return *v;
   };
 
+  std::unordered_set<ValueId> reused_phis;
   for (const auto& run : runs) {
     std::vector<ValueId> vals(k, 0);
     std::vector<bool> arm_stk(k, false);
@@ -900,12 +911,22 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
       if (!run.memory) {
         const uint32_t coff = static_cast<uint32_t>(run.at);
         for (uint32_t b = 0; b < run.size; ++b) {
-          merged_state.set_reg_cell(coff + b, EvalCell{0, 0, 0, EvalCell::Opaque});
+          merged_state.set_reg_cell(coff + b, EvalCell::bulk_opaque());
         }
         erase_u32_range(joined_meta.reg_stack_ptr, coff, run.size);
         erase_iat_u32(joined_meta.reg_iat_slot, coff, run.size, pb);
       } else {
-        mark_mem_opaque_safe(merged_state, run.at, run.size);
+        for (uint32_t b = 0; b < run.size && b <= UINT64_MAX - run.at; ++b) {
+          const VA va = run.at + b;
+          bool any_caller_written = false;
+          for (size_t i = 0; i < k; ++i) {
+            if (node.incoming[i].state.mem_cell(va).is_caller_written()) {
+              any_caller_written = true;
+              break;
+            }
+          }
+          merged_state.set_mem_cell(va, any_caller_written ? EvalCell::written_opaque() : EvalCell::bulk_opaque());
+        }
         erase_va_range(joined_meta.mem_stack_ptr, run.at, run.size);
         erase_iat_va(joined_meta.mem_iat_slot, run.at, run.size, pb);
         if (opts.fresh_stack) {
@@ -956,8 +977,11 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
     if (opts.fresh_stack && stack_base_val_ != 0 && run.size == pb) {
       for (size_t i = 0; i < k; ++i) {
         if (arm_stk[i]) {
-          if (auto c = graph_.constant_of(vals[i]); c && env_.is_local_stack_va(*c)) {
-            mat_vals[i] = materialize_local_stack_ptr(graph_, stack_base_val_, *c, opts.stack_base, pbits);
+          if (auto c = graph_.constant_of(vals[i]); c && env_.is_stack_frame_va(*c)) {
+            mat_vals[i] = materialize_stack_frame_ptr(graph_, stack_base_val_, caller_stack_base_val_, *c, env_);
+            if (mat_vals[i] != 0 && !graph_.constant_of(mat_vals[i])) {
+              stack_derived_values_.insert(mat_vals[i]);
+            }
           }
         }
       }
@@ -973,6 +997,7 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
         phi_val = pit->second.first;
         phi_seq = pit->second.second != 0 ? pit->second.second : ++eval_clock_;
         unknown_origins_[phi_val].index = merge_idx;
+        reused_phis.insert(phi_val);
       }
     }
     if (phi_val == 0) {
@@ -1016,6 +1041,13 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
       merge_defs_[phi_val] = sel;
       merge_way_phi_[phi_val] = wp;
       merge_arm_is_stack_ptr_[phi_val] = std::move(arm_stk);
+    }
+  }
+
+  for (const auto& [slot, prev_pair] : prev_carried_phis) {
+    (void)slot;
+    if (!reused_phis.contains(prev_pair.first)) {
+      facts_.clear_values(prev_pair.first);
     }
   }
 

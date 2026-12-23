@@ -1763,7 +1763,7 @@ def test_concolic_symbolic_div_idiv_guarded_and_matches_lifter(tmp_path: Path) -
     pe_a = tmp_path / "sym_udiv.exe"
     pe_a.write_bytes(build_pe64_three_sections(bytes(text_a), b"\x00" * 64, b"\x00" * 0x200))
     proj_a = karyo.create(pe_a, tmp_path / "sym_udiv_ws", discover_functions=False)
-    res_a = proj_a.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=2))
+    res_a = proj_a.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=4))
     ok, err = res_a.ir.verify()
     assert ok, err
     ir_a = res_a.ir.text
@@ -1786,7 +1786,7 @@ def test_concolic_symbolic_div_idiv_guarded_and_matches_lifter(tmp_path: Path) -
     pe_b = tmp_path / "sym_sdiv.exe"
     pe_b.write_bytes(build_pe64_three_sections(bytes(text_b), b"\x00" * 64, b"\x00" * 0x200))
     proj_b = karyo.create(pe_b, tmp_path / "sym_sdiv_ws", discover_functions=False)
-    res_b = proj_b.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=2))
+    res_b = proj_b.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=4))
     ok, err = res_b.ir.verify()
     assert ok, err
     ir_b = res_b.ir.text
@@ -1810,7 +1810,7 @@ def test_concolic_symbolic_div_idiv_guarded_and_matches_lifter(tmp_path: Path) -
     pe_c = tmp_path / "sym_sdiv_neg1.exe"
     pe_c.write_bytes(build_pe64_three_sections(bytes(text_c), b"\x00" * 64, b"\x00" * 0x200))
     proj_c = karyo.create(pe_c, tmp_path / "sym_sdiv_neg1_ws", discover_functions=False)
-    res_c = proj_c.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=2))
+    res_c = proj_c.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=4))
     ok, err = res_c.ir.verify()
     assert ok, err
     ir_c = res_c.ir.text
@@ -1853,7 +1853,7 @@ def test_shr_by_one_sets_of_to_pre_shift_msb_and_matches_unicorn(tmp_path: Path)
         pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
         proj = karyo.create(pe_path, tmp_path / f"{name}_ws", discover_functions=False)
 
-        res = proj.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=1))
+        res = proj.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=4))
         ok, err = res.ir.verify()
         assert ok, f"{name}: {err}"
         assert "ret i64 0" not in res.ir.text, f"{name} collapsed OF to constant 0:\n{res.ir.text}"
@@ -3043,5 +3043,789 @@ def test_memory_arena_thread_private_flag() -> None:
     assert a_priv.thread_private is True
 
 
+def test_concolic_minimal_post_opt_and_dirty_blocks(tmp_path: Path) -> None:
+    """`post_opt.level='minimal'` runs arena/stack lowering + single caller pipeline cleanly,
+    and `ConcolicResult.dirty_blocks` tracks only surviving blocks touched in the latest
+    `explore_concolic` / `resume` call."""
+    text = bytearray(b"\xCC" * 0x200)
+    # 0x140001000: test ecx, ecx; jz 0x140001040; jmp 0x140001020
+    text[0x00:0x0D] = (
+        b"\x85\xC9"
+        + b"\x0F\x84" + struct.pack("<i", 0x40 - 0x08)
+        + b"\xE9" + struct.pack("<i", 0x20 - 0x0D)
+    )
+    # 0x140001020 (settled left arm): mov [0x140003000], edx; lea eax, [rdx + 0x11]; ret
+    text[0x20:0x2A] = b"\x89\x15" + struct.pack("<i", 0x3000 - 0x1026) + b"\x8D\x42\x11\xC3"
+    # 0x140001040 (right arm with open site): mov [0x140003008], edx; add edx, 1; jmp r8
+    text[0x40:0x4C] = b"\x89\x15" + struct.pack("<i", 0x3008 - 0x1046) + b"\x83\xC2\x01\x41\xFF\xE0"
+    # 0x140001060 (target injected on resume): mov [0x140003010], edx; lea eax, [rdx + 0x22]; ret
+    text[0x60:0x6A] = b"\x89\x15" + struct.pack("<i", 0x3010 - 0x1066) + b"\x8D\x42\x22\xC3"
+
+    pe_path = tmp_path / "minimal_dirty.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 0x100, b"\x00" * 0x100))
+    proj = karyo.create(pe_path, tmp_path / "minimal_dirty_ws", discover_functions=False)
+    proj.add_function(0x140001000, name="minimal_dirty_fn", size_hint=0x80)
+
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        func_name="minimal_dirty_fn",
+        num_args=3,
+        indirect=karyo.ConcolicIndirectSpec(finite_domain=False),
+        post_opt=karyo.ConcolicPostOptSpec(
+            level="minimal",
+            pipeline="function(early-cse,instcombine<max-iterations=2>,dce)",
+            keep_site_bundles=True,
+        ),
+    )
+
+    assert cfg.to_dict()["post_opt"]["level"] == "minimal"
+    res0 = proj.explore_concolic(cfg)
+    ok0, err0 = res0.ir.verify()
+    assert ok0, err0
+    assert '"karyo.rsp"' in res0.ir.text or '"karyo.regs"' in res0.ir.text
+    assert isinstance(res0.dirty_blocks, tuple)
+    live_bbs0 = {b.name for b in res0.ir.blocks}
+    assert len(res0.dirty_blocks) > 0
+    assert set(res0.dirty_blocks).issubset(live_bbs0)
+    assert len(res0.jump_indirect_sites) == 1
+    sid = res0.jump_indirect_sites[0].site_id
+
+    # No-op resume must report zero dirty blocks.
+    res_noop = res0.resume()
+    ok_noop, err_noop = res_noop.ir.verify()
+    assert ok_noop, err_noop
+    assert res_noop.dirty_blocks == ()
+
+    # Expanding the right-arm site marks the newly expanded frontier, NOT the settled left arm.
+    res1 = res_noop.resume(site_targets={sid: [0x140001060]})
+    ok1, err1 = res1.ir.verify()
+    assert ok1, err1
+    live_bbs1 = {b.name for b in res1.ir.blocks}
+    assert len(res1.dirty_blocks) > 0
+    assert set(res1.dirty_blocks).issubset(live_bbs1)
+    assert "bb_140001020" in live_bbs1
+    assert "bb_140001020" not in res1.dirty_blocks
+    assert any("140001040" in b or "140001060" in b for b in res1.dirty_blocks), res1.dirty_blocks
+    assert res1.vm_exits == 2
+
+    # Invalid post_opt.level must still raise ValueError.
+    bad_cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        post_opt=karyo.ConcolicPostOptSpec(level="bogus"),
+    )
+    with pytest.raises(ValueError, match="minimal"):
+        bad_cfg.to_dict()
+    with pytest.raises(ValueError, match="minimal"):
+        proj.explore_concolic(bad_cfg)
+
+
+def test_back_to_back_indirect_win64_calls_emit_coff_and_max_inferred_call_arity(tmp_path: Path) -> None:
+    """Back-to-back indirect Win64 calls with stack-pointer clobbering and `max_inferred_call_arity`
+    must avoid `Opaque` stack-arg blowup and `CallClobberReg` leaks, compile cleanly via `emit_coff()`,
+    validate `max_inferred_call_arity`, and auto-apply `win32_abi_db` signatures for `arity=-1`."""
+    # Win64 entry at 0x140001000:
+    #   push rbx
+    #   sub rsp, 0x100
+    #   mov qword ptr [rsp+0x30], 0x99   ; initialized stack local above Call #1's out-param buffer
+    #   mov rbx, [rcx + 8]               ; Call #2 fn ptr
+    #   mov rax, [rcx]                   ; Call #1 fn ptr
+    #   lea rdx, [rsp + 0x20]            ; out-param at [sp_at_call + 0x28] -> clobbers stack window to Opaque!
+    #   call rax                         ; Call #1 (indirect, no site_effects)
+    #   mov rcx, rax                     ; arg0 for Call #2
+    #   mov edx, 1                       ; arg1 for Call #2
+    #   call rbx                         ; Call #2 (indirect, no site_effects -> arity 2!)
+    #   add rsp, 0x100
+    #   pop rbx
+    #   ret
+    code = (
+        b"\x53"
+        b"\x48\x81\xEC\x00\x01\x00\x00"
+        b"\x48\xC7\x44\x24\x30\x99\x00\x00\x00"
+        b"\x48\x8B\x59\x08"
+        b"\x48\x8B\x01"
+        b"\x48\x8D\x54\x24\x20"
+        b"\xFF\xD0"
+        b"\x48\x89\xC1"
+        b"\xBA\x01\x00\x00\x00"
+        b"\xFF\xD3"
+        b"\x48\x81\xC4\x00\x01\x00\x00"
+        b"\x5B"
+        b"\xC3"
+    )
+    proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code, tmp_path / "ind_arity_ws")
+
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        func_name="back_to_back_ind",
+        num_args=2,
+        call_boundary=karyo.CallBoundarySpec(max_inferred_call_arity=4),
+    )
+    assert cfg.to_dict()["call_boundary"]["max_inferred_call_arity"] == 4
+    res = proj.explore_concolic(cfg)
+    ok, err = res.ir.verify()
+    assert ok, err
+    assert res.vm_exits == 1
+    assert "@karyo.intrinsic.clobber_reg" not in res.ir.text, res.ir.text
+    assert "@karyo.intrinsic.entry_reg" not in res.ir.text, res.ir.text
+
+    ind_calls = [
+        inst
+        for bb in res.ir.blocks
+        for inst in bb.insts
+        if inst.opcode == "call" and inst.callee is None
+    ]
+    assert len(ind_calls) == 2, res.ir.text
+    # Each indirect call instruction's operands are `(arg0, ..., argN-1, callee_ptr)`.
+    assert len(ind_calls[0].operands) == 3, ind_calls[0].text
+    assert len(ind_calls[1].operands) == 3, ind_calls[1].text
+
+    coff_bytes = res.ir.emit_coff()
+    assert len(coff_bytes) > 0
+
+    # Named site_effects with arity=-1 auto-populates win32_abi_db signature (6 args for NtAllocateVirtualMemory)
+    # without being clamped by max_inferred_call_arity=4.
+    call1_va = 0x140001000 + 29
+    cfg_named = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        func_name="named_win32_ind",
+        num_args=4,
+        call_boundary=karyo.CallBoundarySpec(
+            max_inferred_call_arity=4,
+            site_effects={call1_va: karyo.CallEffect("NtAllocateVirtualMemory", arity=-1)},
+        ),
+    )
+    res_named = proj.explore_concolic(cfg_named)
+    ok_named, err_named = res_named.ir.verify()
+    assert ok_named, err_named
+    named_calls = [
+        inst
+        for bb in res_named.ir.blocks
+        for inst in bb.insts
+        if inst.opcode == "call" and inst.callee == "NtAllocateVirtualMemory"
+    ]
+    assert len(named_calls) == 1, res_named.ir.text
+    assert len(named_calls[0].operands) == 7, named_calls[0].text  # 6 args + callee
+
+    # Validation of CallBoundarySpec.max_inferred_call_arity (negative, overflow, bool, non-int, mutated).
+    with pytest.raises(ValueError, match=">= 0"):
+        karyo.CallBoundarySpec(max_inferred_call_arity=-1)
+    with pytest.raises(ValueError, match=">= 0"):
+        karyo.CallBoundarySpec(max_inferred_call_arity=-(10**50))
+    with pytest.raises(ValueError, match="uint32"):
+        karyo.CallBoundarySpec(max_inferred_call_arity=0x100000000)
+    with pytest.raises(ValueError, match="uint32"):
+        karyo.CallBoundarySpec(max_inferred_call_arity=10**50)
+    with pytest.raises(TypeError, match="int"):
+        karyo.CallBoundarySpec(max_inferred_call_arity=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="int"):
+        karyo.CallBoundarySpec(max_inferred_call_arity="4")  # type: ignore[arg-type]
+
+    mutated_cfg = karyo.ConcolicConfig(entry_va=0x140001000)
+    mutated_cfg.call_boundary.max_inferred_call_arity = -2
+    with pytest.raises(ValueError, match=">= 0"):
+        proj.explore_concolic(mutated_cfg)
+    mutated_cfg.call_boundary.max_inferred_call_arity = -(10**50)
+    with pytest.raises(ValueError, match=">= 0"):
+        proj.explore_concolic(mutated_cfg)
+    mutated_cfg.call_boundary.max_inferred_call_arity = 0x100000000
+    with pytest.raises(ValueError, match="uint32"):
+        proj.explore_concolic(mutated_cfg)
+    mutated_cfg.call_boundary.max_inferred_call_arity = 10**50
+    with pytest.raises(ValueError, match="uint32"):
+        proj.explore_concolic(mutated_cfg)
+    mutated_cfg.call_boundary.max_inferred_call_arity = False  # type: ignore[assignment]
+    with pytest.raises(TypeError, match="int"):
+        proj.explore_concolic(mutated_cfg)
+    mutated_cfg.call_boundary.max_inferred_call_arity = "4"  # type: ignore[assignment]
+    with pytest.raises(TypeError, match="int"):
+        proj.explore_concolic(mutated_cfg)
+
+
+def _build_pe32_minimal(text_code: bytes) -> bytes:
+    """Minimal PE32 image with `.text` at 0x00401000 and `.rdata` at 0x00402000."""
+    pe = bytearray(0x1000)
+    pe[0:2] = b"MZ"
+    struct.pack_into("<I", pe, 0x3C, 0x80)
+    nt = 0x80
+    pe[nt : nt + 2] = b"PE"
+    coff = nt + 4
+    struct.pack_into("<H", pe, coff + 0, 0x014C)  # i386
+    struct.pack_into("<H", pe, coff + 2, 2)
+    struct.pack_into("<H", pe, coff + 16, 0xE0)
+    struct.pack_into("<H", pe, coff + 18, 0x0102)
+    opt = coff + 20
+    struct.pack_into("<H", pe, opt + 0, 0x010B)
+    struct.pack_into("<I", pe, opt + 16, 0x1000)
+    struct.pack_into("<I", pe, opt + 28, 0x00400000)
+    struct.pack_into("<I", pe, opt + 32, 0x1000)
+    struct.pack_into("<I", pe, opt + 36, 0x200)
+    struct.pack_into("<H", pe, opt + 40, 6)
+    struct.pack_into("<H", pe, opt + 48, 6)
+    struct.pack_into("<I", pe, opt + 56, 0x3000)
+    struct.pack_into("<I", pe, opt + 60, 0x200)
+    struct.pack_into("<H", pe, opt + 68, 3)
+    struct.pack_into("<I", pe, opt + 92, 16)
+    sec0 = opt + 0xE0
+    pe[sec0 : sec0 + 5] = b".text"
+    struct.pack_into("<I", pe, sec0 + 8, 0x400)
+    struct.pack_into("<I", pe, sec0 + 12, 0x1000)
+    struct.pack_into("<I", pe, sec0 + 16, 0x400)
+    struct.pack_into("<I", pe, sec0 + 20, 0x200)
+    struct.pack_into("<I", pe, sec0 + 36, 0x60000020)
+    sec1 = sec0 + 40
+    pe[sec1 : sec1 + 6] = b".rdata"
+    struct.pack_into("<I", pe, sec1 + 8, 0x400)
+    struct.pack_into("<I", pe, sec1 + 12, 0x2000)
+    struct.pack_into("<I", pe, sec1 + 16, 0x400)
+    struct.pack_into("<I", pe, sec1 + 20, 0x600)
+    struct.pack_into("<I", pe, sec1 + 36, 0x40000040)
+    pe[0x200 : 0x200 + min(0x400, len(text_code))] = text_code[:0x400]
+    return bytes(pe)
+
+
+def test_call_ret_push_elision_and_unicorn_soundness_x64_and_x86(tmp_path: Path) -> None:
+    """Dead `CALL` return-address push elision removes spurious synthetic `call_next_va` stores
+    while remaining 100% Unicorn-identical on adversarial callees and post-call reads."""
+    base64 = 0x140001000
+
+    # 1. x64 multi-call escaped stack WITH bounded stack-buffer loop:
+    #    ext_fill(&deep_buf) writes 0x41..0x48 into [rcx..rcx+7]; bounded loop reads byte [rsp+0x20+idx];
+    #    shallower call ext_add(byte) runs at sp_at_call > &deep_buf.
+    text1 = bytearray(b"\xCC" * 0x300)
+    ext1_va = base64 + 0x100
+    ext2_va = base64 + 0x140
+    code1 = bytearray(
+        b"\x53"                          # push rbx
+        b"\x48\x83\xEC\x60"              # sub rsp, 0x60
+        b"\x48\x89\xCB"                  # mov rbx, rcx
+        b"\x48\x8D\x4C\x24\x20"          # lea rcx, [rsp + 0x20]
+        b"\xE8"
+    )
+    code1 += struct.pack("<i", ext1_va - (base64 + len(code1) + 4))
+    call1_next_va = base64 + len(code1)
+    code1 += (
+        b"\x83\xE3\x07"                  # and ebx, 7
+        b"\x0F\xB6\x44\x1C\x20"          # movzx eax, byte ptr [rsp + rbx + 0x20]
+        b"\x48\x83\xC4\x40"              # add rsp, 0x40
+        b"\x89\xC1"                      # mov ecx, eax
+        b"\xE8"
+    )
+    code1 += struct.pack("<i", ext2_va - (base64 + len(code1) + 4))
+    call2_next_va = base64 + len(code1)
+    code1 += b"\x48\x83\xC4\x20\x5B\xC3"  # add rsp, 0x20; pop rbx; ret
+    text1[0 : len(code1)] = code1
+    # ext_fill (0x140001100): mov rax, 0x4847464544434241; mov [rcx], rax; ret
+    text1[0x100:0x10E] = b"\x48\xB8\x41\x42\x43\x44\x45\x46\x47\x48\x48\x89\x01\xC3"
+    # ext_add (0x140001140): lea eax, [rcx + 0x10]; ret
+    text1[0x140:0x144] = b"\x8D\x41\x10\xC3"
+
+    pe1 = tmp_path / "ret_push_loop.exe"
+    pe1.write_bytes(build_pe64_three_sections(bytes(text1), b"\x00" * 64, b"\x00" * 0x100))
+    proj1 = karyo.create(pe1, tmp_path / "ret_push_loop_ws", discover_functions=False)
+    res1 = proj1.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=base64,
+            num_args=1,
+            call_boundary=karyo.CallBoundarySpec(
+                internal_ranges=[(base64, base64 + 0x80)],
+                callee_effects={
+                    ext1_va: karyo.CallEffect("ext_fill", arity=1),
+                    ext2_va: karyo.CallEffect("ext_add", arity=1),
+                },
+            ),
+        )
+    )
+    ok, err = res1.ir.verify()
+    assert ok, err
+    body1 = res1.ir.text.split("\n!", 1)[0]
+    assert str(call1_next_va) not in body1, body1
+    assert str(call2_next_va) not in body1, body1
+    out1 = tmp_path / "ret_push_loop_patched.exe"
+    proj1.patch_binary(out1, [res1.ir])
+    proj1_p = karyo.create(out1, tmp_path / "ret_push_loop_ver_ws", discover_functions=False)
+    for idx in (0, 3, 7):
+        orig = proj1.emulate(base64, regs={"rcx": idx}, max_insns=500)
+        pat = proj1_p.emulate(base64, regs={"rcx": idx}, max_insns=500)
+        assert orig.halted_cleanly and pat.halted_cleanly
+        assert pat.final_regs["rax"] == orig.final_regs["rax"] == (0x41 + idx + 0x10)
+
+    # 2. Adversarial (a): `lea rcx, [rsp - 8]; call ext_read_ptr` -> callee reads `*rcx == call_next_va`!
+    text2 = bytearray(b"\xCC" * 0x300)
+    code2 = bytearray(
+        b"\x48\x83\xEC\x20"              # sub rsp, 0x20
+        b"\x48\x8D\x4C\x24\xF8"          # lea rcx, [rsp - 8]
+        b"\xE8"
+    )
+    code2 += struct.pack("<i", ext1_va - (base64 + len(code2) + 4))
+    adv_a_next_va = base64 + len(code2)
+    code2 += b"\x48\x83\xC4\x20\xC3"
+    text2[0 : len(code2)] = code2
+    text2[0x100:0x104] = b"\x48\x8B\x01\xC3"  # mov rax, [rcx]; ret
+
+    pe2 = tmp_path / "ret_push_adv_a.exe"
+    pe2.write_bytes(build_pe64_three_sections(bytes(text2), b"\x00" * 64, b"\x00" * 0x100))
+    proj2 = karyo.create(pe2, tmp_path / "ret_push_adv_a_ws", discover_functions=False)
+    res2 = proj2.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=base64,
+            num_args=0,
+            call_boundary=karyo.CallBoundarySpec(
+                internal_ranges=[(base64, base64 + 0x80)],
+                callee_effects={ext1_va: karyo.CallEffect("ext_read_ptr", arity=1)},
+            ),
+        )
+    )
+    assert res2.ir.verify()[0]
+    assert str(adv_a_next_va) in res2.ir.text, res2.ir.text
+    out2 = tmp_path / "ret_push_adv_a_patched.exe"
+    proj2.patch_binary(out2, [res2.ir])
+    proj2_p = karyo.create(out2, tmp_path / "ret_push_adv_a_ver_ws", discover_functions=False)
+    orig2 = proj2.emulate(base64, max_insns=500)
+    pat2 = proj2_p.emulate(base64, max_insns=500)
+    assert orig2.halted_cleanly and pat2.halted_cleanly
+    assert pat2.final_regs["rax"] == orig2.final_regs["rax"] == adv_a_next_va
+
+    # 3. Adversarial (c): dynamic stack read `[rsp + rcx]` where rcx can be -8 -> store KEPT & Unicorn-identical!
+    text3 = bytearray(b"\xCC" * 0x300)
+    code3 = bytearray(
+        b"\x53"                          # push rbx
+        b"\x48\x83\xEC\x20"              # sub rsp, 0x20
+        b"\x48\xC7\x04\x24\x77\x00\x00\x00"  # mov qword ptr [rsp], 0x77
+        b"\x48\x89\xCB"                  # mov rbx, rcx
+        b"\xE8"
+    )
+    code3 += struct.pack("<i", ext1_va - (base64 + len(code3) + 4))
+    adv_c_next_va = base64 + len(code3)
+    code3 += (
+        b"\x83\xE3\x08"                  # and ebx, 8 (0 or 8)
+        b"\x48\x83\xEB\x08"              # sub rbx, 8 (-8 or 0)
+        b"\x48\x8B\x04\x1C"              # mov rax, [rsp + rbx]
+        b"\x48\x83\xC4\x20\x5B\xC3"
+    )
+    text3[0 : len(code3)] = code3
+    text3[0x100:0x103] = b"\x31\xC0\xC3"
+
+    pe3 = tmp_path / "ret_push_adv_c.exe"
+    pe3.write_bytes(build_pe64_three_sections(bytes(text3), b"\x00" * 64, b"\x00" * 0x100))
+    proj3 = karyo.create(pe3, tmp_path / "ret_push_adv_c_ws", discover_functions=False)
+    res3 = proj3.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=base64,
+            num_args=1,
+            call_boundary=karyo.CallBoundarySpec(
+                internal_ranges=[(base64, base64 + 0x80)],
+                callee_effects={ext1_va: karyo.CallEffect("ext_noop", arity=0)},
+            ),
+        )
+    )
+    assert res3.ir.verify()[0]
+    assert str(adv_c_next_va) in res3.ir.text, res3.ir.text
+    out3 = tmp_path / "ret_push_adv_c_patched.exe"
+    proj3.patch_binary(out3, [res3.ir])
+    proj3_p = karyo.create(out3, tmp_path / "ret_push_adv_c_ver_ws", discover_functions=False)
+    for rcx_v, expected in ((0, adv_c_next_va), (8, 0x77)):
+        orig3 = proj3.emulate(base64, regs={"rcx": rcx_v}, max_insns=500)
+        pat3 = proj3_p.emulate(base64, regs={"rcx": rcx_v}, max_insns=500)
+        assert orig3.halted_cleanly and pat3.halted_cleanly
+        assert pat3.final_regs["rax"] == orig3.final_regs["rax"] == expected
+
+    # 4. Adversarial (b): concrete post-call read `[rsp - 8]` -> Unicorn-identical `call_next_va`!
+    text4 = bytearray(b"\xCC" * 0x300)
+    code4 = bytearray(b"\x48\x83\xEC\x20\xE8")  # sub rsp, 0x20; call ext1
+    code4 += struct.pack("<i", ext1_va - (base64 + len(code4) + 4))
+    adv_b_next_va = base64 + len(code4)
+    code4 += b"\x48\x8B\x44\x24\xF8\x48\x83\xC4\x20\xC3"  # mov rax, [rsp - 8]; add rsp, 0x20; ret
+    text4[0 : len(code4)] = code4
+    text4[0x100:0x103] = b"\x31\xC0\xC3"
+    pe4 = tmp_path / "ret_push_adv_b.exe"
+    pe4.write_bytes(build_pe64_three_sections(bytes(text4), b"\x00" * 64, b"\x00" * 0x100))
+    proj4 = karyo.create(pe4, tmp_path / "ret_push_adv_b_ws", discover_functions=False)
+    res4 = proj4.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=base64,
+            num_args=0,
+            call_boundary=karyo.CallBoundarySpec(
+                internal_ranges=[(base64, base64 + 0x80)],
+                callee_effects={ext1_va: karyo.CallEffect("ext_noop", arity=0)},
+            ),
+        )
+    )
+    assert res4.ir.verify()[0]
+    out4 = tmp_path / "ret_push_adv_b_patched.exe"
+    proj4.patch_binary(out4, [res4.ir])
+    proj4_p = karyo.create(out4, tmp_path / "ret_push_adv_b_ver_ws", discover_functions=False)
+    orig4 = proj4.emulate(base64, max_insns=500)
+    pat4 = proj4_p.emulate(base64, max_insns=500)
+    assert orig4.halted_cleanly and pat4.halted_cleanly
+    assert pat4.final_regs["rax"] == orig4.final_regs["rax"] == adv_b_next_va
+
+    # 5. Adversarial (e): x86 PIC thunk `call $+5; pop eax; ret` -> Unicorn-identical `base32 + 5`!
+    base32 = 0x00401000
+    pe5 = tmp_path / "pic_thunk_x86.exe"
+    pe5.write_bytes(_build_pe32_minimal(b"\xE8\x00\x00\x00\x00\x58\xC3"))
+    proj5 = karyo.create(pe5, tmp_path / "pic_thunk_x86_ws", discover_functions=False)
+    res5 = proj5.explore_concolic(karyo.ConcolicConfig(entry_va=base32, num_args=0))
+    assert res5.ir.verify()[0]
+    out5 = tmp_path / "pic_thunk_x86_patched.exe"
+    proj5.patch_binary(out5, [res5.ir])
+    proj5_p = karyo.create(out5, tmp_path / "pic_thunk_x86_ver_ws", discover_functions=False)
+    orig5 = proj5.emulate(base32, max_insns=200)
+    pat5 = proj5_p.emulate(base32, max_insns=200)
+    assert orig5.halted_cleanly and pat5.halted_cleanly
+    assert pat5.final_regs["eax"] == orig5.final_regs["eax"] == base32 + 5
+
+    # 6. Adversarial: subsequent call reads prior call's return-address push slot via `sub rsp, 0x10; lea rcx, [rsp+8]; call ext2`!
+    text6 = bytearray(b"\xCC" * 0x300)
+    code6 = bytearray(
+        b"\x48\x83\xEC\x40"              # sub rsp, 0x40
+        b"\xE8"                          # call ext1 (pushes call1_next_va at top - 0x48)
+    )
+    code6 += struct.pack("<i", ext1_va - (base64 + len(code6) + 4))
+    post_obs_next_va = base64 + len(code6)
+    code6 += (
+        b"\x48\x83\xEC\x10"              # sub rsp, 0x10 (rsp = top - 0x50)
+        b"\x48\x8D\x4C\x24\x08"          # lea rcx, [rsp + 8] (== top - 0x48!)
+        b"\xE8"                          # call ext2(rcx)
+    )
+    code6 += struct.pack("<i", ext2_va - (base64 + len(code6) + 4))
+    code6 += b"\x48\x83\xC4\x50\xC3"
+    text6[0 : len(code6)] = code6
+    text6[0x100:0x103] = b"\x31\xC0\xC3"          # ext1: xor eax, eax; ret
+    text6[0x140:0x144] = b"\x48\x8B\x01\xC3"      # ext2: mov rax, [rcx]; ret
+
+    pe6 = tmp_path / "ret_push_post_obs.exe"
+    pe6.write_bytes(build_pe64_three_sections(bytes(text6), b"\x00" * 64, b"\x00" * 0x100))
+    proj6 = karyo.create(pe6, tmp_path / "ret_push_post_obs_ws", discover_functions=False)
+    res6 = proj6.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=base64,
+            num_args=0,
+            call_boundary=karyo.CallBoundarySpec(
+                internal_ranges=[(base64, base64 + 0x80)],
+                callee_effects={
+                    ext1_va: karyo.CallEffect("ext_noop", arity=0),
+                    ext2_va: karyo.CallEffect("ext_read_ptr", arity=1),
+                },
+            ),
+        )
+    )
+    assert res6.ir.verify()[0]
+    body6 = res6.ir.text.split("\n!", 1)[0]
+    assert str(post_obs_next_va) in body6, body6
+    out6 = tmp_path / "ret_push_post_obs_patched.exe"
+    proj6.patch_binary(out6, [res6.ir])
+    proj6_p = karyo.create(out6, tmp_path / "ret_push_post_obs_ver_ws", discover_functions=False)
+    orig6 = proj6.emulate(base64, max_insns=500)
+    pat6 = proj6_p.emulate(base64, max_insns=500)
+    assert orig6.halted_cleanly and pat6.halted_cleanly
+    assert pat6.final_regs["rax"] == orig6.final_regs["rax"] == post_obs_next_va
+
+    # 7a. Adversarial: `push rbx; mov rcx, rsp; sub rsp, 0x20; call ext_read_ptr` -> entry RBX spill at
+    #     `stack_top - 8` MUST be preserved (not trimmed by `trim_hi`), keeping `@karyo.intrinsic.entry_reg` live!
+    text7 = bytearray(b"\xCC" * 0x300)
+    code7 = bytearray(
+        b"\x53"                          # push rbx
+        b"\x48\x89\xE1"                  # mov rcx, rsp (== stack_top - 8)
+        b"\x48\x83\xEC\x20"              # sub rsp, 0x20
+        b"\xE8"
+    )
+    code7 += struct.pack("<i", ext2_va - (base64 + len(code7) + 4))
+    code7 += b"\x48\x83\xC4\x20\x5B\xC3"
+    text7[0 : len(code7)] = code7
+    text7[0x140:0x144] = b"\x48\x8B\x01\xC3"  # mov rax, [rcx]; ret
+
+    pe7 = tmp_path / "entry_rbx_escape.exe"
+    pe7.write_bytes(build_pe64_three_sections(bytes(text7), b"\x00" * 64, b"\x00" * 0x100))
+    proj7 = karyo.create(pe7, tmp_path / "entry_rbx_escape_ws", discover_functions=False)
+    res7 = proj7.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=base64,
+            num_args=0,
+            call_boundary=karyo.CallBoundarySpec(
+                internal_ranges=[(base64, base64 + 0x80)],
+                callee_effects={ext2_va: karyo.CallEffect("ext_read_ptr", arity=1)},
+            ),
+        )
+    )
+    assert res7.ir.verify()[0]
+    assert "karyo.intrinsic.entry_reg" in res7.ir.text, res7.ir.text
+    assert "store i64" in res7.ir.text, res7.ir.text
+
+    # 7b. Adversarial: `push rcx; mov rcx, rsp; sub rsp, 0x20; call ext_read_ptr` -> `stack_top - 8` spill
+    #     is preserved in `%karyo_cstack_frame` and matches Unicorn!
+    text7b = bytearray(b"\xCC" * 0x300)
+    code7b = bytearray(
+        b"\x51"                          # push rcx (writes arg0 at stack_top - 8)
+        b"\x48\x89\xE1"                  # mov rcx, rsp (== stack_top - 8)
+        b"\x48\x83\xEC\x20"              # sub rsp, 0x20
+        b"\xE8"
+    )
+    code7b += struct.pack("<i", ext2_va - (base64 + len(code7b) + 4))
+    code7b += b"\x48\x83\xC4\x20\x5A\xC3"
+    text7b[0 : len(code7b)] = code7b
+    text7b[0x140:0x144] = b"\x48\x8B\x01\xC3"  # mov rax, [rcx]; ret
+
+    pe7b = tmp_path / "entry_rcx_escape.exe"
+    pe7b.write_bytes(build_pe64_three_sections(bytes(text7b), b"\x00" * 64, b"\x00" * 0x100))
+    proj7b = karyo.create(pe7b, tmp_path / "entry_rcx_escape_ws", discover_functions=False)
+    res7b = proj7b.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=base64,
+            num_args=1,
+            call_boundary=karyo.CallBoundarySpec(
+                internal_ranges=[(base64, base64 + 0x80)],
+                callee_effects={ext2_va: karyo.CallEffect("ext_read_ptr", arity=1)},
+            ),
+        )
+    )
+    assert res7b.ir.verify()[0]
+    out7b = tmp_path / "entry_rcx_escape_patched.exe"
+    proj7b.patch_binary(out7b, [res7b.ir])
+    proj7b_p = karyo.create(out7b, tmp_path / "entry_rcx_escape_ver_ws", discover_functions=False)
+    for rcx_val in (0x1122334455667788, 0xDEADBEEF12345678):
+        orig7b = proj7b.emulate(base64, regs={"rcx": rcx_val}, max_insns=500)
+        pat7b = proj7b_p.emulate(base64, regs={"rcx": rcx_val}, max_insns=500)
+        assert orig7b.halted_cleanly and pat7b.halted_cleanly
+        assert pat7b.final_regs["rax"] == orig7b.final_regs["rax"] == rcx_val
+
+    # 8. Adversarial: pointer to future `sp_at_call` saved into `.data` global BEFORE call, then reloaded
+    #    after call by an untracked 4-byte dynamic read -> store KEPT & Unicorn-identical!
+    data_va = 0x140003000
+    text8 = bytearray(b"\xCC" * 0x300)
+    code8 = bytearray(
+        b"\x48\x83\xEC\x40"                          # sub rsp, 0x40
+        b"\x48\x8D\x44\x24\x10"                      # lea rax, [rsp + 0x10] (== stack_top - 0x30)
+        b"\x48\xA3" + struct.pack("<Q", data_va)     # mov [0x140003000], rax
+        + b"\x48\x83\xC4\x18"                        # add rsp, 0x18 (rsp = stack_top - 0x28)
+        b"\xE8"                                      # call ext1 (pushes call1_next_va at stack_top - 0x30!)
+    )
+    code8 += struct.pack("<i", ext1_va - (base64 + len(code8) + 4))
+    adv8_next_va = base64 + len(code8)
+    code8 += (
+        b"\x48\xA1" + struct.pack("<Q", data_va)     # mov rax, [0x140003000]
+        + b"\x8B\x00"                                # mov eax, dword ptr [rax]
+        b"\x48\x83\xC4\x28\xC3"                      # add rsp, 0x28; ret
+    )
+    text8[0 : len(code8)] = code8
+    text8[0x100:0x103] = b"\x31\xC0\xC3"             # ext1: xor eax, eax; ret
+
+    pe8 = tmp_path / "ret_push_pre_escape_global.exe"
+    pe8.write_bytes(build_pe64_three_sections(bytes(text8), b"\x00" * 64, b"\x00" * 0x100))
+    proj8 = karyo.create(pe8, tmp_path / "ret_push_pre_escape_global_ws", discover_functions=False)
+    res8 = proj8.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=base64,
+            num_args=0,
+            call_boundary=karyo.CallBoundarySpec(
+                internal_ranges=[(base64, base64 + 0x80)],
+                callee_effects={
+                    ext1_va: karyo.CallEffect("ext_noop", arity=0, clobber_writable_image=True),
+                },
+            ),
+        )
+    )
+    assert res8.ir.verify()[0]
+    body8 = res8.ir.text.split("\n!", 1)[0]
+    assert str(adv8_next_va) in body8, body8
+    out8 = tmp_path / "ret_push_pre_escape_global_patched.exe"
+    proj8.patch_binary(out8, [res8.ir])
+    proj8_p = karyo.create(out8, tmp_path / "ret_push_pre_escape_global_ver_ws", discover_functions=False)
+    orig8 = proj8.emulate(base64, max_insns=500)
+    pat8 = proj8_p.emulate(base64, max_insns=500)
+    assert orig8.halted_cleanly and pat8.halted_cleanly
+    assert pat8.final_regs["rax"] == orig8.final_regs["rax"] == (adv8_next_va & 0xFFFFFFFF)
+
+    # 9. Adversarial: intra-block spill + `lock xchg` reloading `&buf` then reading `[rbx - 0x28] == sp_at_call`
+    #    -> store KEPT & Unicorn-identical!
+    text9 = bytearray(b"\xCC" * 0x300)
+    code9 = bytearray(
+        b"\x53"                                      # push rbx
+        b"\x48\x83\xEC\x40"                          # sub rsp, 0x40
+        b"\xE8"                                      # call ext1
+    )
+    code9 += struct.pack("<i", ext1_va - (base64 + len(code9) + 4))
+    adv9_next_va = base64 + len(code9)
+    code9 += (
+        b"\x48\x8D\x44\x24\x20"                      # lea rax, [rsp + 0x20]
+        b"\x48\x89\x44\x24\x10"                      # mov [rsp + 0x10], rax
+        b"\xF0\x48\x87\x5C\x24\x10"                  # lock xchg [rsp + 0x10], rbx
+        b"\x8B\x43\xD8"                              # mov eax, dword ptr [rbx - 0x28]
+        b"\x48\x83\xC4\x40\x5B\xC3"                  # add rsp, 0x40; pop rbx; ret
+    )
+    text9[0 : len(code9)] = code9
+    text9[0x100:0x103] = b"\x31\xC0\xC3"
+
+    pe9 = tmp_path / "ret_push_atomic_reload.exe"
+    pe9.write_bytes(build_pe64_three_sections(bytes(text9), b"\x00" * 64, b"\x00" * 0x100))
+    proj9 = karyo.create(pe9, tmp_path / "ret_push_atomic_reload_ws", discover_functions=False)
+    res9 = proj9.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=base64,
+            num_args=0,
+            call_boundary=karyo.CallBoundarySpec(
+                internal_ranges=[(base64, base64 + 0x80)],
+                callee_effects={ext1_va: karyo.CallEffect("ext_noop", arity=0)},
+            ),
+        )
+    )
+    assert res9.ir.verify()[0]
+    body9 = res9.ir.text.split("\n!", 1)[0]
+    assert str(adv9_next_va) in body9 or str(adv9_next_va & 0xFFFFFFFF) in body9, body9
+    out9 = tmp_path / "ret_push_atomic_reload_patched.exe"
+    proj9.patch_binary(out9, [res9.ir])
+    proj9_p = karyo.create(out9, tmp_path / "ret_push_atomic_reload_ver_ws", discover_functions=False)
+    orig9 = proj9.emulate(base64, max_insns=500)
+    pat9 = proj9_p.emulate(base64, max_insns=500)
+    assert orig9.halted_cleanly and pat9.halted_cleanly
+    assert pat9.final_regs["rax"] == orig9.final_regs["rax"] == (adv9_next_va & 0xFFFFFFFF)
+
+
+def test_stack_compaction_align16_and_self_store_reload_unicorn(tmp_path: Path) -> None:
+    """`and esp/rsp, -16` and safe `SelfStore` reloads compact `%karyo_cstack` into a tiny
+    `%karyo_cstack_frame` (no 64 KB alloca/memset) and remain Unicorn-identical on x64 and x86."""
+    import re
+
+    # 1. x64 `and rsp, -16` + escaped `&buf` -> compacts cleanly & Unicorn-identical!
+    base64 = 0x140001000
+    ext64 = base64 + 0x100
+    text64 = bytearray(b"\xCC" * 0x300)
+    code64 = bytearray(
+        b"\x55"                          # push rbp
+        b"\x48\x89\xE5"                  # mov rbp, rsp
+        b"\x48\x83\xE4\xF0"              # and rsp, -16
+        b"\x48\x83\xEC\x30"              # sub rsp, 0x30
+        b"\x48\x89\x4C\x24\x20"          # mov [rsp + 0x20], rcx
+        b"\x48\x8D\x4C\x24\x20"          # lea rcx, [rsp + 0x20]
+        b"\xE8"
+    )
+    code64 += struct.pack("<i", ext64 - (base64 + len(code64) + 4))
+    code64 += b"\x48\x89\xEC\x5D\xC3"    # mov rsp, rbp; pop rbp; ret
+    text64[0 : len(code64)] = code64
+    # ext64: mov rax, [rcx]; add rax, 5; ret
+    text64[0x100:0x108] = b"\x48\x8B\x01\x48\x83\xC0\x05\xC3"
+
+    pe64 = tmp_path / "align16_x64.exe"
+    pe64.write_bytes(build_pe64_three_sections(bytes(text64), b"\x00" * 64, b"\x00" * 0x100))
+    proj64 = karyo.create(pe64, tmp_path / "align16_x64_ws", discover_functions=False)
+    res64 = proj64.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=base64,
+            num_args=1,
+            call_boundary=karyo.CallBoundarySpec(
+                internal_ranges=[(base64, base64 + 0x80)],
+                callee_effects={ext64: karyo.CallEffect("ext_inc5", arity=1)},
+            ),
+        )
+    )
+    assert res64.ir.verify()[0]
+    ir64 = res64.ir.text
+    assert "65544" not in ir64 and "65536" not in ir64, ir64
+    m64 = re.search(r"%karyo_cstack_frame\s*=\s*alloca\s*\[(\d+)\s+x\s+i8\]", ir64)
+    assert m64 is not None and int(m64.group(1)) <= 128, ir64
+    out64 = tmp_path / "align16_x64_patched.exe"
+    proj64.patch_binary(out64, [res64.ir])
+    proj64_p = karyo.create(out64, tmp_path / "align16_x64_ver_ws", discover_functions=False)
+    for v in (0, 37, 0x12345):
+        orig = proj64.emulate(base64, regs={"rcx": v}, max_insns=500)
+        pat = proj64_p.emulate(base64, regs={"rcx": v}, max_insns=500)
+        assert orig.halted_cleanly and pat.halted_cleanly
+        assert pat.final_regs["rax"] == orig.final_regs["rax"] == v + 5
+
+    # 2. x86 `and esp, -16` + escaped `&buf` -> compacts cleanly & Unicorn-identical!
+    base32 = 0x00401000
+    ext32 = base32 + 0x100
+    text32 = bytearray(b"\xCC" * 0x300)
+    code32 = bytearray(
+        b"\x55"                          # push ebp
+        b"\x89\xE5"                      # mov ebp, esp
+        b"\x83\xE4\xF0"                  # and esp, -16
+        b"\x83\xEC\x20"                  # sub esp, 0x20
+        b"\x89\x4C\x24\x10"              # mov [esp + 0x10], ecx
+        b"\x8D\x44\x24\x10"              # lea eax, [esp + 0x10]
+        b"\x50"                          # push eax
+        b"\xE8"
+    )
+    code32 += struct.pack("<i", ext32 - (base32 + len(code32) + 4))
+    code32 += b"\x89\xEC\x5D\xC3"        # mov esp, ebp; pop ebp; ret
+    text32[0 : len(code32)] = code32
+    # ext32 (cdecl): mov eax, [esp + 4]; mov eax, [eax]; add eax, 9; ret
+    text32[0x100:0x10A] = b"\x8B\x44\x24\x04\x8B\x00\x83\xC0\x09\xC3"
+
+    pe32 = tmp_path / "align16_x86.exe"
+    pe32.write_bytes(_build_pe32_minimal(bytes(text32)))
+    proj32 = karyo.create(pe32, tmp_path / "align16_x86_ws", discover_functions=False)
+    res32 = proj32.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=base32,
+            num_args=1,
+            call_boundary=karyo.CallBoundarySpec(
+                internal_ranges=[(base32, base32 + 0x80)],
+                callee_effects={
+                    ext32: karyo.CallEffect("ext32_inc9", arity=1, calling_conv="cdecl"),
+                },
+            ),
+        )
+    )
+    assert res32.ir.verify()[0]
+    ir32 = res32.ir.text
+    assert "65540" not in ir32 and "65536" not in ir32, ir32
+    m32 = re.search(r"%karyo_cstack_frame\s*=\s*alloca\s*\[(\d+)\s+x\s+i8\]", ir32)
+    assert m32 is not None and int(m32.group(1)) <= 128, ir32
+    out32 = tmp_path / "align16_x86_patched.exe"
+    proj32.patch_binary(out32, [res32.ir])
+    proj32_p = karyo.create(out32, tmp_path / "align16_x86_ver_ws", discover_functions=False)
+    for v in (0, 100, 0xCAFE):
+        orig = proj32.emulate(base32, regs={"ecx": v}, max_insns=500)
+        pat = proj32_p.emulate(base32, regs={"ecx": v}, max_insns=500)
+        assert orig.halted_cleanly and pat.halted_cleanly
+        assert pat.final_regs["eax"] == orig.final_regs["eax"] == v + 9
+
+    # 3. x86 `SelfStore` reload (`mov [ebp-0x10], &buf; mov ecx, [ebp-0x10]; push ecx; call ext`) -> compacts & matches Unicorn!
+    text_ss = bytearray(b"\xCC" * 0x300)
+    code_ss = bytearray(
+        b"\x55"                          # push ebp
+        b"\x89\xE5"                      # mov ebp, esp
+        b"\x83\xEC\x30"                  # sub esp, 0x30
+        b"\x89\x4D\xE0"                  # mov [ebp - 0x20], ecx
+        b"\x8D\x45\xE0"                  # lea eax, [ebp - 0x20] (&buf)
+        b"\x89\x45\xF0"                  # mov [ebp - 0x10], eax (SelfStore)
+        b"\x85\xD2"                      # test edx, edx (prevent constant fold of [ebp-0x10])
+        b"\x74\x03"                      # jz +3
+        b"\x89\x45\xF0"                  # mov [ebp - 0x10], eax (same slot on both paths)
+        b"\x8B\x4D\xF0"                  # mov ecx, [ebp - 0x10] (reload)
+        b"\x51"                          # push ecx
+        b"\xE8"
+    )
+    code_ss += struct.pack("<i", ext32 - (base32 + len(code_ss) + 4))
+    code_ss += b"\x89\xEC\x5D\xC3"
+    text_ss[0 : len(code_ss)] = code_ss
+    text_ss[0x100:0x10A] = b"\x8B\x44\x24\x04\x8B\x00\x83\xC0\x09\xC3"
+
+    pe_ss = tmp_path / "self_store_x86.exe"
+    pe_ss.write_bytes(_build_pe32_minimal(bytes(text_ss)))
+    proj_ss = karyo.create(pe_ss, tmp_path / "self_store_x86_ws", discover_functions=False)
+    res_ss = proj_ss.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=base32,
+            num_args=2,
+            call_boundary=karyo.CallBoundarySpec(
+                internal_ranges=[(base32, base32 + 0x80)],
+                callee_effects={
+                    ext32: karyo.CallEffect("ext32_inc9", arity=1, calling_conv="cdecl"),
+                },
+            ),
+        )
+    )
+    assert res_ss.ir.verify()[0]
+    ir_ss = res_ss.ir.text
+    assert "65540" not in ir_ss and "65536" not in ir_ss, ir_ss
+    out_ss = tmp_path / "self_store_x86_patched.exe"
+    proj_ss.patch_binary(out_ss, [res_ss.ir])
+    proj_ss_p = karyo.create(out_ss, tmp_path / "self_store_x86_ver_ws", discover_functions=False)
+    for ecx_v, edx_v in ((10, 0), (20, 1)):
+        orig = proj_ss.emulate(base32, regs={"ecx": ecx_v, "edx": edx_v}, max_insns=500)
+        pat = proj_ss_p.emulate(base32, regs={"ecx": ecx_v, "edx": edx_v}, max_insns=500)
+        assert orig.halted_cleanly and pat.halted_cleanly
+        assert pat.final_regs["eax"] == orig.final_regs["eax"] == ecx_v + 9
 
 

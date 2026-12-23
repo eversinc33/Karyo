@@ -1,25 +1,28 @@
 #include "eval_lift.hpp"
 #include "eval_walk.hpp"
 #include "post_opt.hpp"
+#include "site_probe.hpp"
 #include "state.hpp"
 
 #include <karyo/concolic_explorer.hpp>
-#include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/smt_engine.hpp>
 
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/BasicBlock.h>
-#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/IR/PassManager.h>
@@ -29,6 +32,7 @@
 #include <algorithm>
 #include <atomic>
 #include <deque>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -46,7 +50,7 @@ namespace karyo::concolic {
 
 namespace {
 
-void run_fast_clone_opt(llvm::Module& m) {
+bool run_llvm_pipeline(llvm::Module& m, const char* pipeline) {
   llvm::PassBuilder pb;
   llvm::LoopAnalysisManager lam;
   llvm::FunctionAnalysisManager fam;
@@ -58,33 +62,315 @@ void run_fast_clone_opt(llvm::Module& m) {
   pb.registerLoopAnalyses(lam);
   pb.crossRegisterProxies(lam, fam, cgam, mam);
   llvm::ModulePassManager mpm;
+  if (auto err = pb.parsePassPipeline(mpm, pipeline)) {
+    llvm::consumeError(std::move(err));
+    return false;
+  }
+  mpm.run(m, mam);
+  return true;
+}
+
+void run_fast_clone_opt(llvm::Module& m, Arch arch, const OverlayMap& overlay, bool allow_alloca_fwd) {
+  if (allow_alloca_fwd) {
+    passes::forward_alloca_loads(m);
+    passes::eliminate_dead_alloca_stores(m);
+  }
+  passes::fold_overlay_constants(m, arch, overlay);
+
   constexpr const char* kFastClonePasses =
       "function(simplifycfg,sroa,early-cse,instcombine<max-iterations=4>,adce,sroa,sccp,gvn,"
       "correlated-propagation,simplifycfg)";
-  if (auto err = pb.parsePassPipeline(mpm, kFastClonePasses)) {
-    llvm::consumeError(std::move(err));
+  if (!run_llvm_pipeline(m, kFastClonePasses)) {
+    llvm::PassBuilder pb;
+    llvm::LoopAnalysisManager lam;
+    llvm::FunctionAnalysisManager fam;
+    llvm::CGSCCAnalysisManager cgam;
+    llvm::ModuleAnalysisManager mam;
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
     pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O1).run(m, mam);
-  } else {
-    mpm.run(m, mam);
+  }
+
+  if (passes::fold_overlay_constants(m, arch, overlay) > 0) {
+    constexpr const char* kPostFoldPasses = "function(sccp,instcombine<max-iterations=4>,simplifycfg)";
+    run_llvm_pipeline(m, kPostFoldPasses);
   }
 }
 
-void anchor_dynamic_store_arenas_in_clone(llvm::Module& cloned, llvm::Function& cfn,
+bool has_const_overlay_region(const OverlayMap& overlay) {
+  for (const OverlayRegion& r : overlay.regions()) {
+    if (r.mutability == MemoryMutability::Constant && !r.data.empty()) return true;
+  }
+  return false;
+}
+
+bool has_as1_int_load(const llvm::Function& F) {
+  for (const llvm::BasicBlock& bb : F) {
+    for (const llvm::Instruction& inst : bb) {
+      const auto* li = llvm::dyn_cast<llvm::LoadInst>(&inst);
+      if (!li || li->isVolatile() || li->isAtomic() || li->getPointerAddressSpace() != kTargetAS) continue;
+      const auto* ity = llvm::dyn_cast<llvm::IntegerType>(li->getType());
+      if (!ity) continue;
+      const unsigned bw = ity->getBitWidth();
+      if (bw == 8 || bw == 16 || bw == 32 || bw == 64) return true;
+    }
+  }
+  return false;
+}
+
+bool collect_open_site_demand_loads(const llvm::Function& cfn, llvm::DenseSet<const llvm::LoadInst*>& out_loads) {
+  out_loads.clear();
+  llvm::SmallVector<const llvm::Value*, 64> wl;
+  llvm::DenseSet<const llvm::Value*> seen;
+  llvm::DenseSet<const llvm::AllocaInst*> seen_allocas;
+
+  auto push_val = [&](const llvm::Value* v) {
+    if (v && seen.insert(v).second) wl.push_back(v);
+  };
+
+  bool found_site = false;
+  for (const llvm::BasicBlock& bb : cfn) {
+    for (const llvm::Instruction& inst : bb) {
+      const auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (!call) continue;
+      const bool is_ji = call->getCalledFunction() && call->getCalledFunction()->getName() == intrinsics::kJumpIndirect;
+      const bool is_ind_tail = !call->getCalledFunction() && is_ret_like_tail(call);
+      if (!is_ji && !is_ind_tail) continue;
+      found_site = true;
+      if (is_ji && call->arg_size() >= 1) {
+        push_val(call->getArgOperand(0));
+      } else if (is_ind_tail) {
+        push_val(call->getCalledOperand());
+      }
+      if (auto rsp_b = call->getOperandBundle(intrinsics::kBundleSiteRsp)) {
+        for (const llvm::Use& u : rsp_b->Inputs)
+          push_val(u.get());
+      }
+      if (auto regs_b = call->getOperandBundle(intrinsics::kBundleSiteRegs)) {
+        for (size_t i = 1; i < regs_b->Inputs.size(); i += 2)
+          push_val(regs_b->Inputs[i].get());
+      }
+    }
+  }
+  if (!found_site) return true;
+
+  while (!wl.empty()) {
+    const llvm::Value* v = wl.pop_back_val();
+    if (const auto* li = llvm::dyn_cast<llvm::LoadInst>(v)) {
+      if (li->getPointerAddressSpace() == kTargetAS) {
+        out_loads.insert(li);
+      } else if (li->getPointerAddressSpace() == 0) {
+        const llvm::Value* base = llvm::getUnderlyingObject(li->getPointerOperand(), 32);
+        const auto* ai = llvm::dyn_cast_or_null<llvm::AllocaInst>(base);
+        if (!ai) return false;
+        if (seen_allocas.insert(ai).second) {
+          llvm::SmallVector<const llvm::Value*, 32> ptr_wl;
+          llvm::DenseSet<const llvm::Value*> ptr_seen;
+          ptr_wl.push_back(ai);
+          ptr_seen.insert(ai);
+          while (!ptr_wl.empty()) {
+            const llvm::Value* p = ptr_wl.pop_back_val();
+            for (const llvm::User* u : p->users()) {
+              if (llvm::isa<llvm::LoadInst>(u) || llvm::isa<llvm::LifetimeIntrinsic>(u) ||
+                  llvm::isa<llvm::DbgInfoIntrinsic>(u)) {
+                continue;
+              }
+              if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(u)) {
+                if (st->getPointerOperand() == p) {
+                  push_val(st->getValueOperand());
+                  push_val(st->getPointerOperand());
+                } else {
+                  return false;
+                }
+              } else if (const auto* ms = llvm::dyn_cast<llvm::MemSetInst>(u)) {
+                if (ms->getDest() == p) {
+                  push_val(ms->getValue());
+                  push_val(ms->getLength());
+                } else {
+                  return false;
+                }
+              } else if (llvm::isa<llvm::GetElementPtrInst>(u) || llvm::isa<llvm::BitCastOperator>(u) ||
+                         llvm::isa<llvm::AddrSpaceCastOperator>(u) || llvm::isa<llvm::PHINode>(u) ||
+                         llvm::isa<llvm::SelectInst>(u)) {
+                if (ptr_seen.insert(u).second) ptr_wl.push_back(u);
+              } else {
+                return false;
+              }
+            }
+          }
+        }
+      }
+      push_val(li->getPointerOperand());
+      continue;
+    }
+    if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(v)) {
+      for (const llvm::Value* op : inst->operands())
+        push_val(op);
+      continue;
+    }
+    if (const auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
+      for (const llvm::Value* op : ce->operands())
+        push_val(op);
+    }
+  }
+  return true;
+}
+
+void run_lut_clone_opt(llvm::Module& m, llvm::Function& cfn, Arch arch, const OverlayMap& overlay,
+                       bool allow_alloca_fwd) {
+  if (allow_alloca_fwd) {
+    passes::forward_alloca_loads(m);
+    passes::eliminate_dead_alloca_stores(m);
+  }
+  passes::fold_overlay_constants(m, arch, overlay);
+  run_llvm_pipeline(m, "function(sroa,early-cse,instsimplify,dse,adce,simplifycfg)");
+  if (cfn.size() <= 512 && passes::scalarize_small_byte_allocas(m) > 0) {
+    passes::fold_overlay_constants(m, arch, overlay);
+    run_llvm_pipeline(m, "function(sroa,early-cse,instsimplify,dse,adce,simplifycfg)");
+  }
+  passes::simplify_mba(m);
+  passes::fold_overlay_constants(m, arch, overlay);
+
+  auto run_scoped_fold_luts = [&]() -> uint32_t {
+    llvm::DenseSet<const llvm::LoadInst*> demand_loads;
+    const bool scoped = collect_open_site_demand_loads(cfn, demand_loads);
+    if (scoped && demand_loads.empty()) return 0;
+    return passes::fold_luts(m, arch, &overlay, 65536, scoped ? &demand_loads : nullptr);
+  };
+
+  // `passes::fold_luts` already runs an internal fixpoint loop; run one pre-GVN pass to fold raw
+  // table lookups before GVN/InstCombine can sink addresses into PHIs, then up to two post-GVN
+  // passes for lookups exposed by algebraic simplification.
+  if (run_scoped_fold_luts() > 0) {
+    run_llvm_pipeline(m, "function(early-cse,instsimplify,dse,adce,simplifycfg)");
+    passes::simplify_mba(m);
+    passes::fold_overlay_constants(m, arch, overlay);
+  }
+
+  run_llvm_pipeline(m,
+                    "function(early-cse,dse,adce,instcombine<max-iterations=4>,sccp,gvn,"
+                    "correlated-propagation,simplifycfg)");
+  passes::simplify_mba(m);
+  passes::propagate_branch_conditions(m);
+  passes::propagate_finite_sets(m);
+  passes::fold_overlay_constants(m, arch, overlay);
+
+  for (int round = 0; round < 2; ++round) {
+    const uint32_t folded = run_scoped_fold_luts();
+    const uint32_t folded_ov = passes::fold_overlay_constants(m, arch, overlay);
+    if (folded == 0 && folded_ov == 0) break;
+    run_llvm_pipeline(m, "function(early-cse,dse,adce,instcombine<max-iterations=4>,sccp,gvn,simplifycfg)");
+  }
+}
+
+bool anchor_dynamic_store_arenas_in_clone(llvm::Module& cloned, llvm::Function& cfn, Arch arch,
                                           const std::vector<MemoryArenaSpec>& arenas, int stack_alloca_idx) {
-  bool has_dyn_store = false;
+  bool has_non_stack_arena = false;
+  for (size_t i = 0; i < arenas.size(); ++i) {
+    if (static_cast<int>(i) != stack_alloca_idx && arenas[i].size > 0) {
+      has_non_stack_arena = true;
+      break;
+    }
+  }
+  if (!has_non_stack_arena) return false;
+
+  const llvm::DataLayout& dl = cloned.getDataLayout();
+  bool anchor_all_non_stack = false;
+  std::vector<uint8_t> anchor_arena(arenas.size(), 0);
+
+  auto mark_as1_write = [&](const llvm::Value* ptr, std::optional<uint64_t> access_bytes) {
+    if (anchor_all_non_stack) return;
+    auto opt_va = ptr ? ir::extract_const_target_va(ptr, dl, arch) : std::nullopt;
+    if (!opt_va || !access_bytes || *access_bytes == 0) {
+      anchor_all_non_stack = true;
+      return;
+    }
+    const VA va = ir::mask_va(*opt_va, arch);
+    const uint64_t len = *access_bytes;
+    if (std::numeric_limits<VA>::max() - va < len || (arch == Arch::X86 && va + len > (uint64_t{1} << 32))) {
+      anchor_all_non_stack = true;
+      return;
+    }
+    const VA w_hi = va + len;
+    for (size_t i = 0; i < arenas.size(); ++i) {
+      if (static_cast<int>(i) == stack_alloca_idx || arenas[i].size == 0) continue;
+      const VA a_lo = ir::mask_va(arenas[i].base_va, arch);
+      const uint64_t a_sz = arenas[i].size;
+      if (std::numeric_limits<VA>::max() - a_lo < a_sz || (arch == Arch::X86 && a_lo + a_sz > (uint64_t{1} << 32))) {
+        anchor_arena[i] = 1;
+        continue;
+      }
+      const VA a_hi = a_lo + a_sz;
+      if (va < a_hi && a_lo < w_hi) {
+        anchor_arena[i] = 1;
+      }
+    }
+  };
+
+  auto type_store_bytes = [&](llvm::Type* ty) -> std::optional<uint64_t> {
+    const llvm::TypeSize tsz = dl.getTypeStoreSize(ty);
+    if (tsz.isScalable() || tsz.getFixedValue() == 0) return std::nullopt;
+    return tsz.getFixedValue();
+  };
+
   for (const llvm::BasicBlock& bb : cfn) {
     for (const llvm::Instruction& inst : bb) {
       if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-        if (st->getPointerAddressSpace() == kTargetAS && !llvm::isa<llvm::Constant>(st->getPointerOperand())) {
-          has_dyn_store = true;
-          break;
+        if (st->getPointerAddressSpace() == kTargetAS) {
+          mark_as1_write(st->getPointerOperand(), type_store_bytes(st->getValueOperand()->getType()));
         }
+      } else if (const auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&inst)) {
+        if (rmw->getPointerAddressSpace() == kTargetAS) {
+          mark_as1_write(rmw->getPointerOperand(), type_store_bytes(rmw->getValOperand()->getType()));
+        }
+      } else if (const auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&inst)) {
+        if (cx->getPointerAddressSpace() == kTargetAS) {
+          mark_as1_write(cx->getPointerOperand(), type_store_bytes(cx->getNewValOperand()->getType()));
+        }
+      } else if (const auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(&inst)) {
+        if (mi->getDestAddressSpace() == kTargetAS) {
+          std::optional<uint64_t> len_opt;
+          if (const auto* lci = llvm::dyn_cast<llvm::ConstantInt>(mi->getLength());
+              lci && lci->getBitWidth() <= 64 && lci->getZExtValue() > 0) {
+            len_opt = lci->getZExtValue();
+          }
+          mark_as1_write(mi->getRawDest(), len_opt);
+        }
+      } else if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        if (llvm::isa<llvm::DbgInfoIntrinsic>(cb) || llvm::isa<llvm::LifetimeIntrinsic>(cb)) continue;
+        if (cb->doesNotAccessMemory() || cb->onlyReadsMemory() || cb->onlyAccessesInaccessibleMemory()) continue;
+        if (const llvm::Function* cal = cb->getCalledFunction()) {
+          const llvm::StringRef name = cal->getName();
+          if (name == intrinsics::kJumpIndirect || name == intrinsics::kEntryReg ||
+              name.starts_with(intrinsics::kClobberRegPrefix) || name == intrinsics::kClobberRange ||
+              name == intrinsics::kUnexplored || name == intrinsics::kFastFail || name == intrinsics::kSymKeepArena ||
+              name == intrinsics::kSymKeepCloneArena || name == intrinsics::kX86Cpuid ||
+              name == intrinsics::kX86Rdtsc || name == intrinsics::kX86Rdtscp) {
+            continue;
+          }
+        }
+        anchor_all_non_stack = true;
+      }
+      if (anchor_all_non_stack) break;
+    }
+    if (anchor_all_non_stack) break;
+  }
+
+  bool any_marked = anchor_all_non_stack;
+  if (!any_marked) {
+    for (uint8_t m : anchor_arena) {
+      if (m) {
+        any_marked = true;
+        break;
       }
     }
-    if (has_dyn_store) break;
   }
-  if (!has_dyn_store) return;
+  if (!any_marked) return false;
 
+  bool anchored_any = false;
   auto* keep_ty = llvm::FunctionType::get(llvm::Type::getVoidTy(cloned.getContext()),
                                           {llvm::PointerType::get(cloned.getContext(), 0)}, false);
   auto keep_fn = cloned.getOrInsertFunction(intrinsics::kSymKeepCloneArena, keep_ty);
@@ -93,123 +379,174 @@ void anchor_dynamic_store_arenas_in_clone(llvm::Module& cloned, llvm::Function& 
     if (!ai) continue;
     for (size_t i = 0; i < arenas.size(); ++i) {
       if (static_cast<int>(i) == stack_alloca_idx || arenas[i].size == 0) continue;
+      if (!anchor_all_non_stack && !anchor_arena[i]) continue;
       const std::string aname =
           arenas[i].name.empty() ? ("karyo_arena_" + std::to_string(i)) : sanitize_ident(arenas[i].name);
       if (ai->getName() == aname) {
         llvm::IRBuilder<> kb(ai->getNextNode());
         kb.CreateCall(keep_fn, {ai});
+        anchored_any = true;
         break;
       }
     }
   }
+  return anchored_any;
 }
 
-std::optional<std::pair<VA, bool>> resolve_probed_rsp(llvm::Value* v, const llvm::AllocaInst* cstack, VA stack_base,
-                                                      unsigned ptr_bits, const llvm::DataLayout& dl, int depth = 0) {
-  if (!v || depth > 8) return std::nullopt;
-  const uint64_t ptr_mask = (ptr_bits >= 64) ? ~uint64_t{0} : ((uint64_t{1} << ptr_bits) - 1u);
-  if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v); ci && ci->getBitWidth() <= 64) {
-    return std::make_pair(ci->getZExtValue() & ptr_mask, false);
+std::string resolve_compact_reg_name(const EvalRegLayout& layout, uint64_t compact_off) {
+  for (const auto& cr : layout.compact_regs()) {
+    if (cr.compact_off == compact_off) return cr.name;
   }
-  if (!cstack) return std::nullopt;
-  if (auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v)) {
-    if (!ir::is_full_width_ptrtoint(pti, dl)) return std::nullopt;
-    llvm::APInt ap_off = ir::gep_offset_apint(dl, pti->getPointerOperand());
-    llvm::Value* base = pti->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, ap_off, true);
-    if (base == cstack) {
-      return std::make_pair((stack_base + static_cast<uint64_t>(ap_off.getSExtValue())) & ptr_mask, true);
+  for (const auto& cr : layout.compact_regs()) {
+    if (compact_off >= cr.compact_off && compact_off < cr.compact_off + cr.size) return cr.name;
+  }
+  std::ostringstream oss;
+  oss << "reg_0x" << std::hex << compact_off;
+  return oss.str();
+}
+
+ConcolicWalkProfile build_walk_profile(const EvalWalk& walk, const EvalWalkEnv& env, const ConcolicReport& rep,
+                                       const std::vector<uint8_t>& reachable, bool hit_refine_block_cap) {
+  ConcolicWalkProfile profile;
+
+  std::unordered_set<VA> unknown_vas;
+  std::unordered_set<std::string> unknown_syms;
+  for (const UnknownApiDiagnostic& diag : rep.unknown_apis) {
+    if (diag.synth_va != 0) unknown_vas.insert(diag.synth_va);
+    if (diag.iat_va != 0) unknown_vas.insert(diag.iat_va);
+    if (!diag.name.empty()) {
+      unknown_syms.insert(diag.name);
+      unknown_syms.insert(intrinsics::kSymIatPrefix.str() + diag.name);
+      if (!diag.dll.empty()) {
+        unknown_syms.insert(diag.dll + "!" + diag.name);
+      }
     }
-    return std::nullopt;
   }
-  if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
-    if (bo->getOpcode() == llvm::Instruction::Add) {
-      for (unsigned side = 0; side < 2; ++side) {
-        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(side)); ci && ci->getBitWidth() <= 64) {
-          if (auto base_r = resolve_probed_rsp(bo->getOperand(1 - side), cstack, stack_base, ptr_bits, dl, depth + 1);
-              base_r && base_r->second) {
-            return std::make_pair((base_r->first + static_cast<uint64_t>(ci->getSExtValue())) & ptr_mask, true);
-          }
+
+  struct LoopHeaderAgg {
+    uint32_t revisit_count = 0;
+    std::set<std::string> widened_regs;
+    std::unordered_set<uint64_t> widened_mem_slots;
+  };
+
+  std::unordered_map<VA, WalkHotVa> hot_by_va;
+  std::unordered_map<VA, LoopHeaderAgg> loop_by_va;
+  std::map<std::pair<VA, std::string>, WalkExternalCallSummary> call_by_key;
+
+  for (const WalkNode& n : walk.nodes()) {
+    if (n.dead || n.id >= reachable.size() || !reachable[n.id] || walk.is_pending(n.id)) continue;
+    ++profile.total_live_nodes;
+
+    auto& hv = hot_by_va[n.addr];
+    hv.va = n.addr;
+    ++hv.node_count;
+    hv.total_revisits += n.revisit_count;
+    hv.max_splits = std::max(hv.max_splits, n.key.base.split_id);
+    hv.is_loop_header = hv.is_loop_header || n.is_loop_header;
+
+    if (n.is_loop_header) {
+      ++profile.loop_header_count;
+      auto& la = loop_by_va[n.addr];
+      la.revisit_count += n.revisit_count;
+      for (const WalkMerge& m : n.merges) {
+        if (!m.memory) {
+          la.widened_regs.insert(resolve_compact_reg_name(env.layout(), m.at));
+        } else {
+          la.widened_mem_slots.insert(m.at);
         }
       }
-    } else if (bo->getOpcode() == llvm::Instruction::Sub) {
-      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); ci && ci->getBitWidth() <= 64) {
-        if (auto base_r = resolve_probed_rsp(bo->getOperand(0), cstack, stack_base, ptr_bits, dl, depth + 1);
-            base_r && base_r->second) {
-          return std::make_pair((base_r->first - static_cast<uint64_t>(ci->getSExtValue())) & ptr_mask, true);
-        }
+    }
+
+    if (n.call.has_value()) {
+      const WalkCall& wc = *n.call;
+      const auto key = std::make_pair(wc.target_va, wc.symbol);
+      auto [cit, inserted] = call_by_key.try_emplace(key);
+      WalkExternalCallSummary& cs = cit->second;
+      if (inserted) {
+        cs.target_va = wc.target_va;
+        cs.symbol_name = wc.symbol;
+        cs.abi_known = true;
+        cs.preserves_const_overlay = true;
+      }
+      ++cs.call_count;
+      cs.preserves_const_overlay = cs.preserves_const_overlay && (!wc.is_indirect && !wc.clobber_constant_memory);
+      if ((wc.target_va != 0 && unknown_vas.contains(wc.target_va)) ||
+          (!wc.symbol.empty() && unknown_syms.contains(wc.symbol))) {
+        cs.abi_known = false;
       }
     }
   }
-  return std::nullopt;
-}
 
-bool collect_exec_finite_targets(llvm::Value* target_expr, const OverlayMap& overlay,
-                                 const std::vector<std::pair<VA, VA>>& exec_ranges, VA sentinel_va,
-                                 const std::unordered_map<VA, IATImportBinding>& synth_imports,
-                                 std::vector<VA>& out_vas) {
-  FiniteDomainOptions fd_opts;
-  fd_opts.strict_01 = true;
-  fd_opts.max_leaves = 14;
-  fd_opts.max_targets = 64;
-  fd_opts.reject_undef_poison_freeze = true;
-  FiniteTargets ft = collect_finite_targets(target_expr, fd_opts);
-  if (!ft.is_proven()) return false;
-
-  std::vector<VA> raw;
-  raw.reserve(ft.values.size());
-  for (const llvm::APInt& ap : ft.values) {
-    if (ap.getActiveBits() > 64) return false;
-    raw.push_back(static_cast<VA>(ap.getZExtValue()));
-  }
-  for (VA va : raw) {
-    const bool valid = (va == sentinel_va) || synth_imports.contains(va) ||
-                       (in_va_ranges(va, exec_ranges) && overlay.is_mapped(va, 1));
-    if (!valid) {
-      out_vas.clear();
-      return false;
-    }
-    out_vas.push_back(va);
-  }
-  return !out_vas.empty();
-}
-
-bool is_ret_like_tail(const llvm::CallInst* call) {
-  const llvm::BasicBlock* pbb = call->getParent();
-  if (!pbb) return false;
-  for (const llvm::Instruction* cur = call->getNextNode(); cur != nullptr; cur = cur->getNextNode()) {
-    if (llvm::isa<llvm::ReturnInst>(cur)) return true;
-    if (auto* br = llvm::dyn_cast<llvm::BranchInst>(cur)) {
-      if (!br->isUnconditional()) return false;
-      const llvm::BasicBlock* dst = br->getSuccessor(0);
-      for (const auto& di : *dst) {
-        if (!llvm::isa<llvm::PHINode>(&di) && !llvm::isa<llvm::ReturnInst>(&di)) return false;
+  auto pick_best_va = [&](auto metric) -> VA {
+    bool found = false;
+    VA best_va = 0;
+    uint64_t best_val = 0;
+    for (const auto& [va, hv] : hot_by_va) {
+      const uint64_t val = static_cast<uint64_t>(metric(hv));
+      if (!found || val > best_val || (val == best_val && va < best_va)) {
+        found = true;
+        best_va = va;
+        best_val = val;
       }
-      return llvm::isa<llvm::ReturnInst>(dst->getTerminator());
     }
-    if (cur->mayHaveSideEffects() || cur->mayReadOrWriteMemory()) return false;
-  }
-  return false;
-}
+    return best_va;
+  };
 
-std::string get_site_md_bname(const llvm::CallInst* call) {
-  if (!call) return {};
-  if (auto* md = call->getMetadata(intrinsics::kMdSite); md && md->getNumOperands() >= 1) {
-    if (auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0))) {
-      return mds->getString().str();
-    }
+  if (rep.max_nodes_hits > 0) {
+    profile.budget_hit = "max_nodes";
+    profile.budget_hit_va = pick_best_va([](const WalkHotVa& hv) { return hv.node_count; });
+  } else if (rep.revisit_cap_hits > 0) {
+    profile.budget_hit = "max_node_revisits";
+    profile.budget_hit_va = pick_best_va([](const WalkHotVa& hv) { return hv.total_revisits; });
+  } else if (rep.split_cap_hits > 0) {
+    profile.budget_hit = "max_node_splits";
+    profile.budget_hit_va = pick_best_va([](const WalkHotVa& hv) { return hv.max_splits; });
+  } else if (hit_refine_block_cap) {
+    profile.budget_hit = "max_refine_blocks";
   }
-  return {};
-}
 
-uint64_t get_jump_indirect_site_id(const llvm::CallInst* call) {
-  if (!call || !call->getCalledFunction() || call->getCalledFunction()->getName() != intrinsics::kJumpIndirect ||
-      call->arg_size() < 3) {
-    return 0;
+  profile.hot_vas.reserve(hot_by_va.size());
+  for (auto& [_, hv] : hot_by_va) {
+    profile.hot_vas.push_back(hv);
   }
-  if (auto* csid = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(2)); csid && csid->getBitWidth() <= 64) {
-    return csid->getZExtValue();
+  std::sort(profile.hot_vas.begin(), profile.hot_vas.end(), [](const WalkHotVa& a, const WalkHotVa& b) {
+    const uint64_t sa = static_cast<uint64_t>(a.node_count) + a.total_revisits;
+    const uint64_t sb = static_cast<uint64_t>(b.node_count) + b.total_revisits;
+    if (sa != sb) return sa > sb;
+    return a.va < b.va;
+  });
+  constexpr size_t kMaxHotVas = 24;
+  if (profile.hot_vas.size() > kMaxHotVas) {
+    profile.hot_vas.resize(kMaxHotVas);
   }
-  return 0;
+
+  profile.loop_headers.reserve(loop_by_va.size());
+  for (auto& [va, la] : loop_by_va) {
+    WalkLoopHeaderInfo info;
+    info.va = va;
+    info.revisit_count = la.revisit_count;
+    info.widened_regs.assign(la.widened_regs.begin(), la.widened_regs.end());
+    info.widened_stack_slots = static_cast<uint32_t>(la.widened_mem_slots.size());
+    profile.loop_headers.push_back(std::move(info));
+  }
+  std::sort(profile.loop_headers.begin(), profile.loop_headers.end(),
+            [](const WalkLoopHeaderInfo& a, const WalkLoopHeaderInfo& b) {
+              if (a.revisit_count != b.revisit_count) return a.revisit_count > b.revisit_count;
+              return a.va < b.va;
+            });
+
+  profile.external_calls.reserve(call_by_key.size());
+  for (auto& [_, cs] : call_by_key) {
+    profile.external_calls.push_back(std::move(cs));
+  }
+  std::sort(profile.external_calls.begin(), profile.external_calls.end(),
+            [](const WalkExternalCallSummary& a, const WalkExternalCallSummary& b) {
+              if (a.call_count != b.call_count) return a.call_count > b.call_count;
+              if (a.target_va != b.target_va) return a.target_va < b.target_va;
+              return a.symbol_name < b.symbol_name;
+            });
+
+  return profile;
 }
 
 }  // namespace
@@ -240,6 +577,8 @@ class ExplorerSession {
   }
 
   ConcolicReport run(std::shared_ptr<ConcolicSession> self_sess) {
+    hit_refine_block_cap_ = false;
+    walk_->clear_dirty_nodes();
     walk_->run();
     run_indirect_refinement_rounds();
     return build_report(std::move(self_sess));
@@ -247,6 +586,8 @@ class ExplorerSession {
 
   ConcolicReport resume(const OverlayMap& overlay, const ConcolicResumeOptions& resume_opts,
                         std::shared_ptr<ConcolicSession> self_sess) {
+    hit_refine_block_cap_ = false;
+    walk_->clear_dirty_nodes();
     env_->update_for_resume(overlay, resume_opts.updated_options);
     if (resume_opts.updated_options) {
       walk_->clear_declared_extern_sigs();
@@ -342,6 +683,7 @@ class ExplorerSession {
       std::unordered_map<uint64_t, std::pair<bool, std::vector<VA>>> per_site;
       for (const llvm::Function& cfn : cleaned->module()) {
         if (cfn.isDeclaration()) continue;
+        std::optional<llvm::DominatorTree> cfn_dt;
         for (const llvm::BasicBlock& cbb : cfn) {
           for (const llvm::Instruction& inst : cbb) {
             auto* call = const_cast<llvm::CallInst*>(llvm::dyn_cast<llvm::CallInst>(&inst));
@@ -371,45 +713,62 @@ class ExplorerSession {
             if (!target_expr) continue;
 
             std::vector<uint64_t> matched_sids;
-            if (ji_site_id != 0 && is_eligible(ji_site_id)) {
-              matched_sids.push_back(ji_site_id);
-            }
-            if (matched_sids.empty()) {
-              const std::string md_bn = get_site_md_bname(call);
-              if (!md_bn.empty()) {
-                if (auto it = last_bname_to_site_id_.find(md_bn);
-                    it != last_bname_to_site_id_.end() && is_eligible(it->second)) {
-                  matched_sids.push_back(it->second);
-                }
+            const std::string md_bn = get_site_md_bname(call);
+            if (ji_site_id != 0) {
+              if (is_eligible(ji_site_id)) {
+                matched_sids.push_back(ji_site_id);
+              } else {
+                continue;
               }
-            }
-            if (matched_sids.empty()) {
-              size_t tail_count = 0;
-              for (const WalkNode& n : walk_->nodes()) {
-                if (!n.dead && n.term.open_site && n.term.open_site->xfer_kind == WalkIndirectXferKind::TailCall &&
-                    is_eligible(n.term.open_site->site_id)) {
-                  ++tail_count;
-                }
+            } else if (!md_bn.empty()) {
+              if (auto it = last_bname_to_site_id_.find(md_bn);
+                  it != last_bname_to_site_id_.end() && is_eligible(it->second)) {
+                matched_sids.push_back(it->second);
+              } else {
+                continue;
               }
-              for (const WalkNode& n : walk_->nodes()) {
-                if (n.dead || walk_->is_pending(n.id) || !n.term.open_site || !is_eligible(n.term.open_site->site_id)) {
-                  continue;
+            } else {
+              if (is_ji && ji_insn_va != 0) {
+                uint64_t unique_sid = 0;
+                bool unique_is_non_switch = false;
+                size_t total_at_va = 0;
+                for (const WalkNode& n : walk_->nodes()) {
+                  if (n.dead || walk_->is_pending(n.id) || !n.term.open_site) continue;
+                  const WalkOpenIndirect& s = *n.term.open_site;
+                  if (s.xfer_kind != WalkIndirectXferKind::TailCall && s.insn_va == ji_insn_va) {
+                    ++total_at_va;
+                    unique_sid = s.site_id;
+                    unique_is_non_switch = (n.term.kind != WalkTerminator::Kind::Switch);
+                  }
                 }
-                const WalkOpenIndirect& s = *n.term.open_site;
-                if (is_ji && s.xfer_kind != WalkIndirectXferKind::TailCall &&
-                    n.term.kind != WalkTerminator::Kind::Switch && ji_insn_va != 0 && s.insn_va == ji_insn_va) {
-                  matched_sids.push_back(s.site_id);
-                } else if (is_ind_tail && s.xfer_kind == WalkIndirectXferKind::TailCall && tail_count == 1) {
-                  matched_sids.push_back(s.site_id);
+                if (total_at_va == 1 && unique_is_non_switch && is_eligible(unique_sid)) {
+                  matched_sids.push_back(unique_sid);
+                }
+              } else if (is_ind_tail) {
+                uint64_t unique_sid = 0;
+                size_t total_tail = 0;
+                for (const WalkNode& n : walk_->nodes()) {
+                  if (n.dead || walk_->is_pending(n.id) || !n.term.open_site) continue;
+                  const WalkOpenIndirect& s = *n.term.open_site;
+                  if (s.xfer_kind == WalkIndirectXferKind::TailCall) {
+                    ++total_tail;
+                    unique_sid = s.site_id;
+                  }
+                }
+                if (total_tail == 1 && is_eligible(unique_sid)) {
+                  matched_sids.push_back(unique_sid);
                 }
               }
             }
             if (matched_sids.empty()) continue;
 
+            if (!cfn_dt.has_value()) {
+              cfn_dt.emplace(const_cast<llvm::Function&>(cfn));
+            }
             std::vector<VA> exec_tgts;
-            const bool finite_ok =
-                collect_exec_finite_targets(target_expr, env_->overlay(), env_->exec_ranges(), env_->opts().sentinel_va,
-                                            env_->synth_imports(), exec_tgts);
+            const bool finite_ok = collect_exec_finite_targets(
+                target_expr, cleaned->module().getDataLayout(), env_->ptr_bits(), env_->overlay(), env_->exec_ranges(),
+                env_->opts().sentinel_va, env_->synth_imports(), exec_tgts, &*cfn_dt);
             for (uint64_t sid : matched_sids) {
               auto [pit, _] = per_site.try_emplace(sid, true, std::vector<VA>{});
               auto& entry = pit->second;
@@ -432,8 +791,43 @@ class ExplorerSession {
       }
     }
 
-    // Recover constant RSP via `"karyo.rsp"` operand bundles for scheduled sites whose snapshot lost SP.
-    recover_constant_rsp_for_sites(pending_rsp_sids, pruned_any);
+    // Recover constant RSP (and opt-in constant GPRs via `recover_regs` / shadow-stack slots)
+    // from `"karyo.rsp"` / `"karyo.regs"` operand bundles and reaching stack stores: first from
+    // caller-supplied `resume_module` (if it retains internal site bundles), then via a fast
+    // coalesced clone pass on `last_raw_lift_`. Skipped when `probe_resume_ir_state` is false.
+    if (resume_opts.probe_resume_ir_state) {
+      std::unordered_set<uint64_t> gpr_probe_sids;
+      std::unordered_map<uint64_t, std::vector<VA>> planned_targets_by_sid;
+      bool want_mem_recovery = false;
+      for (uint64_t sid : pending_rsp_sids) {
+        if (env_->opts().indirect.recover_regs) {
+          gpr_probe_sids.insert(sid);
+        }
+        if (!want_mem_recovery) {
+          if (const WalkNode* sn = walk_->find_site_node(sid); sn && sn->term.open_site) {
+            if (site_needs_mem_recovery(*sn->term.open_site)) {
+              want_mem_recovery = true;
+            }
+          }
+        }
+        if (auto pit = planned.find(sid); pit != planned.end()) {
+          planned_targets_by_sid[sid] = pit->second.targets;
+        }
+      }
+      const FrozenSiteSnapshotMap frozen_snaps = snapshot_open_sites(pending_rsp_sids);
+      if ((env_->opts().indirect.recover_rsp_on_resume || !gpr_probe_sids.empty() || want_mem_recovery) &&
+          resume_opts.resume_module && !pending_rsp_sids.empty()) {
+        for (const llvm::Function& cfn : resume_opts.resume_module->module()) {
+          if (!cfn.isDeclaration()) {
+            probe_site_state_from_func(*env_, *walk_, cfn, pending_rsp_sids, last_bname_to_site_id_,
+                                       gpr_probe_sids.empty() ? nullptr : &gpr_probe_sids, &planned_targets_by_sid,
+                                       &frozen_snaps);
+          }
+        }
+      }
+      recover_constant_state_for_sites(pending_rsp_sids, gpr_probe_sids, pruned_any, &planned_targets_by_sid,
+                                       &frozen_snaps);
+    }
 
     // Inject planned targets (recording ancestors for cycle-closing switch preservation).
     std::vector<PendingCycleSwitch> pending_cycles;
@@ -448,7 +842,7 @@ class ExplorerSession {
     if (any_expanded || walk_->has_pending_work()) {
       walk_->continue_run();
       finalize_pending_cycles(pending_cycles);
-      run_indirect_refinement_rounds();
+      run_indirect_refinement_rounds(/*allow_state_recovery=*/resume_opts.probe_resume_ir_state);
     }
     return build_report(std::move(self_sess));
   }
@@ -460,6 +854,28 @@ class ExplorerSession {
     std::unordered_set<uint32_t> ancestors;
     std::vector<uint32_t> added_case_nodes;
   };
+
+  FrozenSiteSnapshotMap snapshot_open_sites(const std::unordered_set<uint64_t>& sids) const {
+    FrozenSiteSnapshotMap out;
+    out.reserve(sids.size());
+    for (uint64_t sid : sids) {
+      if (const WalkNode* sn = walk_->find_site_node(sid); sn && sn->term.open_site) {
+        out.emplace(sid, FrozenSiteSnapshot{sn->term.open_site->state_snapshot, sn->term.open_site->meta_snapshot});
+      }
+    }
+    return out;
+  }
+
+  FrozenSiteSnapshotMap snapshot_all_open_sites() const {
+    FrozenSiteSnapshotMap out;
+    for (const WalkNode& wn : walk_->nodes()) {
+      if (!wn.dead && wn.term.open_site) {
+        out.emplace(wn.term.open_site->site_id,
+                    FrozenSiteSnapshot{wn.term.open_site->state_snapshot, wn.term.open_site->meta_snapshot});
+      }
+    }
+    return out;
+  }
 
   bool targets_valid_for_site(const WalkOpenIndirect& site, const std::vector<VA>& targets) const {
     if (targets.empty()) return false;
@@ -546,94 +962,120 @@ class ExplorerSession {
     }
   }
 
-  void recover_constant_rsp_for_sites(const std::unordered_set<uint64_t>& candidate_sids, bool force_relift) {
-    if (!env_->opts().indirect.recover_rsp_on_resume || candidate_sids.empty()) return;
+  bool site_needs_mem_recovery(const WalkOpenIndirect& site) const {
+    const auto& opts = env_->opts();
+    const auto& nk = opts.node_key;
+    if (nk.custom_key_fn && opts.indirect.recover_regs) return true;
+    const bool check_vpc = has_mem_state_expr(nk.vpc_expr);
+    bool check_any_ke = false;
+    for (const auto& ke : nk.key_exprs) {
+      if (has_mem_state_expr(ke)) {
+        check_any_ke = true;
+        break;
+      }
+    }
+    if (!check_vpc && !check_any_ke) return false;
+    EvalStateView view(site.state_snapshot, site.meta_snapshot, env_->overlay(), env_->layout(), opts, env_->arenas(),
+                       site.insn_va);
+    if (check_vpc && !view.eval(*nk.vpc_expr).has_value()) return true;
+    for (const auto& ke : nk.key_exprs) {
+      if (has_mem_state_expr(ke) && !view.eval(*ke).has_value()) return true;
+    }
+    return false;
+  }
+
+  void recover_constant_state_for_sites(
+      const std::unordered_set<uint64_t>& candidate_sids, const std::unordered_set<uint64_t>& gpr_candidate_sids,
+      bool force_relift, const std::unordered_map<uint64_t, std::vector<VA>>* planned_targets_by_sid = nullptr,
+      const FrozenSiteSnapshotMap* caller_frozen = nullptr) {
+    const bool want_rsp = env_->opts().indirect.recover_rsp_on_resume;
+    const bool want_gprs = env_->opts().indirect.recover_regs && !gpr_candidate_sids.empty();
+    const bool has_mem_keys = has_mem_key_exprs(env_->opts());
+    const bool want_mem = has_mem_keys || (want_gprs && env_->opts().node_key.custom_key_fn != nullptr);
+    if ((!want_rsp && !want_gprs && !want_mem) || candidate_sids.empty()) return;
     const uint32_t sp_off = env_->layout().sp_off();
     const uint32_t pb = env_->ptr_bytes();
 
     std::unordered_set<uint64_t> probe_sids;
+    std::unordered_set<uint64_t> active_gpr_sids;
     for (uint64_t sid : candidate_sids) {
       const WalkNode* n = walk_->find_site_node(sid);
-      if (n && n->term.open_site && !n->term.open_site->state_snapshot.read_known_reg(sp_off, pb).has_value()) {
-        probe_sids.insert(sid);
-      }
+      if (!n || !n->term.open_site) continue;
+      const WalkOpenIndirect& site = *n->term.open_site;
+      const bool needs_rsp = want_rsp && !site.state_snapshot.read_known_reg(sp_off, pb).has_value();
+      const bool needs_gpr = want_gprs && gpr_candidate_sids.contains(sid) && (!site.sym_gpr_vals.empty() || needs_rsp);
+      const bool needs_mem = (want_gprs || has_mem_keys) && site_needs_mem_recovery(site);
+      if (needs_rsp || needs_gpr || needs_mem) probe_sids.insert(sid);
+      if (needs_gpr) active_gpr_sids.insert(sid);
     }
     if (probe_sids.empty()) return;
 
-    if (!last_raw_lift_ || force_relift) {
+    std::optional<FrozenSiteSnapshotMap> local_frozen;
+    const FrozenSiteSnapshotMap* frozen_ptr = caller_frozen;
+    if (!frozen_ptr) {
+      local_frozen = snapshot_open_sites(probe_sids);
+      frozen_ptr = &*local_frozen;
+    }
+
+    if (!last_raw_lift_ || !last_raw_lift_->module || force_relift) {
       last_raw_lift_ = lift_eval_walk(*walk_, fname_, /*attach_site_bundles=*/true);
       rebuild_bname_map();
     }
     llvm::Module& raw_mod = last_raw_lift_->module->module();
     llvm::Function* raw_fn = raw_mod.getFunction(fname_);
-    if (!raw_fn || raw_fn->size() > 8192) return;
+    if (!raw_fn) return;
 
     auto cloned = llvm::CloneModule(raw_mod);
     auto* cfn = cloned->getFunction(fname_);
     if (!cfn) return;
 
-    llvm::AllocaInst* cstack = nullptr;
-    std::string stk_name;
-    const int sidx = env_->stack_alloca_idx();
-    if (sidx >= 0 && static_cast<size_t>(sidx) < env_->arenas().size()) {
-      const auto& sar = env_->arenas()[static_cast<size_t>(sidx)];
-      stk_name = sar.name.empty() ? ("karyo_arena_" + std::to_string(sidx)) : sanitize_ident(sar.name);
-      for (llvm::Instruction& I : cfn->getEntryBlock()) {
-        if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I); ai && ai->getName() == stk_name) {
-          cstack = ai;
-          break;
-        }
-      }
+    run_llvm_pipeline(*cloned, "function(simplifycfg)");
+    const uint32_t max_refine = env_->opts().indirect.max_refine_blocks;
+    if (max_refine > 0 && cfn->size() > max_refine) {
+      hit_refine_block_cap_ = true;
+      return;
     }
 
-    if (env_->opts().memory.symbolic_store_invalidates_stack) {
-      anchor_dynamic_store_arenas_in_clone(*cloned, *cfn, env_->arenas(), sidx);
+    const bool has_anchored_arenas =
+        anchor_dynamic_store_arenas_in_clone(*cloned, *cfn, env_->arch(), env_->arenas(), env_->stack_alloca_idx());
+    run_fast_clone_opt(*cloned, env_->arch(), env_->overlay(), /*allow_alloca_fwd=*/!has_anchored_arenas);
+    if (cfn->size() <= 512 && passes::scalarize_small_byte_allocas(*cloned) > 0) {
+      run_fast_clone_opt(*cloned, env_->arch(), env_->overlay(), /*allow_alloca_fwd=*/!has_anchored_arenas);
     }
-    run_fast_clone_opt(*cloned);
 
-    const VA cstack_base = (sidx >= 0 && static_cast<size_t>(sidx) < env_->arenas().size())
-                               ? env_->arenas()[static_cast<size_t>(sidx)].base_va
-                               : env_->opts().stack_base;
-    const llvm::DataLayout& cdl = cloned->getDataLayout();
+    probe_site_state_from_func(*env_, *walk_, *cfn, probe_sids, last_bname_to_site_id_,
+                               active_gpr_sids.empty() ? nullptr : &active_gpr_sids, planned_targets_by_sid,
+                               frozen_ptr);
 
-    std::unordered_map<uint64_t, std::pair<bool, std::optional<std::pair<VA, bool>>>> probed;
-    for (llvm::BasicBlock& cbb : *cfn) {
-      for (llvm::Instruction& I : cbb) {
-        auto* call = llvm::dyn_cast<llvm::CallInst>(&I);
-        if (!call) continue;
-        auto rsp_bundle = call->getOperandBundle(intrinsics::kBundleSiteRsp);
-        if (!rsp_bundle || rsp_bundle->Inputs.size() != 1) continue;
-
-        uint64_t sid = get_jump_indirect_site_id(call);
-        if (sid == 0) {
-          const std::string bn = get_site_md_bname(call);
-          if (auto it = last_bname_to_site_id_.find(bn); it != last_bname_to_site_id_.end()) {
-            sid = it->second;
+    if (env_->opts().indirect.refine_fold_luts && has_const_overlay_region(env_->overlay()) && has_as1_int_load(*cfn)) {
+      bool needs_lut_probe = !active_gpr_sids.empty();
+      if (!needs_lut_probe) {
+        for (uint64_t sid : probe_sids) {
+          const WalkNode* n = walk_->find_site_node(sid);
+          if (n && n->term.open_site &&
+              (!n->term.open_site->state_snapshot.read_known_reg(sp_off, pb).has_value() ||
+               site_needs_mem_recovery(*n->term.open_site))) {
+            needs_lut_probe = true;
+            break;
           }
         }
-        if (sid == 0 || !probe_sids.contains(sid)) continue;
-
-        auto [pit, _] = probed.try_emplace(sid, true, std::nullopt);
-        auto& entry = pit->second;
-        if (!entry.first) continue;
-        auto res_rsp = resolve_probed_rsp(rsp_bundle->Inputs[0].get(), cstack, cstack_base, env_->ptr_bits(), cdl);
-        if (!res_rsp) {
-          entry.first = false;
-          entry.second.reset();
-          continue;
-        }
-        if (!entry.second.has_value()) {
-          entry.second = *res_rsp;
-        } else if (*entry.second != *res_rsp) {
-          entry.first = false;
-          entry.second.reset();
-        }
       }
-    }
-
-    for (const auto& [sid, pr] : probed) {
-      if (pr.first && pr.second.has_value()) {
-        walk_->recover_site_rsp(sid, pr.second->first, pr.second->second);
+      if (needs_lut_probe) {
+        auto lut_cloned = llvm::CloneModule(raw_mod);
+        if (auto* lut_cfn = lut_cloned->getFunction(fname_)) {
+          run_llvm_pipeline(*lut_cloned, "function(simplifycfg)");
+          if (max_refine == 0 || lut_cfn->size() <= max_refine) {
+            const bool lut_anchored = anchor_dynamic_store_arenas_in_clone(*lut_cloned, *lut_cfn, env_->arch(),
+                                                                           env_->arenas(), env_->stack_alloca_idx());
+            run_lut_clone_opt(*lut_cloned, *lut_cfn, env_->arch(), env_->overlay(),
+                              /*allow_alloca_fwd=*/!lut_anchored);
+            probe_site_state_from_func(*env_, *walk_, *lut_cfn, probe_sids, last_bname_to_site_id_,
+                                       active_gpr_sids.empty() ? nullptr : &active_gpr_sids, planned_targets_by_sid,
+                                       frozen_ptr);
+          } else {
+            hit_refine_block_cap_ = true;
+          }
+        }
       }
     }
   }
@@ -647,7 +1089,7 @@ class ExplorerSession {
     return false;
   }
 
-  void run_indirect_refinement_rounds() {
+  void run_indirect_refinement_rounds(bool allow_state_recovery = true) {
     const auto& ind = env_->opts().indirect;
     if (ind.max_rounds == 0 || (!ind.finite_domain && !ind.use_smt)) return;
 
@@ -656,71 +1098,136 @@ class ExplorerSession {
         break;
       }
 
+      const FrozenSiteSnapshotMap round_frozen_snaps =
+          allow_state_recovery ? snapshot_all_open_sites() : FrozenSiteSnapshotMap{};
+
       EvalLiftResult lifted = lift_eval_walk(*walk_, fname_, /*attach_site_bundles=*/true);
       llvm::Module& raw_mod = lifted.module->module();
       llvm::Function* raw_fn = raw_mod.getFunction(fname_);
-      if (!raw_fn || raw_fn->size() > 16384) break;
+      if (!raw_fn) break;
 
       std::unordered_map<std::string, uint64_t> bname_to_sid;
       for (const auto& [sid, bn] : lifted.site_id_to_bname) {
         bname_to_sid[bn] = sid;
       }
 
+      auto scan_sites_in_func = [&](llvm::Function& f, std::map<uint64_t, std::vector<VA>>& out_resolved,
+                                    bool& out_any_unresolved) {
+        out_resolved.clear();
+        out_any_unresolved = false;
+        const llvm::DataLayout& dl = f.getParent()->getDataLayout();
+        std::optional<llvm::DominatorTree> f_dt;
+        std::unordered_map<uint64_t, std::pair<bool, std::vector<VA>>> per_site;
+        for (llvm::BasicBlock& cbb : f) {
+          for (llvm::Instruction& inst : cbb) {
+            auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
+            if (!call) continue;
+            uint64_t sid = get_jump_indirect_site_id(call);
+            if (sid == 0) {
+              const std::string bn = get_site_md_bname(call);
+              if (auto it = bname_to_sid.find(bn); it != bname_to_sid.end()) sid = it->second;
+            }
+            if (sid == 0) continue;
+            const WalkNode* sn = walk_->find_site_node(sid);
+            if (!sn || !sn->term.open_site || sn->term.open_site->target_kind == "deferred") continue;
+
+            llvm::Value* target_expr = nullptr;
+            if (call->getCalledFunction() && call->getCalledFunction()->getName() == intrinsics::kJumpIndirect) {
+              target_expr = call->getArgOperand(0);
+            } else if (sn->term.open_site->xfer_kind == WalkIndirectXferKind::TailCall && !call->getCalledFunction()) {
+              target_expr = ir::unwrap_inttoptr_operand(call->getCalledOperand());
+            }
+            if (!target_expr) continue;
+
+            auto [pit, _] = per_site.try_emplace(sid, true, std::vector<VA>{});
+            auto& entry = pit->second;
+            if (!entry.first) continue;
+            if (!f_dt.has_value()) {
+              f_dt.emplace(f);
+            }
+            std::vector<VA> exec_tgts;
+            if (collect_exec_finite_targets(target_expr, dl, env_->ptr_bits(), env_->overlay(), env_->exec_ranges(),
+                                            env_->opts().sentinel_va, env_->synth_imports(), exec_tgts, &*f_dt)) {
+              entry.second.insert(entry.second.end(), exec_tgts.begin(), exec_tgts.end());
+            } else {
+              entry.first = false;
+              entry.second.clear();
+              out_any_unresolved = true;
+            }
+          }
+        }
+        for (auto& [sid, pr] : per_site) {
+          if (!pr.first || pr.second.empty()) {
+            out_any_unresolved = true;
+            continue;
+          }
+          std::sort(pr.second.begin(), pr.second.end());
+          pr.second.erase(std::unique(pr.second.begin(), pr.second.end()), pr.second.end());
+          out_resolved[sid] = std::move(pr.second);
+        }
+      };
+
       std::map<uint64_t, std::vector<VA>> resolved_by_sid;
+      std::unique_ptr<llvm::Module> opt_cloned;
+      llvm::Function* opt_cfn = nullptr;
 
       // 1. LLVM-level finite-domain fallback (catches expressions simplified by LLVM SROA/GVN/SCCP).
       if (ind.finite_domain) {
         auto cloned = llvm::CloneModule(raw_mod);
         if (auto* cfn = cloned->getFunction(fname_)) {
-          if (env_->opts().memory.symbolic_store_invalidates_stack) {
-            anchor_dynamic_store_arenas_in_clone(*cloned, *cfn, env_->arenas(), env_->stack_alloca_idx());
-          }
-          run_fast_clone_opt(*cloned);
-          if (raw_fn->size() <= 512 && passes::scalarize_small_byte_allocas(*cloned) > 0) {
-            run_fast_clone_opt(*cloned);
-          }
+          run_llvm_pipeline(*cloned, "function(simplifycfg)");
+          if (ind.max_refine_blocks == 0 || cfn->size() <= ind.max_refine_blocks) {
+            const bool has_anchored_arenas = anchor_dynamic_store_arenas_in_clone(
+                *cloned, *cfn, env_->arch(), env_->arenas(), env_->stack_alloca_idx());
+            run_fast_clone_opt(*cloned, env_->arch(), env_->overlay(), /*allow_alloca_fwd=*/!has_anchored_arenas);
+            if (cfn->size() <= 512 && passes::scalarize_small_byte_allocas(*cloned) > 0) {
+              run_fast_clone_opt(*cloned, env_->arch(), env_->overlay(), /*allow_alloca_fwd=*/!has_anchored_arenas);
+            }
 
-          std::unordered_map<uint64_t, std::pair<bool, std::vector<VA>>> per_site;
-          for (llvm::BasicBlock& cbb : *cfn) {
-            for (llvm::Instruction& inst : cbb) {
-              auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
-              if (!call) continue;
-              uint64_t sid = get_jump_indirect_site_id(call);
-              if (sid == 0) {
-                const std::string bn = get_site_md_bname(call);
-                if (auto it = bname_to_sid.find(bn); it != bname_to_sid.end()) sid = it->second;
+            bool any_unresolved = false;
+            scan_sites_in_func(*cfn, resolved_by_sid, any_unresolved);
+            opt_cloned = std::move(cloned);
+            opt_cfn = cfn;
+
+            if (ind.refine_fold_luts && has_const_overlay_region(env_->overlay()) && has_as1_int_load(*cfn) &&
+                (resolved_by_sid.empty() || any_unresolved || (ind.recover_regs && !resolved_by_sid.empty()))) {
+              // Probe fast-resolved sites on `*cfn` before replacing `opt_cloned` with the LUT clone.
+              if (allow_state_recovery && !resolved_by_sid.empty()) {
+                std::unordered_set<uint64_t> fast_sids;
+                std::unordered_set<uint64_t> fast_gpr_sids;
+                std::unordered_map<uint64_t, std::vector<VA>> fast_planned;
+                for (const auto& [sid, vas] : resolved_by_sid) {
+                  fast_sids.insert(sid);
+                  if (ind.recover_regs) fast_gpr_sids.insert(sid);
+                  fast_planned[sid] = vas;
+                }
+                probe_site_state_from_func(*env_, *walk_, *cfn, fast_sids, bname_to_sid,
+                                           fast_gpr_sids.empty() ? nullptr : &fast_gpr_sids, &fast_planned,
+                                           &round_frozen_snaps);
               }
-              if (sid == 0) continue;
-              const WalkNode* sn = walk_->find_site_node(sid);
-              if (!sn || !sn->term.open_site || sn->term.open_site->target_kind == "deferred") continue;
-
-              llvm::Value* target_expr = nullptr;
-              if (call->getCalledFunction() && call->getCalledFunction()->getName() == intrinsics::kJumpIndirect) {
-                target_expr = call->getArgOperand(0);
-              } else if (sn->term.open_site->xfer_kind == WalkIndirectXferKind::TailCall &&
-                         !call->getCalledFunction()) {
-                target_expr = ir::unwrap_inttoptr_operand(call->getCalledOperand());
-              }
-              if (!target_expr) continue;
-
-              auto [pit, _] = per_site.try_emplace(sid, true, std::vector<VA>{});
-              auto& entry = pit->second;
-              if (!entry.first) continue;
-              std::vector<VA> exec_tgts;
-              if (collect_exec_finite_targets(target_expr, env_->overlay(), env_->exec_ranges(),
-                                              env_->opts().sentinel_va, env_->synth_imports(), exec_tgts)) {
-                entry.second.insert(entry.second.end(), exec_tgts.begin(), exec_tgts.end());
-              } else {
-                entry.first = false;
-                entry.second.clear();
+              auto lut_cloned = llvm::CloneModule(raw_mod);
+              if (auto* lut_cfn = lut_cloned->getFunction(fname_)) {
+                run_llvm_pipeline(*lut_cloned, "function(simplifycfg)");
+                if (ind.max_refine_blocks == 0 || lut_cfn->size() <= ind.max_refine_blocks) {
+                  const bool lut_anchored = anchor_dynamic_store_arenas_in_clone(
+                      *lut_cloned, *lut_cfn, env_->arch(), env_->arenas(), env_->stack_alloca_idx());
+                  run_lut_clone_opt(*lut_cloned, *lut_cfn, env_->arch(), env_->overlay(),
+                                    /*allow_alloca_fwd=*/!lut_anchored);
+                  std::map<uint64_t, std::vector<VA>> lut_resolved;
+                  bool lut_any_unresolved = false;
+                  scan_sites_in_func(*lut_cfn, lut_resolved, lut_any_unresolved);
+                  for (auto& [sid, vas] : lut_resolved) {
+                    resolved_by_sid[sid] = std::move(vas);
+                  }
+                  opt_cloned = std::move(lut_cloned);
+                  opt_cfn = lut_cfn;
+                } else {
+                  hit_refine_block_cap_ = true;
+                }
               }
             }
-          }
-          for (auto& [sid, pr] : per_site) {
-            if (!pr.first || pr.second.empty()) continue;
-            std::sort(pr.second.begin(), pr.second.end());
-            pr.second.erase(std::unique(pr.second.begin(), pr.second.end()), pr.second.end());
-            resolved_by_sid[sid] = std::move(pr.second);
+          } else {
+            hit_refine_block_cap_ = true;
           }
         }
       }
@@ -738,6 +1245,23 @@ class ExplorerSession {
         }
       }
 
+      if (allow_state_recovery && !resolved_by_sid.empty() && opt_cfn) {
+        std::unordered_set<uint64_t> resolved_sids;
+        std::unordered_set<uint64_t> gpr_sids;
+        std::unordered_map<uint64_t, std::vector<VA>> planned_targets_by_sid;
+        resolved_sids.reserve(resolved_by_sid.size());
+        for (const auto& [sid, vas] : resolved_by_sid) {
+          resolved_sids.insert(sid);
+          if (ind.recover_regs) {
+            gpr_sids.insert(sid);
+          }
+          planned_targets_by_sid[sid] = vas;
+        }
+        probe_site_state_from_func(*env_, *walk_, *opt_cfn, resolved_sids, bname_to_sid,
+                                   gpr_sids.empty() ? nullptr : &gpr_sids, &planned_targets_by_sid,
+                                   &round_frozen_snaps);
+      }
+
       std::vector<PendingCycleSwitch> round_cycles;
       bool expanded_any = false;
       for (const auto& [sid, vas] : resolved_by_sid) {
@@ -746,7 +1270,45 @@ class ExplorerSession {
           expanded_any = true;
         }
       }
-      if (!expanded_any) break;
+      if (!expanded_any) {
+        if (walk_->nodes_emitted() < env_->opts().budgets.max_nodes && walk_->revisit_cap_hits() == 0 &&
+            walk_->split_cap_hits() == 0 && !walk_->has_pending_work()) {
+          bool all_open_sites_covered = true;
+          std::vector<uint64_t> closable_switch_sids;
+          for (const WalkNode& wn : walk_->nodes()) {
+            if (wn.dead) continue;
+            if (wn.term.kind == WalkTerminator::Kind::Unexplored) {
+              all_open_sites_covered = false;
+              break;
+            }
+            if (!wn.term.open_site) continue;
+            const WalkOpenIndirect& os = *wn.term.open_site;
+            if (wn.term.kind != WalkTerminator::Kind::Switch || os.target_kind == "deferred") {
+              all_open_sites_covered = false;
+              break;
+            }
+            auto rit = resolved_by_sid.find(os.site_id);
+            if (rit == resolved_by_sid.end() || rit->second.empty()) {
+              all_open_sites_covered = false;
+              break;
+            }
+            for (VA va : rit->second) {
+              if (!os.forced_cases.contains(va)) {
+                all_open_sites_covered = false;
+                break;
+              }
+            }
+            if (!all_open_sites_covered) break;
+            closable_switch_sids.push_back(os.site_id);
+          }
+          if (all_open_sites_covered) {
+            for (uint64_t sid : closable_switch_sids) {
+              walk_->close_open_switch_default(sid);
+            }
+          }
+        }
+        break;
+      }
       walk_->continue_run();
       finalize_pending_cycles(round_cycles);
     }
@@ -766,14 +1328,19 @@ class ExplorerSession {
 
     const Arch arch = env_->arch();
     const auto& opts = env_->opts();
-    auto out_lm = LiftedModule::from_bitcode(last_raw_lift_->module->to_bitcode(), arch, opts.entry_va);
+    std::unique_ptr<LiftedModule> out_lm = std::move(last_raw_lift_->module);
+    std::vector<llvm::WeakVH> ret_push_stores = std::move(last_raw_lift_->call_ret_push_stores);
+    last_raw_lift_->call_ret_push_stores.clear();
 
     std::unordered_set<std::string> opt_resolved_sentinel_sites;
     std::unordered_set<std::string> opt_partial_sentinel_sites;
     std::vector<ConcolicUnresolvedSite> opt_unresolved_sites;
 
     if (opts.post_opt.level == ConcolicOptLevel::None) {
-      strip_internal_site_bundles(out_lm->module());
+      ret_push_stores.clear();
+      if (!opts.post_opt.keep_site_bundles) {
+        passes::strip_site_bundles(out_lm->module());
+      }
     } else {
       EvalState empty_st(env_->layout().total_bytes());
       WalkPathMeta empty_meta;
@@ -797,11 +1364,15 @@ class ExplorerSession {
             return eff;
           },
           env_->auto_bound_syms(),
+          std::move(ret_push_stores),
       };
+      ret_push_stores.clear();
       ConcolicPostOptimizer optimizer(std::move(pctx));
       PostOptResult opt_res;
       if (opts.post_opt.level == ConcolicOptLevel::RegsOnly) {
         opt_res = optimizer.run_regs_only();
+      } else if (opts.post_opt.level == ConcolicOptLevel::Minimal) {
+        opt_res = optimizer.run_minimal();
       } else {
         opt_res = optimizer.run_full();
       }
@@ -1051,6 +1622,69 @@ class ExplorerSession {
       }
     }
 
+    // Map live reachable dirty `WalkNode`s to surviving LLVM basic block names in `out_lm`
+    // after `post_opt` (walking backwards over live `incoming` edges when `simplifycfg` merged
+    // or eliminated a dirty block).
+    if (llvm::Function* out_fn = out_lm->module().getFunction(fname_); out_fn && !out_fn->empty()) {
+      std::unordered_set<std::string> surviving_bbs;
+      surviving_bbs.reserve(out_fn->size());
+      for (const llvm::BasicBlock& bb : *out_fn) {
+        if (!bb.getName().empty()) {
+          surviving_bbs.insert(bb.getName().str());
+        }
+      }
+      const std::string entry_bb_name = out_fn->getEntryBlock().getName().str();
+      std::set<std::string> dirty_bb_set;
+      const auto& nid_to_bname = last_raw_lift_->node_id_to_bname;
+
+      for (uint32_t nid : walk_->dirty_nodes()) {
+        if (nid >= nodes.size() || nodes[nid].dead || !reachable[nid]) continue;
+        if (nid == walk_->entry_node_id() && !entry_bb_name.empty()) {
+          dirty_bb_set.insert(entry_bb_name);
+        }
+        if (nodes[nid].term.open_site) {
+          if (auto sit = last_raw_lift_->site_id_to_bname.find(nodes[nid].term.open_site->site_id);
+              sit != last_raw_lift_->site_id_to_bname.end() && surviving_bbs.contains(sit->second)) {
+            dirty_bb_set.insert(sit->second);
+          }
+        }
+        if (auto bit = nid_to_bname.find(nid); bit != nid_to_bname.end() && surviving_bbs.contains(bit->second)) {
+          dirty_bb_set.insert(bit->second);
+          continue;
+        }
+        std::deque<uint32_t> bq;
+        std::unordered_set<uint32_t> vis;
+        bq.push_back(nid);
+        vis.insert(nid);
+        while (!bq.empty()) {
+          const uint32_t cur = bq.front();
+          bq.pop_front();
+          bool reached_entry_pred = (cur == walk_->entry_node_id());
+          for (const WalkIncoming& inc : nodes[cur].incoming) {
+            if (inc.from_node == EvalWalk::kSyntheticEntryPred) {
+              reached_entry_pred = true;
+              continue;
+            }
+            const uint32_t pred = inc.from_node;
+            if (pred >= nodes.size() || nodes[pred].dead || !reachable[pred]) continue;
+            if (auto pbit = nid_to_bname.find(pred);
+                pbit != nid_to_bname.end() && surviving_bbs.contains(pbit->second)) {
+              dirty_bb_set.insert(pbit->second);
+              continue;
+            }
+            if (vis.insert(pred).second) {
+              bq.push_back(pred);
+            }
+          }
+          if (reached_entry_pred && !entry_bb_name.empty()) {
+            dirty_bb_set.insert(entry_bb_name);
+          }
+        }
+      }
+      out.dirty_blocks.assign(dirty_bb_set.begin(), dirty_bb_set.end());
+    }
+
+    out.walk_profile = build_walk_profile(*walk_, *env_, out, reachable, hit_refine_block_cap_);
     out.module = std::move(out_lm);
     out.session = std::move(self_sess);
     return out;
@@ -1061,6 +1695,7 @@ class ExplorerSession {
   std::string fname_;
   std::optional<EvalLiftResult> last_raw_lift_;
   std::unordered_map<std::string, uint64_t> last_bname_to_site_id_;
+  bool hit_refine_block_cap_ = false;
 };
 
 }  // namespace karyo::concolic

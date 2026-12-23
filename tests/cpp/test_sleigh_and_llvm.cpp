@@ -4327,3 +4327,566 @@ TEST(SleighLLVMTest, ConcolicRepMovsbCompactsStackAndEliminatesDeadEntryRegSpill
     EXPECT_EQ(e2.final_regs.at("rax"), e1.final_regs.at("rax")) << "rcx=" << rcx;
   }
 }
+
+TEST(SleighLLVMTest, RclRcrOneBitUpdatesOverflowFlagAndPreservesOtherwise) {
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::LLVMLifter lifter64(karyo::Arch::X86_64);
+  karyo::LiftOptions opts;
+  opts.opt_pipeline = "default<O2>";
+
+  // Sets CF = (r8 & 1) and OF = (r9 & 1) without clobbering RCX or RDX:
+  //   and r9d, 1; lea r10d, [r9+0x7e]; and r8d, 1; neg r8d; inc r10b
+  const std::vector<uint8_t> setup = {
+      0x41, 0x83, 0xE1, 0x01,  // and r9d, 1
+      0x45, 0x8D, 0x51, 0x7E,  // lea r10d, [r9+0x7e]
+      0x41, 0x83, 0xE0, 0x01,  // and r8d, 1
+      0x41, 0xF7, 0xD8,        // neg r8d (CF = r8 & 1)
+      0x41, 0xFE, 0xC2,        // inc r10b (OF = r9 & 1, preserves CF)
+  };
+  // Reads OF into RAX: seto al; movzx eax, al; ret
+  const std::vector<uint8_t> epilogue = {0x0F, 0x90, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3};
+
+  auto make_seq = [&](const std::vector<uint8_t>& body) {
+    std::vector<uint8_t> out = setup;
+    out.insert(out.end(), body.begin(), body.end());
+    out.insert(out.end(), epilogue.begin(), epilogue.end());
+    return out;
+  };
+
+  struct RotCase {
+    const char* name;
+    std::vector<uint8_t> body;
+    const char* expected_ir;
+  };
+
+  const std::vector<RotCase> cases64 = {
+      // Immediate count == 1 (and masked count == 1 via 33 / 65) across 8/16/32/64-bit reg & mem
+      {"rcl_r8_imm1",
+       {0xC0, 0xD2, 0x01},  // rcl dl, 1
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %b7 = lshr i64 %rdx, 7
+           %b6 = lshr i64 %rdx, 6
+           %x = xor i64 %b7, %b6
+           %res = and i64 %x, 1
+           ret i64 %res
+         }
+       )"},
+      {"rcl_r8_imm33",
+       {0xC0, 0xD2, 0x21},  // rcl dl, 33  (33 & 0x1F == 1)
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %b7 = lshr i64 %rdx, 7
+           %b6 = lshr i64 %rdx, 6
+           %x = xor i64 %b7, %b6
+           %res = and i64 %x, 1
+           ret i64 %res
+         }
+       )"},
+      {"rcl_r16_imm1",
+       {0x66, 0xC1, 0xD2, 0x01},  // rcl dx, 1
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %b15 = lshr i64 %rdx, 15
+           %b14 = lshr i64 %rdx, 14
+           %x = xor i64 %b15, %b14
+           %res = and i64 %x, 1
+           ret i64 %res
+         }
+       )"},
+      {"rcl_r32_imm1",
+       {0xC1, 0xD2, 0x01},  // rcl edx, 1
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %b31 = lshr i64 %rdx, 31
+           %b30 = lshr i64 %rdx, 30
+           %x = xor i64 %b31, %b30
+           %res = and i64 %x, 1
+           ret i64 %res
+         }
+       )"},
+      {"rcl_r64_imm1",
+       {0x48, 0xC1, 0xD2, 0x01},  // rcl rdx, 1
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %b63 = lshr i64 %rdx, 63
+           %b62 = lshr i64 %rdx, 62
+           %x = xor i64 %b63, %b62
+           %res = and i64 %x, 1
+           ret i64 %res
+         }
+       )"},
+      {"rcl_r64_imm65",
+       {0x48, 0xC1, 0xD2, 0x41},  // rcl rdx, 65 (65 & 0x3F == 1)
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %b63 = lshr i64 %rdx, 63
+           %b62 = lshr i64 %rdx, 62
+           %x = xor i64 %b63, %b62
+           %res = and i64 %x, 1
+           ret i64 %res
+         }
+       )"},
+      {"rcl_r64_imm0_preserves_of",
+       {0x48, 0xC1, 0xD2, 0x00},  // rcl rdx, 0
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %res = and i64 %r9, 1
+           ret i64 %res
+         }
+       )"},
+      {"rcr_r8_imm1",
+       {0xC0, 0xDA, 0x01},  // rcr dl, 1
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %b7 = lshr i64 %rdx, 7
+           %x = xor i64 %b7, %r8
+           %res = and i64 %x, 1
+           ret i64 %res
+         }
+       )"},
+      {"rcr_r16_imm1",
+       {0x66, 0xC1, 0xDA, 0x01},  // rcr dx, 1
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %b15 = lshr i64 %rdx, 15
+           %x = xor i64 %b15, %r8
+           %res = and i64 %x, 1
+           ret i64 %res
+         }
+       )"},
+      {"rcr_r32_imm1",
+       {0xC1, 0xDA, 0x01},  // rcr edx, 1
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %b31 = lshr i64 %rdx, 31
+           %x = xor i64 %b31, %r8
+           %res = and i64 %x, 1
+           ret i64 %res
+         }
+       )"},
+      {"rcr_r64_imm1",
+       {0x48, 0xC1, 0xDA, 0x01},  // rcr rdx, 1
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %b63 = lshr i64 %rdx, 63
+           %x = xor i64 %b63, %r8
+           %res = and i64 %x, 1
+           ret i64 %res
+         }
+       )"},
+      {"rcr_m8_imm1",
+       {0x88, 0x54, 0x24, 0xF8, 0xC0, 0x5C, 0x24, 0xF8, 0x01},  // mov [rsp-8], dl; rcr byte ptr [rsp-8], 1
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %b7 = lshr i64 %rdx, 7
+           %x = xor i64 %b7, %r8
+           %res = and i64 %x, 1
+           ret i64 %res
+         }
+       )"},
+      // Dynamic CL across 8/16/32/64-bit reg, mem, and self-CL (`rcl cl, cl`)
+      {"rcl_r8_cl",
+       {0xD2, 0xD2},  // rcl dl, cl
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %cnt = and i64 %rcx, 31
+           %is1 = icmp eq i64 %cnt, 1
+           %b7 = lshr i64 %rdx, 7
+           %b6 = lshr i64 %rdx, 6
+           %x = xor i64 %b7, %b6
+           %new_of = and i64 %x, 1
+           %old_of = and i64 %r9, 1
+           %res = select i1 %is1, i64 %new_of, i64 %old_of
+           ret i64 %res
+         }
+       )"},
+      {"rcl_r16_cl",
+       {0x66, 0xD3, 0xD2},  // rcl dx, cl
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %cnt = and i64 %rcx, 31
+           %is1 = icmp eq i64 %cnt, 1
+           %b15 = lshr i64 %rdx, 15
+           %b14 = lshr i64 %rdx, 14
+           %x = xor i64 %b15, %b14
+           %new_of = and i64 %x, 1
+           %old_of = and i64 %r9, 1
+           %res = select i1 %is1, i64 %new_of, i64 %old_of
+           ret i64 %res
+         }
+       )"},
+      {"rcl_r32_cl",
+       {0xD3, 0xD2},  // rcl edx, cl
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %cnt = and i64 %rcx, 31
+           %is1 = icmp eq i64 %cnt, 1
+           %b31 = lshr i64 %rdx, 31
+           %b30 = lshr i64 %rdx, 30
+           %x = xor i64 %b31, %b30
+           %new_of = and i64 %x, 1
+           %old_of = and i64 %r9, 1
+           %res = select i1 %is1, i64 %new_of, i64 %old_of
+           ret i64 %res
+         }
+       )"},
+      {"rcl_r64_cl",
+       {0x48, 0xD3, 0xD2},  // rcl rdx, cl
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %cnt = and i64 %rcx, 63
+           %is1 = icmp eq i64 %cnt, 1
+           %b63 = lshr i64 %rdx, 63
+           %b62 = lshr i64 %rdx, 62
+           %x = xor i64 %b63, %b62
+           %new_of = and i64 %x, 1
+           %old_of = and i64 %r9, 1
+           %res = select i1 %is1, i64 %new_of, i64 %old_of
+           ret i64 %res
+         }
+       )"},
+      {"rcr_r8_cl",
+       {0xD2, 0xDA},  // rcr dl, cl
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %cnt = and i64 %rcx, 31
+           %is1 = icmp eq i64 %cnt, 1
+           %b7 = lshr i64 %rdx, 7
+           %x = xor i64 %b7, %r8
+           %new_of = and i64 %x, 1
+           %old_of = and i64 %r9, 1
+           %res = select i1 %is1, i64 %new_of, i64 %old_of
+           ret i64 %res
+         }
+       )"},
+      {"rcr_r64_cl",
+       {0x48, 0xD3, 0xDA},  // rcr rdx, cl
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %cnt = and i64 %rcx, 63
+           %is1 = icmp eq i64 %cnt, 1
+           %b63 = lshr i64 %rdx, 63
+           %x = xor i64 %b63, %r8
+           %new_of = and i64 %x, 1
+           %old_of = and i64 %r9, 1
+           %res = select i1 %is1, i64 %new_of, i64 %old_of
+           ret i64 %res
+         }
+       )"},
+      {"rcl_m64_cl",
+       {0x48, 0x89, 0x54, 0x24, 0xF8, 0x48, 0xD3, 0x54, 0x24, 0xF8},  // mov [rsp-8], rdx; rcl qword [rsp-8], cl
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %cnt = and i64 %rcx, 63
+           %is1 = icmp eq i64 %cnt, 1
+           %b63 = lshr i64 %rdx, 63
+           %b62 = lshr i64 %rdx, 62
+           %x = xor i64 %b63, %b62
+           %new_of = and i64 %x, 1
+           %old_of = and i64 %r9, 1
+           %res = select i1 %is1, i64 %new_of, i64 %old_of
+           ret i64 %res
+         }
+       )"},
+      {"rcr_m32_cl",
+       {0x89, 0x54, 0x24, 0xF8, 0xD3, 0x5C, 0x24, 0xF8},  // mov [rsp-8], edx; rcr dword [rsp-8], cl
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %cnt = and i64 %rcx, 31
+           %is1 = icmp eq i64 %cnt, 1
+           %b31 = lshr i64 %rdx, 31
+           %x = xor i64 %b31, %r8
+           %new_of = and i64 %x, 1
+           %old_of = and i64 %r9, 1
+           %res = select i1 %is1, i64 %new_of, i64 %old_of
+           ret i64 %res
+         }
+       )"},
+      {"rcl_cl_cl",
+       {0xD2, 0xD1},  // rcl cl, cl (destination aliases count register)
+       R"(
+         define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %cnt = and i64 %rcx, 31
+           %is1 = icmp eq i64 %cnt, 1
+           %b7 = lshr i64 %rcx, 7
+           %b6 = lshr i64 %rcx, 6
+           %x = xor i64 %b7, %b6
+           %new_of = and i64 %x, 1
+           %old_of = and i64 %r9, 1
+           %res = select i1 %is1, i64 %new_of, i64 %old_of
+           ret i64 %res
+         }
+       )"},
+  };
+
+  for (const auto& tc : cases64) {
+    karyo::OverlayMap ov;
+    ov.add_region(0x140001000ULL, make_seq(tc.body), karyo::MemoryMutability::Constant);
+    auto lifted = lifter64.lift_cfg(dis64.build_cfg(ov, 0x140001000ULL), ov, tc.name, opts);
+    std::string err;
+    ASSERT_TRUE(lifted->verify(&err)) << tc.name << ": " << err;
+    auto expected = karyo::LiftedModule::from_ir(tc.expected_ir, karyo::Arch::X86_64);
+    ASSERT_NE(expected, nullptr) << tc.name;
+    auto proof = karyo::SmtEngine::verify_equiv(*lifted, *expected);
+    EXPECT_TRUE(proof.equivalent) << tc.name << " failed SMT equiv: " << proof.reason << "\nIR:\n"
+                                  << lifted->to_ir_string();
+  }
+
+  // x86-32 coverage: register + memory RCL/RCR with CL and imm8 == 1
+  karyo::Disassembler dis32(karyo::Arch::X86);
+  karyo::LLVMLifter lifter32(karyo::Arch::X86);
+  const std::vector<RotCase> cases32 = {
+      // mov eax, edx; and eax, 1; neg eax (CF=edx&1, OF=0); rcl edx, cl; seto al; movzx eax, al; ret
+      {"x86_rcl_r32_cl",
+       {0x89, 0xD0, 0x83, 0xE0, 0x01, 0xF7, 0xD8, 0xD3, 0xD2, 0x0F, 0x90, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3},
+       R"(
+         define x86_fastcallcc i32 @exp32(i32 inreg %ecx, i32 inreg %edx) {
+           %cnt = and i32 %ecx, 31
+           %is1 = icmp eq i32 %cnt, 1
+           %b31 = lshr i32 %edx, 31
+           %b30 = lshr i32 %edx, 30
+           %x = xor i32 %b31, %b30
+           %new_of = and i32 %x, 1
+           %res = select i1 %is1, i32 %new_of, i32 0
+           ret i32 %res
+         }
+       )"},
+      // mov [esp-4], ecx; mov eax, edx; and eax, 1; neg eax; rcr dword [esp-4], 1; seto al; movzx eax, al; ret
+      {"x86_rcr_m32_imm1",
+       {0x89, 0x4C, 0x24, 0xFC, 0x89, 0xD0, 0x83, 0xE0, 0x01, 0xF7, 0xD8, 0xC1,
+        0x5C, 0x24, 0xFC, 0x01, 0x0F, 0x90, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3},
+       R"(
+         define x86_fastcallcc i32 @exp32(i32 inreg %ecx, i32 inreg %edx) {
+           %b31 = lshr i32 %ecx, 31
+           %x = xor i32 %b31, %edx
+           %res = and i32 %x, 1
+           ret i32 %res
+         }
+       )"},
+  };
+  for (const auto& tc : cases32) {
+    karyo::OverlayMap ov;
+    ov.add_region(0x00401000ULL, tc.body, karyo::MemoryMutability::Constant);
+    auto lifted = lifter32.lift_cfg(dis32.build_cfg(ov, 0x00401000ULL), ov, tc.name, opts);
+    std::string err;
+    ASSERT_TRUE(lifted->verify(&err)) << tc.name << ": " << err;
+    auto expected = karyo::LiftedModule::from_ir(tc.expected_ir, karyo::Arch::X86);
+    ASSERT_NE(expected, nullptr) << tc.name;
+    auto proof = karyo::SmtEngine::verify_equiv(*lifted, *expected);
+    EXPECT_TRUE(proof.equivalent) << tc.name << " failed SMT equiv: " << proof.reason << "\nIR:\n"
+                                  << lifted->to_ir_string();
+  }
+}
+
+TEST(SleighLLVMTest, SegmentTagPreservedAcrossIntraInsnCbranch) {
+  auto count_addrspace_mem_ops = [](const llvm::Module& mod, unsigned target_as, bool count_loads, bool count_stores) {
+    size_t n = 0;
+    for (const auto& F : mod) {
+      for (const auto& BB : F) {
+        for (const auto& I : BB) {
+          if (count_loads) {
+            if (const auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I); ld && ld->getPointerAddressSpace() == target_as) {
+              ++n;
+            }
+          }
+          if (count_stores) {
+            if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(&I); st && st->getPointerAddressSpace() == target_as) {
+              ++n;
+            }
+          }
+        }
+      }
+    }
+    return n;
+  };
+
+  // 1. Real x86-64 GS:-prefixed CMPXCHG / CMPXCHG16B instructions must keep addrspace(256) on the
+  //    post-CBRANCH store instead of dropping to NULL-page addrspace(1).
+  {
+    karyo::Disassembler dis64(karyo::Arch::X86_64);
+    karyo::LLVMLifter lifter64(karyo::Arch::X86_64);
+    karyo::LiftOptions opts;
+    opts.opt_pipeline = "default<O2>";
+    const std::vector<std::pair<const char*, std::vector<uint8_t>>> seg_cases64 = {
+        {"cmpxchg_gs_abs", {0x65, 0x48, 0x0F, 0xB1, 0x14, 0x25, 0x30, 0x00, 0x00, 0x00, 0xC3}},
+        {"cmpxchg_gs_reg_disp", {0x65, 0x48, 0x0F, 0xB1, 0x51, 0x30, 0xC3}},
+        {"cmpxchg16b_gs_reg_disp", {0x65, 0x48, 0x0F, 0xC7, 0x49, 0x30, 0xC3}},
+    };
+    for (const auto& [name, code] : seg_cases64) {
+      karyo::OverlayMap ov;
+      ov.add_region(0x140001000ULL, code, karyo::MemoryMutability::Constant);
+      auto lm = lifter64.lift_cfg(dis64.build_cfg(ov, 0x140001000ULL), ov, name, opts);
+      ASSERT_NE(lm, nullptr) << name;
+      std::string err;
+      ASSERT_TRUE(lm->verify(&err)) << name << ": " << err;
+      EXPECT_GE(count_addrspace_mem_ops(lm->module(), karyo::kX64GsAS, true, false), 1u)
+          << name << " missing gs: load:\n"
+          << lm->to_ir_string();
+      EXPECT_GE(count_addrspace_mem_ops(lm->module(), karyo::kX64GsAS, false, true), 1u)
+          << name << " missing gs: store after intra-insn CBRANCH:\n"
+          << lm->to_ir_string();
+      EXPECT_EQ(count_addrspace_mem_ops(lm->module(), 1u, false, true), 0u)
+          << name << " leaked flat addrspace(1) store:\n"
+          << lm->to_ir_string();
+    }
+  }
+
+  // 2. Real x86-32 FS:-prefixed CMPXCHG / CMPXCHG8B instructions must keep addrspace(257) on the
+  //    post-CBRANCH store.
+  {
+    karyo::Disassembler dis32(karyo::Arch::X86);
+    karyo::LLVMLifter lifter32(karyo::Arch::X86);
+    karyo::LiftOptions opts;
+    opts.opt_pipeline = "default<O2>";
+    const std::vector<std::pair<const char*, std::vector<uint8_t>>> seg_cases32 = {
+        {"cmpxchg_fs_reg_disp", {0x64, 0x0F, 0xB1, 0x51, 0x30, 0xC3}},
+        {"cmpxchg8b_fs_reg_disp", {0x64, 0x0F, 0xC7, 0x49, 0x30, 0xC3}},
+    };
+    for (const auto& [name, code] : seg_cases32) {
+      karyo::OverlayMap ov;
+      ov.add_region(0x00401000ULL, code, karyo::MemoryMutability::Constant);
+      auto lm = lifter32.lift_cfg(dis32.build_cfg(ov, 0x00401000ULL), ov, name, opts);
+      ASSERT_NE(lm, nullptr) << name;
+      std::string err;
+      ASSERT_TRUE(lm->verify(&err)) << name << ": " << err;
+      EXPECT_GE(count_addrspace_mem_ops(lm->module(), karyo::kX86FsAS, true, false), 1u)
+          << name << " missing fs: load:\n"
+          << lm->to_ir_string();
+      EXPECT_GE(count_addrspace_mem_ops(lm->module(), karyo::kX86FsAS, false, true), 1u)
+          << name << " missing fs: store after intra-insn CBRANCH:\n"
+          << lm->to_ir_string();
+      EXPECT_EQ(count_addrspace_mem_ops(lm->module(), 1u, false, true), 0u)
+          << name << " leaked flat addrspace(1) store:\n"
+          << lm->to_ir_string();
+    }
+  }
+
+  // 3. Synthetic intra-instruction CFG soundness:
+  //    (a) Diamond with distinct non-dominating GS offsets fails closed (no dominance violation).
+  //    (b) Intra-instruction back-edge loop that overwrites a pre-loop GS unique kills its tag.
+  //    (c) Intra-instruction back-edge loop that does NOT overwrite a pre-loop GS unique preserves addrspace(256).
+  {
+    constexpr karyo::VA kEntryVa = 0x140001000ULL;
+    karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+    auto gs_vn = lifter.sleigh().register_varnode("GS_OFFSET");
+    auto rax_vn = lifter.sleigh().register_varnode("RAX");
+    auto rbx_vn = lifter.sleigh().register_varnode("RBX");
+    auto rcx_vn = lifter.sleigh().register_varnode("RCX");
+    auto rdx_vn = lifter.sleigh().register_varnode("RDX");
+    auto rip_vn = lifter.sleigh().register_varnode("RIP");
+    ASSERT_TRUE(gs_vn && rax_vn && rbx_vn && rcx_vn && rdx_vn && rip_vn);
+
+    const karyo::PCodeVarnode space_id{karyo::VarnodeSpace::Const, 0, 4, ""};
+    const karyo::PCodeVarnode u_ptr{karyo::VarnodeSpace::Unique, 0x9200, 8, ""};
+    const karyo::PCodeVarnode u_val{karyo::VarnodeSpace::Unique, 0x9210, 8, ""};
+
+    auto lift_synth = [&](const char* name, std::vector<karyo::PCodeOp> ops) {
+      karyo::CFG cfg;
+      cfg.entry_va = kEntryVa;
+      karyo::BasicBlock bb;
+      bb.start_va = kEntryVa;
+      bb.end_va = kEntryVa + 1;
+      bb.is_return_block = true;
+      cfg.blocks[kEntryVa] = bb;
+
+      karyo::PCodeInsn pi;
+      pi.va = kEntryVa;
+      pi.length = 1;
+      pi.ops = std::move(ops);
+      std::map<karyo::VA, karyo::PCodeBlock> pblocks;
+      pblocks[kEntryVa].start_va = kEntryVa;
+      pblocks[kEntryVa].insns.push_back(std::move(pi));
+
+      karyo::OverlayMap ov;
+      karyo::LiftOptions lopts;
+      lopts.eliminate_dead_flags = false;
+      auto lm = lifter.lift_pcode_cfg(cfg, pblocks, ov, name, lopts);
+      EXPECT_NE(lm, nullptr) << name;
+      if (lm) {
+        std::string err;
+        EXPECT_TRUE(lm->verify(&err)) << name << ": " << err;
+      }
+      return lm;
+    };
+
+    // (a) Diamond with distinct SSA offsets (`GS+rcx` vs `GS+rdx`) -> join load fails closed without dominance error.
+    {
+      auto lm = lift_synth("seg_diamond_diff_off",
+                           {
+                               karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_CBRANCH),
+                                              std::nullopt,
+                                              {karyo::PCodeVarnode{karyo::VarnodeSpace::Const, 3, 4, ""}, *rax_vn}},
+                               karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_INT_ADD), u_ptr, {*gs_vn, *rcx_vn}},
+                               karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_BRANCH),
+                                              std::nullopt,
+                                              {karyo::PCodeVarnode{karyo::VarnodeSpace::Const, 2, 4, ""}}},
+                               karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_INT_ADD), u_ptr, {*gs_vn, *rdx_vn}},
+                               karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_LOAD), u_val, {space_id, u_ptr}},
+                               karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_COPY), *rax_vn, {u_val}},
+                               karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_RETURN), std::nullopt, {*rip_vn}},
+                           });
+      EXPECT_EQ(count_addrspace_mem_ops(lm->module(), karyo::kX64GsAS, true, true), 0u) << lm->to_ir_string();
+    }
+
+    // (b) Intra-instruction backward loop overwriting `u_ptr` kills pre-loop GS tag at loop header.
+    {
+      auto lm = lift_synth(
+          "seg_loop_overwrite",
+          {
+              karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_INT_ADD), u_ptr, {*gs_vn, *rcx_vn}},
+              karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_LOAD), u_val, {space_id, u_ptr}},
+              karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_COPY), u_ptr, {*rbx_vn}},
+              karyo::PCodeOp{
+                  static_cast<uint32_t>(ghidra::CPUI_CBRANCH),
+                  std::nullopt,
+                  {karyo::PCodeVarnode{karyo::VarnodeSpace::Const, static_cast<uint64_t>(-2), 8, ""}, *rax_vn}},
+              karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_COPY), *rax_vn, {u_val}},
+              karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_RETURN), std::nullopt, {*rip_vn}},
+          });
+      EXPECT_EQ(count_addrspace_mem_ops(lm->module(), karyo::kX64GsAS, true, true), 0u) << lm->to_ir_string();
+    }
+
+    // (c) Intra-instruction backward loop NOT overwriting `u_ptr` preserves pre-loop GS tag inside loop.
+    {
+      auto lm = lift_synth(
+          "seg_loop_invariant",
+          {
+              karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_INT_ADD), u_ptr, {*gs_vn, *rcx_vn}},
+              karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_STORE), std::nullopt, {space_id, u_ptr, *rdx_vn}},
+              karyo::PCodeOp{
+                  static_cast<uint32_t>(ghidra::CPUI_CBRANCH),
+                  std::nullopt,
+                  {karyo::PCodeVarnode{karyo::VarnodeSpace::Const, static_cast<uint64_t>(-1), 8, ""}, *rax_vn}},
+              karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_RETURN), std::nullopt, {*rip_vn}},
+          });
+      ASSERT_NE(lm, nullptr);
+      EXPECT_GE(count_addrspace_mem_ops(lm->module(), karyo::kX64GsAS, false, true), 1u) << lm->to_ir_string();
+      EXPECT_EQ(count_addrspace_mem_ops(lm->module(), 1u, false, true), 0u) << lm->to_ir_string();
+    }
+
+    // (d) Irreducible multi-entry intra-instruction loop: forward branch skips GS def and jumps into
+    //     loop body which back-edges to loop header; loop header must drop non-dominating GS tag.
+    {
+      auto lm = lift_synth(
+          "seg_irreducible_loop",
+          {
+              karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_COPY), u_ptr, {*rbx_vn}},
+              karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_CBRANCH),
+                             std::nullopt,
+                             {karyo::PCodeVarnode{karyo::VarnodeSpace::Const, 3, 4, ""}, *rax_vn}},
+              karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_INT_ADD), u_ptr, {*gs_vn, *rcx_vn}},
+              karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_LOAD), u_val, {space_id, u_ptr}},
+              karyo::PCodeOp{
+                  static_cast<uint32_t>(ghidra::CPUI_CBRANCH),
+                  std::nullopt,
+                  {karyo::PCodeVarnode{karyo::VarnodeSpace::Const, static_cast<uint64_t>(-1), 8, ""}, *rdx_vn}},
+              karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_COPY), *rax_vn, {u_val}},
+              karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_RETURN), std::nullopt, {*rip_vn}},
+          });
+      ASSERT_NE(lm, nullptr);
+      EXPECT_EQ(count_addrspace_mem_ops(lm->module(), karyo::kX64GsAS, true, true), 0u) << lm->to_ir_string();
+      EXPECT_GE(count_addrspace_mem_ops(lm->module(), 1u, true, false), 1u) << lm->to_ir_string();
+    }
+  }
+}

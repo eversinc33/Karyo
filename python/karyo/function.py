@@ -95,16 +95,21 @@ class Function:
         if isinstance(ir, str):
             mod_handle = _native.LiftedModule.from_ir(ir, self._project.arch, int(self.va))
         else:
-            mod_handle = ir._handle
+            mod_handle = ir._handle.clone()
         ok, err = mod_handle.verify()
         if not ok:
             raise ValueError(f"replace_ir received invalid LLVM IR: {err}")
         self._project._handle.save_ir(self.va, mod_handle)
         return LiftedIR(mod_handle, project=self._project, va=self.va)
 
-    def compile_coff(self, out_path: Optional[Union[str, Path]] = None) -> bytes:
+    def compile_coff(
+        self,
+        out_path: Optional[Union[str, Path]] = None,
+        *,
+        allow_preview: bool = False,
+    ) -> bytes:
         ir = self.load_ir() or self.lift()
-        return ir.emit_coff(out_path)
+        return ir.emit_coff(out_path, allow_preview=allow_preview)
 
     def resolve_indirect_jumps(
         self,
@@ -157,6 +162,10 @@ class Function:
         max_bp_hits: int = 256,
         capture_write_regs: bool = False,
         cpuid: Optional[Dict[Union[int, tuple[int, int]], Sequence[int]]] = None,
+        protect_ranges: Optional[Sequence[tuple[int, int, str]]] = None,
+        watch_read_ranges: Optional[Sequence[tuple[int, int]]] = None,
+        max_read_events: int = 4096,
+        capture_read_regs: bool = False,
     ) -> EmulationResult:
         return self._project.emulate(
             self.va,
@@ -178,6 +187,10 @@ class Function:
             max_bp_hits=max_bp_hits,
             capture_write_regs=capture_write_regs,
             cpuid=cpuid,
+            protect_ranges=protect_ranges,
+            watch_read_ranges=watch_read_ranges,
+            max_read_events=max_read_events,
+            capture_read_regs=capture_read_regs,
         )
 
     def verify_by_emulation(

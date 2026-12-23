@@ -97,6 +97,7 @@ class DirectSsaLifter {
     collect_rpo();
     compute_dominators();
     analyze_stack_needs();
+    compute_variadic_direct_symbols();
     setup_module_and_entry();
     precreate_blocks_and_phis();
     emit_all_nodes();
@@ -105,6 +106,7 @@ class DirectSsaLifter {
 
     EvalLiftResult res;
     res.module = std::move(lm_);
+    res.call_ret_push_stores = std::move(call_ret_push_stores_);
     res.site_id_to_bname = std::move(site_id_to_bname_);
     res.site_id_to_ssa = std::move(site_id_to_ssa_);
     res.site_id_to_preview = std::move(site_id_to_preview_);
@@ -235,10 +237,86 @@ class DirectSsaLifter {
     bb_dom_depth_[sub_bb] = pdepth + 1;
   }
 
+  bool is_local_stack_expr(ValueId id, bool include_reloaded_ptrs = false) const {
+    if (id == 0 || id >= graph_.size() || graph_.constant_of(id)) return false;
+    const ValueId sb = walk_.stack_base_val();
+    if (sb != 0 && value_dag_contains_opcode(graph_, id, 0, sb)) return true;
+    // Track maximum active value bits through zero-extensions and low subpieces;
+    // a value provably <= 0xFFFF cannot be a valid stack pointer.
+    ValueId narrow = id;
+    uint32_t max_active_bits = graph_.bits(id);
+    for (unsigned depth = 0; depth < 16 && narrow != 0 && narrow < graph_.size(); ++depth) {
+      const ValueGraph::Node& nn = graph_.node(narrow);
+      if (nn.kind != ValueGraph::Kind::Op || nn.a == 0) break;
+      if (nn.opcode == static_cast<uint32_t>(ghidra::CPUI_INT_ZEXT)) {
+        max_active_bits = std::min<uint32_t>(max_active_bits, graph_.bits(nn.a));
+        narrow = nn.a;
+      } else if (nn.opcode == static_cast<uint32_t>(ghidra::CPUI_SUBPIECE) && nn.imm == 0) {
+        max_active_bits = std::min<uint32_t>(max_active_bits, nn.bits);
+        narrow = nn.a;
+      } else {
+        break;
+      }
+    }
+    const bool sdv_hit = is_stack_derived_value(graph_, walk_.stack_derived_values(), id);
+    const bool allow_reloaded = include_reloaded_ptrs && any_stack_escaped_or_spilled_ && max_active_bits > 16u;
+    if (!sdv_hit && !allow_reloaded) return false;
+    std::vector<ValueId> wl{id};
+    std::unordered_set<ValueId> vis{id};
+    size_t steps = 0;
+    const auto& origins = walk_.unknown_origins();
+    const auto& sdv = walk_.stack_derived_values();
+    while (!wl.empty()) {
+      const ValueId cur = wl.back();
+      wl.pop_back();
+      if (++steps > 256) return true;
+      if (cur == 0 || cur >= graph_.size() || graph_.constant_of(cur)) continue;
+      const ValueGraph::Node& gn = graph_.node(cur);
+      if (gn.kind == ValueGraph::Kind::Unknown) {
+        auto oit = origins.find(cur);
+        if (oit == origins.end()) {
+          if (sdv.contains(cur) || allow_reloaded) return true;
+          continue;
+        }
+        switch (oit->second.kind) {
+          case UnknownOrigin::Kind::StackBase:
+          case UnknownOrigin::Kind::CallerStackBase:
+            return true;
+          case UnknownOrigin::Kind::CallResult:
+          case UnknownOrigin::Kind::CallClobberReg:
+            continue;
+          case UnknownOrigin::Kind::EffectResult:
+          case UnknownOrigin::Kind::OpaqueInsnClobberReg:
+          case UnknownOrigin::Kind::OpaqueReg:
+            if (sdv.contains(cur) || allow_reloaded) return true;
+            continue;
+          default:
+            if (sdv.contains(cur)) return true;
+            continue;
+        }
+      }
+      if (gn.kind == ValueGraph::Kind::Op && gn.opcode != ValueGraph::kImageLoad) {
+        if (gn.a != 0 && vis.insert(gn.a).second) wl.push_back(gn.a);
+        if (gn.b != 0 && vis.insert(gn.b).second) wl.push_back(gn.b);
+        if (gn.opcode == ValueGraph::kSelect && gn.imm != 0) {
+          const ValueId cid = static_cast<ValueId>(gn.imm);
+          if (vis.insert(cid).second) wl.push_back(cid);
+        }
+      }
+    }
+    return false;
+  }
+
   void analyze_stack_needs() {
+    stack_has_any_load_or_escape_ = false;
+    stack_sentinel_observable_ = false;
+    has_dyn_stack_read_ = false;
+    any_stack_escaped_or_spilled_ = false;
+    is_default_cstack_ = false;
+    concrete_stack_reads_.clear();
+
     const int sidx = env_.stack_alloca_idx();
     if (sidx < 0 || !env_.opts().fresh_stack) {
-      stack_has_any_load_or_escape_ = false;
       return;
     }
     const auto& arenas = env_.arenas();
@@ -246,42 +324,154 @@ class DirectSsaLifter {
     if (sar.name != "karyo_cstack") {
       // User explicitly provided an arena covering the stack range: always materialize it.
       stack_has_any_load_or_escape_ = true;
+      stack_sentinel_observable_ = true;
       return;
     }
+    is_default_cstack_ = true;
 
+    const auto& opts = env_.opts();
     const ValueId sb = walk_.stack_base_val();
     const VA stk_lo = sar.base_va;
     const VA stk_hi = (UINT64_MAX - stk_lo < sar.size) ? UINT64_MAX : (stk_lo + sar.size);
+    const VA sent_lo = opts.stack_top;
+    const VA sent_hi = (UINT64_MAX - sent_lo < ptr_bytes_) ? UINT64_MAX : (sent_lo + ptr_bytes_);
+    auto overlaps = [](VA a_lo, VA a_hi, VA b_lo, VA b_hi) -> bool { return a_lo < b_hi && a_hi > b_lo; };
     auto touches_stack = [&](VA va, uint32_t sz) -> bool {
       if (sz == 0) return false;
       const VA end = (UINT64_MAX - va < sz) ? UINT64_MAX : (va + sz);
-      return va < stk_hi && end > stk_lo;
+      return overlaps(va, end, stk_lo, stk_hi);
+    };
+    auto touches_sentinel = [&](VA va, uint32_t sz) -> bool {
+      if (sz == 0) return false;
+      const VA end = (UINT64_MAX - va < sz) ? UINT64_MAX : (va + sz);
+      return overlaps(va, end, sent_lo, sent_hi);
     };
     auto uses_sb = [&](ValueId v) -> bool { return sb != 0 && v != 0 && value_dag_contains_opcode(graph_, v, 0, sb); };
+    auto check_sentinel_escape_val = [&](ValueId v, bool is_stk_flag) {
+      const auto cv = graph_.constant_of(v);
+      if (!is_stk_flag && !uses_sb(v) && (cv || !is_local_stack_expr(v, /*include_reloaded_ptrs=*/true))) {
+        return;
+      }
+      if (!cv || *cv >= sent_lo) {
+        stack_sentinel_observable_ = true;
+      }
+    };
 
     const auto& nodes = walk_.nodes();
     const uint32_t ret_off = env_.layout().ret_off();
     const uint32_t sp_off = env_.layout().sp_off();
+
+    for (uint32_t nid : rpo_) {
+      if (walk_.is_pending(nid)) continue;
+      const WalkNode& n = nodes[nid];
+      if (n.entry_meta.stack_addr_escaped || n.exit_stack_addr_escaped || n.entry_meta.sym_stack_ptr_spilled ||
+          n.exit_sym_stack_ptr_spilled || !n.entry_meta.mem_stack_ptr.empty()) {
+        any_stack_escaped_or_spilled_ = true;
+        break;
+      }
+      if (n.call && n.call->escaped_stack_arg) {
+        any_stack_escaped_or_spilled_ = true;
+        break;
+      }
+      for (const EvalEffect& eff : n.effects) {
+        if (eff.kind == EvalEffect::Kind::Store &&
+            (eff.val_is_stack_ptr || uses_sb(eff.value) || is_local_stack_expr(eff.value))) {
+          any_stack_escaped_or_spilled_ = true;
+          break;
+        }
+        if (eff.kind == EvalEffect::Kind::AtomicRmw &&
+            (eff.val_is_stack_ptr || uses_sb(eff.rhs) || is_local_stack_expr(eff.rhs))) {
+          any_stack_escaped_or_spilled_ = true;
+          break;
+        }
+        if (eff.kind == EvalEffect::Kind::AtomicCmpXchg &&
+            (eff.val_is_stack_ptr || uses_sb(eff.desired) || is_local_stack_expr(eff.desired))) {
+          any_stack_escaped_or_spilled_ = true;
+          break;
+        }
+      }
+      if (any_stack_escaped_or_spilled_) break;
+    }
+
+    auto dyn_addr_may_alias_local_stack = [&](ValueId addr_id, bool addr_is_stk) -> bool {
+      if (addr_is_stk || uses_sb(addr_id) || is_stack_derived_value(graph_, walk_.stack_derived_values(), addr_id)) {
+        return true;
+      }
+      if (addr_id == 0 || addr_id >= graph_.size()) return false;
+      std::vector<ValueId> wl{addr_id};
+      std::unordered_set<ValueId> vis{addr_id};
+      size_t visited = 0;
+      const auto& origins = walk_.unknown_origins();
+      while (!wl.empty()) {
+        const ValueId cur = wl.back();
+        wl.pop_back();
+        if (++visited > 256) return true;
+        if (cur == 0 || cur >= graph_.size()) continue;
+        const ValueGraph::Node& gn = graph_.node(cur);
+        if (gn.kind == ValueGraph::Kind::Constant) {
+          if (gn.bits == ptr_bits_ && gn.imm >= stk_lo && gn.imm < stk_hi) return true;
+          continue;
+        }
+        if (gn.kind == ValueGraph::Kind::Unknown) {
+          auto oit = origins.find(cur);
+          if (oit == origins.end()) {
+            if (any_stack_escaped_or_spilled_) return true;
+            continue;
+          }
+          switch (oit->second.kind) {
+            case UnknownOrigin::Kind::StackBase:
+            case UnknownOrigin::Kind::CallerStackBase:
+              return true;
+            case UnknownOrigin::Kind::EntryArg:
+            case UnknownOrigin::Kind::EntryReg:
+            case UnknownOrigin::Kind::UnreadUnique:
+            case UnknownOrigin::Kind::WayPhi:
+            case UnknownOrigin::Kind::MergePhi:
+              continue;
+            case UnknownOrigin::Kind::CallResult:
+            case UnknownOrigin::Kind::CallClobberReg:
+            case UnknownOrigin::Kind::OpaqueInsnClobberReg:
+            case UnknownOrigin::Kind::EffectResult:
+            case UnknownOrigin::Kind::OpaqueReg:
+              if (any_stack_escaped_or_spilled_) return true;
+              continue;
+          }
+          continue;
+        }
+        if (gn.opcode == ValueGraph::kImageLoad) continue;
+        if (gn.a != 0 && vis.insert(gn.a).second) wl.push_back(gn.a);
+        if (gn.b != 0 && vis.insert(gn.b).second) wl.push_back(gn.b);
+        if (gn.opcode == ValueGraph::kSelect && gn.imm != 0) {
+          const ValueId cid = static_cast<ValueId>(gn.imm);
+          if (vis.insert(cid).second) wl.push_back(cid);
+        }
+      }
+      return false;
+    };
+
     for (uint32_t nid : rpo_) {
       if (walk_.is_pending(nid)) continue;
       const WalkNode& n = nodes[nid];
       if (n.entry_meta.stack_addr_escaped || n.exit_stack_addr_escaped || n.entry_meta.sym_stack_ptr_spilled ||
           n.exit_sym_stack_ptr_spilled) {
         stack_has_any_load_or_escape_ = true;
-        return;
+      }
+      if (n.entry_meta.sym_stack_ptr_spilled || n.exit_sym_stack_ptr_spilled) {
+        stack_sentinel_observable_ = true;
       }
       for (const WalkMerge& m : n.merges) {
         if (m.is_stack_ptr) {
           stack_has_any_load_or_escape_ = true;
-          return;
+          stack_sentinel_observable_ = true;
         }
       }
       for (const WalkIncoming& inc : n.incoming) {
         if (inc.from_node != EvalWalk::kSyntheticEntryPred && !reachable_.contains(inc.from_node)) continue;
         for (size_t i = 0; i < inc.merge_values.size(); ++i) {
-          if ((i < inc.merge_is_stack_ptr.size() && inc.merge_is_stack_ptr[i]) || uses_sb(inc.merge_values[i])) {
+          const bool is_stk = (i < inc.merge_is_stack_ptr.size() && inc.merge_is_stack_ptr[i]);
+          if (is_stk || uses_sb(inc.merge_values[i])) {
             stack_has_any_load_or_escape_ = true;
-            return;
+            check_sentinel_escape_val(inc.merge_values[i], is_stk);
           }
         }
       }
@@ -291,10 +481,31 @@ class DirectSsaLifter {
           case EvalEffect::Kind::AtomicRmw:
           case EvalEffect::Kind::AtomicCmpXchg: {
             auto va = graph_.constant_of(eff.addr);
-            if (!va || touches_stack(*va, eff.size) || eff.addr_is_stack_ptr || eff.val_is_stack_ptr ||
-                uses_sb(eff.addr) || uses_sb(eff.rhs) || uses_sb(eff.expected) || uses_sb(eff.desired)) {
+            if (!va) {
               stack_has_any_load_or_escape_ = true;
-              return;
+              stack_sentinel_observable_ = true;
+              if (dyn_addr_may_alias_local_stack(eff.addr, eff.addr_is_stack_ptr)) {
+                has_dyn_stack_read_ = true;
+              }
+            } else {
+              if (touches_stack(*va, eff.size)) {
+                stack_has_any_load_or_escape_ = true;
+                const VA end = (UINT64_MAX - *va < eff.size) ? UINT64_MAX : (*va + eff.size);
+                concrete_stack_reads_.emplace_back(*va, end);
+              }
+              if (touches_sentinel(*va, eff.size)) {
+                stack_sentinel_observable_ = true;
+              }
+            }
+            if (eff.addr_is_stack_ptr || eff.val_is_stack_ptr || uses_sb(eff.addr) || uses_sb(eff.rhs) ||
+                uses_sb(eff.expected) || uses_sb(eff.desired)) {
+              stack_has_any_load_or_escape_ = true;
+            }
+            if (eff.kind == EvalEffect::Kind::AtomicRmw) {
+              check_sentinel_escape_val(eff.rhs, eff.val_is_stack_ptr);
+            } else if (eff.kind == EvalEffect::Kind::AtomicCmpXchg) {
+              check_sentinel_escape_val(eff.expected, false);
+              check_sentinel_escape_val(eff.desired, eff.val_is_stack_ptr);
             }
             break;
           }
@@ -302,19 +513,37 @@ class DirectSsaLifter {
             auto va = graph_.constant_of(eff.addr);
             if (!va || eff.val_is_stack_ptr || uses_sb(eff.addr) || uses_sb(eff.value)) {
               stack_has_any_load_or_escape_ = true;
-              return;
+            }
+            check_sentinel_escape_val(eff.value, eff.val_is_stack_ptr);
+            break;
+          }
+          case EvalEffect::Kind::SysInsn:
+          case EvalEffect::Kind::OpaqueUserop: {
+            if (any_stack_escaped_or_spilled_) {
+              has_dyn_stack_read_ = true;
+              stack_sentinel_observable_ = true;
+            }
+            if (uses_sb(eff.value) || uses_sb(eff.rhs)) {
+              stack_has_any_load_or_escape_ = true;
+              stack_sentinel_observable_ = true;
+            }
+            for (ValueId a : eff.args) {
+              if (uses_sb(a)) {
+                stack_has_any_load_or_escape_ = true;
+                stack_sentinel_observable_ = true;
+              }
             }
             break;
           }
           default: {
             if (uses_sb(eff.value) || uses_sb(eff.rhs)) {
               stack_has_any_load_or_escape_ = true;
-              return;
+              stack_sentinel_observable_ = true;
             }
             for (ValueId a : eff.args) {
               if (uses_sb(a)) {
                 stack_has_any_load_or_escape_ = true;
-                return;
+                stack_sentinel_observable_ = true;
               }
             }
             break;
@@ -325,33 +554,52 @@ class DirectSsaLifter {
         const WalkCall& wc = *n.call;
         if (wc.escaped_stack_arg || uses_sb(wc.target_val)) {
           stack_has_any_load_or_escape_ = true;
-          return;
+        }
+        if (uses_sb(wc.target_val)) {
+          stack_sentinel_observable_ = true;
         }
         for (size_t a = 0; a < wc.arguments.size(); ++a) {
-          if ((a < wc.arg_is_stack_ptr.size() && wc.arg_is_stack_ptr[a]) || uses_sb(wc.arguments[a])) {
+          const bool arg_stk = (a < wc.arg_is_stack_ptr.size() && wc.arg_is_stack_ptr[a]);
+          if (arg_stk || uses_sb(wc.arguments[a])) {
             stack_has_any_load_or_escape_ = true;
-            return;
+            check_sentinel_escape_val(wc.arguments[a], arg_stk);
+          } else if (!graph_.constant_of(wc.arguments[a]) &&
+                     is_local_stack_expr(wc.arguments[a], /*include_reloaded_ptrs=*/true)) {
+            stack_has_any_load_or_escape_ = true;
+            stack_sentinel_observable_ = true;
           }
         }
         for (const auto& [lo, hi] : wc.clobber_ranges) {
-          if (lo < stk_hi && hi > stk_lo) {
+          if (overlaps(lo, hi, stk_lo, stk_hi)) {
             stack_has_any_load_or_escape_ = true;
-            return;
+          }
+          if (overlaps(lo, hi, sent_lo, sent_hi)) {
+            stack_sentinel_observable_ = true;
           }
         }
       }
       if (n.term.return_is_stack_ptr || uses_sb(n.term.return_value) || uses_sb(n.term.cond) ||
           uses_sb(n.term.switch_val) || uses_sb(n.term.fastfail_code)) {
         stack_has_any_load_or_escape_ = true;
-        return;
+      }
+      check_sentinel_escape_val(n.term.return_value, n.term.return_is_stack_ptr);
+      if (uses_sb(n.term.cond) || uses_sb(n.term.switch_val) || uses_sb(n.term.fastfail_code)) {
+        stack_sentinel_observable_ = true;
       }
       if (n.term.open_site) {
+        stack_sentinel_observable_ = true;
         const WalkOpenIndirect& os = *n.term.open_site;
         if (uses_sb(os.target_val) || uses_sb(os.ret_reg_val) || uses_sb(os.rsp_val) ||
             os.meta_snapshot.stack_addr_escaped || os.meta_snapshot.sym_stack_ptr_spilled ||
             os.meta_snapshot.reg_stack_ptr.contains(ret_off) || os.meta_snapshot.reg_stack_ptr.contains(sp_off)) {
           stack_has_any_load_or_escape_ = true;
-          return;
+        }
+        if (attach_site_bundles_) {
+          for (const auto& [coff, vid] : os.sym_gpr_vals) {
+            if (uses_sb(vid) || os.meta_snapshot.reg_stack_ptr.contains(coff)) {
+              stack_has_any_load_or_escape_ = true;
+            }
+          }
         }
       }
     }
@@ -369,7 +617,9 @@ class DirectSsaLifter {
     const auto& opts = env_.opts();
     llvm::FunctionType* fty = nullptr;
     if (arch_ == Arch::X86_64) {
-      fty = llvm::FunctionType::get(iptr_ty_, {iptr_ty_, iptr_ty_, iptr_ty_, iptr_ty_}, false);
+      const uint32_t win64_argc = opts.symbolic_regs.empty() ? std::min<uint32_t>(opts.num_args, 4u) : 4u;
+      std::vector<llvm::Type*> param_tys(win64_argc, iptr_ty_);
+      fty = llvm::FunctionType::get(iptr_ty_, param_tys, false);
     } else if (opts.num_args == 0 && opts.symbolic_regs.empty()) {
       fty = llvm::FunctionType::get(iptr_ty_, {}, false);
     } else {
@@ -378,10 +628,10 @@ class DirectSsaLifter {
     fn_ = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, func_name_, *mod_);
     fn_->addFnAttr(intrinsics::kAttrEntryFunc);
     if (arch_ == Arch::X86_64) {
-      fn_->getArg(0)->setName("rcx");
-      fn_->getArg(1)->setName("rdx");
-      fn_->getArg(2)->setName("r8");
-      fn_->getArg(3)->setName("r9");
+      static constexpr const char* kWin64ArgNames[4] = {"rcx", "rdx", "r8", "r9"};
+      for (unsigned ai = 0; ai < fn_->arg_size() && ai < 4; ++ai) {
+        fn_->getArg(ai)->setName(kWin64ArgNames[ai]);
+      }
     } else if (fn_->arg_size() == 2) {
       fn_->setCallingConv(llvm::CallingConv::X86_FastCall);
       fn_->addParamAttr(0, llvm::Attribute::InReg);
@@ -410,7 +660,7 @@ class DirectSsaLifter {
 
       if (static_cast<int>(i) == sidx) {
         eb.CreateMemSet(ai, eb.getInt8(0), arenas[i].size, llvm::Align(16));
-        if (opts.fresh_stack && opts.stack_top >= arenas[i].base_va &&
+        if (stack_sentinel_observable_ && opts.fresh_stack && opts.stack_top >= arenas[i].base_va &&
             (opts.stack_top - arenas[i].base_va) + ptr_bytes_ <= arenas[i].size) {
           auto* sgep = eb.CreateInBoundsGEP(i8_ty_, ai, eb.getInt64(opts.stack_top - arenas[i].base_va));
           eb.CreateAlignedStore(llvm::ConstantInt::get(iptr_ty_, opts.sentinel_va), sgep, llvm::Align(1));
@@ -506,8 +756,24 @@ class DirectSsaLifter {
     return aora_base_;
   }
 
+  llvm::Value* get_caller_stack_base_int() {
+    if (caller_stack_base_int_) return caller_stack_base_int_;
+    llvm::Value* aora = get_entry_aora_base();
+    auto ins_it = llvm::cast<llvm::Instruction>(aora)->getIterator();
+    ++ins_it;
+    llvm::IRBuilder<> eb(entry_bb_, ins_it);
+    caller_stack_base_int_ = eb.CreatePtrToInt(aora, iptr_ty_, "karyo_caller_stack_base");
+    return caller_stack_base_int_;
+  }
+
   llvm::Value* emit_stack_va_ir(VA stack_va, unsigned bits, llvm::IRBuilder<>& ir) {
     auto* dst_ty = llvm::Type::getIntNTy(*ctx_, bits);
+    if (env_.is_caller_stack_va(stack_va, 1)) {
+      llvm::Value* base_int = get_caller_stack_base_int();
+      const uint64_t rel = stack_va - env_.opts().stack_top;
+      llvm::Value* v = (rel == 0) ? base_int : ir.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty_, rel));
+      return (v->getType() == dst_ty) ? v : ir.CreateZExtOrTrunc(v, dst_ty);
+    }
     llvm::Value* base_int = get_stack_base_int();
     const int sidx = env_.stack_alloca_idx();
     if (!base_int || sidx < 0) {
@@ -632,6 +898,15 @@ class DirectSsaLifter {
         global_emitted_[id] = sb;
         return sb;
       }
+      case UnknownOrigin::Kind::CallerStackBase: {
+        llvm::Value* csb = get_caller_stack_base_int();
+        if (csb->getType()->getIntegerBitWidth() != vbits) {
+          llvm::IRBuilder<> eb(entry_bb_, entry_bb_->getTerminator()->getIterator());
+          csb = coerce_pcode_int(eb, csb, vbits);
+        }
+        global_emitted_[id] = csb;
+        return csb;
+      }
       case UnknownOrigin::Kind::WayPhi: {
         if (!node_entry_bb_.contains(orig.node_id)) {
           throw std::runtime_error("eval_lift: WayPhi references unreachable node " + std::to_string(orig.node_id));
@@ -677,7 +952,7 @@ class DirectSsaLifter {
     const ValueGraph::Node& n = graph_.node(id);
     if (n.kind == ValueGraph::Kind::Constant) {
       if (materialize_if_const_stack && env_.opts().fresh_stack && n.bits == ptr_bits_ &&
-          env_.is_local_stack_va(n.imm)) {
+          env_.is_stack_frame_va(n.imm)) {
         set_spec(false);
         return emit_stack_va_ir(n.imm, n.bits, ir);
       }
@@ -809,8 +1084,7 @@ class DirectSsaLifter {
     if (out_is_elided_stack_store) *out_is_elided_stack_store = false;
     std::optional<VA> cva = graph_.constant_of(addr_id);
     if (!cva && walk_.stack_base_val() != 0 && env_.opts().fresh_stack) {
-      cva = try_extract_stack_base_va(graph_, addr_id, walk_.stack_base_val(), env_.opts().stack_base,
-                                      env_.stack_arena_end(), ptr_bits_);
+      cva = try_extract_stack_frame_va(graph_, addr_id, walk_.stack_base_val(), walk_.caller_stack_base_val(), env_);
     }
     if (cva) {
       const VA va = *cva;
@@ -869,11 +1143,20 @@ class DirectSsaLifter {
       const bool sp_is_stk = site.meta_snapshot.reg_stack_ptr.contains(sp_off);
       llvm::Value* ret_v = coerce_pcode_int(ir, emit_value(site.ret_reg_val, ir, local_cache, ret_is_stk), ptr_bits_);
       llvm::Value* rsp_v = coerce_pcode_int(ir, emit_value(site.rsp_val, ir, local_cache, sp_is_stk), ptr_bits_);
-      llvm::OperandBundleDef bundles[2] = {
-          llvm::OperandBundleDef(std::string(intrinsics::kBundleSiteRet), ret_v),
-          llvm::OperandBundleDef(std::string(intrinsics::kBundleSiteRsp), rsp_v),
-      };
-      call = ir.CreateCall(jfn, args, llvm::ArrayRef<llvm::OperandBundleDef>(bundles));
+      llvm::SmallVector<llvm::OperandBundleDef, 3> bundles;
+      bundles.emplace_back(std::string(intrinsics::kBundleSiteRet), ret_v);
+      bundles.emplace_back(std::string(intrinsics::kBundleSiteRsp), rsp_v);
+      if (!site.sym_gpr_vals.empty()) {
+        std::vector<llvm::Value*> reg_bundle_args;
+        reg_bundle_args.reserve(site.sym_gpr_vals.size() * 2);
+        for (const auto& [coff, vid] : site.sym_gpr_vals) {
+          const bool is_stk = site.meta_snapshot.reg_stack_ptr.contains(coff);
+          reg_bundle_args.push_back(ir.getInt32(coff));
+          reg_bundle_args.push_back(coerce_pcode_int(ir, emit_value(vid, ir, local_cache, is_stk), ptr_bits_));
+        }
+        bundles.emplace_back(std::string(intrinsics::kBundleSiteRegs), reg_bundle_args);
+      }
+      call = ir.CreateCall(jfn, args, bundles);
     } else {
       call = ir.CreateCall(jfn, args);
     }
@@ -881,9 +1164,97 @@ class DirectSsaLifter {
     emit_trap_intrinsic(ir, *mod_);
   }
 
+  bool post_push_escape_may_observe(uint32_t src_nid, size_t eff_idx, VA slo, VA shi) const {
+    const int sidx = env_.stack_alloca_idx();
+    if (sidx < 0) return true;
+    const ValueId sb = walk_.stack_base_val();
+    auto uses_sb = [&](ValueId v) -> bool { return sb != 0 && v != 0 && value_dag_contains_opcode(graph_, v, 0, sb); };
+    auto val_may_observe = [&](ValueId v, bool is_stk_flag) -> bool {
+      if (auto cv = graph_.constant_of(v)) {
+        return env_.find_arena_index(*cv, 1) == sidx && *cv < shi;
+      }
+      return is_stk_flag || uses_sb(v) || is_local_stack_expr(v, /*include_reloaded_ptrs=*/true);
+    };
+    auto check_effect = [&](const EvalEffect& eff) -> bool {
+      auto maybe_stk_escape = [&](ValueId v, bool is_stk_flag) -> bool {
+        if (!is_stk_flag && !uses_sb(v) &&
+            (graph_.constant_of(v) || !is_local_stack_expr(v, /*include_reloaded_ptrs=*/true))) {
+          return false;
+        }
+        return val_may_observe(v, is_stk_flag);
+      };
+      switch (eff.kind) {
+        case EvalEffect::Kind::Store:
+          return maybe_stk_escape(eff.value, eff.val_is_stack_ptr);
+        case EvalEffect::Kind::AtomicRmw:
+          return maybe_stk_escape(eff.rhs, eff.val_is_stack_ptr);
+        case EvalEffect::Kind::AtomicCmpXchg:
+          return maybe_stk_escape(eff.desired, eff.val_is_stack_ptr);
+        case EvalEffect::Kind::SysInsn:
+        case EvalEffect::Kind::OpaqueUserop:
+          return true;
+        default:
+          return false;
+      }
+    };
+
+    const auto& nodes = walk_.nodes();
+    const WalkNode& src = nodes[src_nid];
+    for (size_t i = eff_idx + 1; i < src.effects.size(); ++i) {
+      if (check_effect(src.effects[i])) return true;
+    }
+    if (src.term.open_site) return true;
+    if (src.term.kind == WalkTerminator::Kind::Return &&
+        (src.term.return_is_stack_ptr || uses_sb(src.term.return_value) ||
+         (!graph_.constant_of(src.term.return_value) &&
+          is_local_stack_expr(src.term.return_value, /*include_reloaded_ptrs=*/true)))) {
+      if (val_may_observe(src.term.return_value, src.term.return_is_stack_ptr)) return true;
+    }
+
+    std::unordered_set<uint32_t> post_nodes;
+    std::deque<uint32_t> q;
+    for (uint32_t s : walk_.live_node_successors(src_nid)) {
+      if (post_nodes.insert(s).second) q.push_back(s);
+    }
+    while (!q.empty()) {
+      const uint32_t cur = q.front();
+      q.pop_front();
+      for (uint32_t s : walk_.live_node_successors(cur)) {
+        if (post_nodes.insert(s).second) q.push_back(s);
+      }
+    }
+
+    for (uint32_t nid : post_nodes) {
+      if (walk_.is_pending(nid)) return true;
+      const WalkNode& n = nodes[nid];
+      if (n.term.open_site) return true;
+      for (const EvalEffect& eff : n.effects) {
+        if (check_effect(eff)) return true;
+      }
+      if (n.call) {
+        const WalkCall& wc = *n.call;
+        for (size_t a = 0; a < wc.arguments.size(); ++a) {
+          const bool arg_stk = (a < wc.arg_is_stack_ptr.size() && wc.arg_is_stack_ptr[a]);
+          if (val_may_observe(wc.arguments[a], arg_stk)) return true;
+        }
+        for (const auto& [clo, chi] : wc.clobber_ranges) {
+          if (clo < shi && chi > slo) return true;
+        }
+      }
+      if (n.term.kind == WalkTerminator::Kind::Return &&
+          (n.term.return_is_stack_ptr || uses_sb(n.term.return_value) ||
+           (!graph_.constant_of(n.term.return_value) &&
+            is_local_stack_expr(n.term.return_value, /*include_reloaded_ptrs=*/true)))) {
+        if (val_may_observe(n.term.return_value, n.term.return_is_stack_ptr)) return true;
+      }
+    }
+    return false;
+  }
+
   void emit_node_effects(const WalkNode& n, llvm::IRBuilder<>& ir,
                          std::unordered_map<ValueId, llvm::Value*>& local_cache) {
-    for (const EvalEffect& eff : n.effects) {
+    for (size_t eff_idx = 0; eff_idx < n.effects.size(); ++eff_idx) {
+      const EvalEffect& eff = n.effects[eff_idx];
       switch (eff.kind) {
         case EvalEffect::Kind::Load: {
           llvm::Value* ptr = emit_mem_ptr(eff.addr, eff.size, ir, local_cache, nullptr);
@@ -892,12 +1263,38 @@ class DirectSsaLifter {
           break;
         }
         case EvalEffect::Kind::Store: {
+          bool record_call_ret_push = false;
+          if (eff.is_call_ret_push && is_default_cstack_) {
+            if (auto cva = graph_.constant_of(eff.addr); cva && eff.size > 0) {
+              const VA slo = *cva;
+              const VA shi = (UINT64_MAX - slo < eff.size) ? UINT64_MAX : (slo + eff.size);
+              bool observed = false;
+              for (const auto& [rlo, rhi] : concrete_stack_reads_) {
+                if (slo < rhi && shi > rlo) {
+                  observed = true;
+                  break;
+                }
+              }
+              if (!observed && post_push_escape_may_observe(n.id, eff_idx, slo, shi)) {
+                observed = true;
+              }
+              if (!observed) {
+                if (!has_dyn_stack_read_) {
+                  break;
+                }
+                record_call_ret_push = true;
+              }
+            }
+          }
           bool elided = false;
           llvm::Value* ptr = emit_mem_ptr(eff.addr, eff.size, ir, local_cache, &elided);
           if (elided || !ptr) break;
           llvm::Value* vv =
               coerce_pcode_int(ir, emit_value(eff.value, ir, local_cache, eff.val_is_stack_ptr), eff.size * 8u);
-          ir.CreateAlignedStore(vv, ptr, llvm::Align(1));
+          llvm::StoreInst* st = ir.CreateAlignedStore(vv, ptr, llvm::Align(1));
+          if (record_call_ret_push) {
+            call_ret_push_stores_.push_back(st);
+          }
           break;
         }
         case EvalEffect::Kind::AtomicRmw: {
@@ -1052,8 +1449,9 @@ class DirectSsaLifter {
       arg_tys.push_back(iptr_ty_);
     }
 
-    auto* fty = wc.is_variadic ? llvm::FunctionType::get(ret_ty, /*isVarArg=*/true)
-                               : llvm::FunctionType::get(ret_ty, arg_tys, false);
+    const bool emit_variadic = wc.is_variadic || (!wc.is_indirect && variadic_direct_syms_.contains(wc.symbol));
+    auto* fty = emit_variadic ? llvm::FunctionType::get(ret_ty, /*isVarArg=*/true)
+                              : llvm::FunctionType::get(ret_ty, arg_tys, false);
     llvm::CallInst* ci = nullptr;
     llvm::Value* ind_target_v = nullptr;
     if (!wc.is_indirect) {
@@ -1081,12 +1479,23 @@ class DirectSsaLifter {
       ind_target_v = coerce_pcode_int(ir, emit_value(wc.target_val, ir, local_cache), ptr_bits_);
       llvm::Value* fn_ptr = ir.CreateIntToPtr(ind_target_v, llvm::PointerType::get(*ctx_, 0));
       if (wc.is_tail_sentinel && attach_site_bundles_ && n.term.open_site) {
+        const WalkOpenIndirect& os = *n.term.open_site;
         const uint32_t sp_off = env_.layout().sp_off();
-        const bool sp_is_stk = n.term.open_site->meta_snapshot.reg_stack_ptr.contains(sp_off);
-        llvm::Value* rsp_v =
-            coerce_pcode_int(ir, emit_value(n.term.open_site->rsp_val, ir, local_cache, sp_is_stk), ptr_bits_);
-        llvm::OperandBundleDef bundle(std::string(intrinsics::kBundleSiteRsp), rsp_v);
-        ci = ir.CreateCall(fty, fn_ptr, args, {bundle});
+        const bool sp_is_stk = os.meta_snapshot.reg_stack_ptr.contains(sp_off);
+        llvm::Value* rsp_v = coerce_pcode_int(ir, emit_value(os.rsp_val, ir, local_cache, sp_is_stk), ptr_bits_);
+        llvm::SmallVector<llvm::OperandBundleDef, 2> bundles;
+        bundles.emplace_back(std::string(intrinsics::kBundleSiteRsp), rsp_v);
+        if (!os.sym_gpr_vals.empty()) {
+          std::vector<llvm::Value*> reg_bundle_args;
+          reg_bundle_args.reserve(os.sym_gpr_vals.size() * 2);
+          for (const auto& [coff, vid] : os.sym_gpr_vals) {
+            const bool is_stk = os.meta_snapshot.reg_stack_ptr.contains(coff);
+            reg_bundle_args.push_back(ir.getInt32(coff));
+            reg_bundle_args.push_back(coerce_pcode_int(ir, emit_value(vid, ir, local_cache, is_stk), ptr_bits_));
+          }
+          bundles.emplace_back(std::string(intrinsics::kBundleSiteRegs), reg_bundle_args);
+        }
+        ci = ir.CreateCall(fty, fn_ptr, args, bundles);
       } else {
         ci = ir.CreateCall(fty, fn_ptr, args);
       }
@@ -1111,6 +1520,9 @@ class DirectSsaLifter {
     }
     if (!wc.returns) {
       ci->setDoesNotReturn();
+    }
+    if (!wc.is_indirect && !wc.clobber_constant_memory) {
+      ci->addFnAttr(llvm::Attribute::get(*ctx_, intrinsics::kAttrPreservesConstOverlay));
     }
     if (wc.sp_at_call != 0) {
       ci->setMetadata(intrinsics::kMdCallSp,
@@ -1416,6 +1828,41 @@ class DirectSsaLifter {
     }
   }
 
+  void compute_variadic_direct_symbols() {
+    struct SymCallShape {
+      size_t first_arity = 0;
+      uint32_t first_ret_bits = 0;
+      bool mixed_arity = false;
+      bool mixed_ret = false;
+      bool has_non_c_x86_cc = false;
+    };
+    std::unordered_map<std::string, SymCallShape> shapes;
+    const auto& nodes = walk_.nodes();
+    for (uint32_t nid : dom_order_) {
+      if (walk_.is_pending(nid)) continue;
+      const WalkNode& n = nodes[nid];
+      if (!n.call || n.call->is_indirect || n.call->symbol.empty() || n.call->symbol == func_name_) continue;
+      const WalkCall& wc = *n.call;
+      const uint32_t eff_ret_bits = (arch_ == Arch::X86 && wc.ret_bits == 64u) ? 64u : ptr_bits_;
+      const bool non_c = (arch_ == Arch::X86 && wc.llvm_cc != llvm::CallingConv::C);
+      auto [it, inserted] = shapes.try_emplace(wc.symbol);
+      if (inserted) {
+        it->second.first_arity = wc.arguments.size();
+        it->second.first_ret_bits = eff_ret_bits;
+        it->second.has_non_c_x86_cc = non_c;
+      } else {
+        if (wc.arguments.size() != it->second.first_arity) it->second.mixed_arity = true;
+        if (eff_ret_bits != it->second.first_ret_bits) it->second.mixed_ret = true;
+        if (non_c) it->second.has_non_c_x86_cc = true;
+      }
+    }
+    for (const auto& [sym, sh] : shapes) {
+      if (sh.mixed_arity && !sh.mixed_ret && !sh.has_non_c_x86_cc) {
+        variadic_direct_syms_.insert(sym);
+      }
+    }
+  }
+
   void finalize_module_metadata() {
     const auto& nodes = walk_.nodes();
     for (uint32_t nid : dom_order_) {
@@ -1454,8 +1901,14 @@ class DirectSsaLifter {
   std::unordered_map<llvm::BasicBlock*, uint64_t> bb_dom_depth_;
   std::unordered_set<uint32_t> reachable_;
   bool stack_has_any_load_or_escape_ = false;
+  bool stack_sentinel_observable_ = false;
+  bool has_dyn_stack_read_ = false;
+  bool any_stack_escaped_or_spilled_ = false;
+  bool is_default_cstack_ = false;
+  std::vector<std::pair<VA, VA>> concrete_stack_reads_;
 
   std::unique_ptr<LiftedModule> lm_;
+  std::vector<llvm::WeakVH> call_ret_push_stores_;
   llvm::LLVMContext* ctx_ = nullptr;
   llvm::Module* mod_ = nullptr;
   llvm::Function* fn_ = nullptr;
@@ -1467,6 +1920,7 @@ class DirectSsaLifter {
   std::vector<llvm::AllocaInst*> arena_allocas_;
   llvm::Value* stack_base_int_ = nullptr;
   llvm::Value* aora_base_ = nullptr;
+  llvm::Value* caller_stack_base_int_ = nullptr;
   std::unordered_map<uint32_t, llvm::Value*> entry_reg_cache_;
 
   std::unordered_map<uint32_t, llvm::BasicBlock*> node_entry_bb_;
@@ -1480,6 +1934,7 @@ class DirectSsaLifter {
   std::unordered_map<uint64_t, std::string> site_id_to_ssa_;
   std::unordered_map<uint64_t, std::string> site_id_to_preview_;
   std::unordered_map<uint32_t, std::string> node_id_to_bname_;
+  std::unordered_set<std::string> variadic_direct_syms_;
 };
 
 }  // namespace
@@ -1487,47 +1942,6 @@ class DirectSsaLifter {
 EvalLiftResult lift_eval_walk(const EvalWalk& walk, const std::string& func_name, bool attach_site_bundles) {
   DirectSsaLifter lifter(walk, func_name, attach_site_bundles);
   return lifter.lift();
-}
-
-bool strip_internal_site_bundles(llvm::Module& mod) {
-  std::vector<llvm::CallInst*> to_strip;
-  for (llvm::Function& F : mod) {
-    if (F.isDeclaration()) continue;
-    for (llvm::BasicBlock& BB : F) {
-      for (llvm::Instruction& I : BB) {
-        auto* ci = llvm::dyn_cast<llvm::CallInst>(&I);
-        if (!ci || !ci->hasOperandBundles()) continue;
-        if (ci->getOperandBundle(intrinsics::kBundleSiteRet).has_value() ||
-            ci->getOperandBundle(intrinsics::kBundleSiteRsp).has_value()) {
-          to_strip.push_back(ci);
-        }
-      }
-    }
-  }
-  if (to_strip.empty()) return false;
-
-  for (llvm::CallInst* old_ci : to_strip) {
-    llvm::SmallVector<llvm::Value*, 8> args(old_ci->args());
-    llvm::SmallVector<llvm::OperandBundleDef, 2> kept_bundles;
-    for (unsigned bi = 0; bi < old_ci->getNumOperandBundles(); ++bi) {
-      auto bu = old_ci->getOperandBundleAt(bi);
-      llvm::StringRef tag = bu.getTagName();
-      if (tag == intrinsics::kBundleSiteRet || tag == intrinsics::kBundleSiteRsp) continue;
-      kept_bundles.emplace_back(bu);
-    }
-    llvm::IRBuilder<> B(old_ci);
-    llvm::CallInst* new_ci =
-        B.CreateCall(old_ci->getFunctionType(), old_ci->getCalledOperand(), args, kept_bundles, old_ci->getName());
-    new_ci->setCallingConv(old_ci->getCallingConv());
-    new_ci->setAttributes(old_ci->getAttributes());
-    new_ci->setTailCallKind(old_ci->getTailCallKind());
-    new_ci->copyMetadata(*old_ci);
-    if (!old_ci->getType()->isVoidTy()) {
-      old_ci->replaceAllUsesWith(new_ci);
-    }
-    old_ci->eraseFromParent();
-  }
-  return true;
 }
 
 }  // namespace karyo::concolic

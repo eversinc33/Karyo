@@ -1,8 +1,8 @@
+#include "block_eval_internal.hpp"
 #include "eval_walk.hpp"
 
 #include <karyo/pcode_lowering.hpp>
 #include <karyo/pcode_normalize.hpp>
-#include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
 
 #include <llvm/ADT/APInt.h>
@@ -10,20 +10,15 @@
 #include <opcodes.hh>
 
 #include <algorithm>
-#include <array>
-#include <cstring>
 #include <sstream>
 #include <stdexcept>
-#include <string_view>
 
 namespace karyo::concolic {
 
 namespace {
 
-inline uint64_t mask_bits(uint64_t v, unsigned bits) {
-  if (bits == 0) return 0;
-  return (bits >= 64) ? v : (v & ((uint64_t{1} << bits) - 1u));
-}
+using block_eval_detail::erase_u64_pair_range;
+using block_eval_detail::mask_bits;
 
 bool is_pure_intra_skip_opcode(uint32_t opcode) {
   switch (static_cast<ghidra::OpCode>(opcode)) {
@@ -48,113 +43,6 @@ bool is_pure_intra_skip_opcode(uint32_t opcode) {
 
 bool is_const_zero_vn(const PCodeVarnode& vn) {
   return vn.space == VarnodeSpace::Const && vn.offset == 0;
-}
-
-/// Attempts to bound a symbolic local-stack store address (`base + bounded_delta`) to `[out_lo, out_hi)`.
-bool try_bound_stack_store_range(const ValueGraph& g, ValueId addr_id, uint32_t store_size, ValueId stack_base_val,
-                                 VA stack_base, VA stack_arena_end, unsigned ptr_bits, VA& out_lo, VA& out_hi) {
-  if (addr_id == 0 || addr_id >= g.size() || store_size == 0) return false;
-  const ValueGraph::Node& n = g.node(addr_id);
-  if (n.kind != ValueGraph::Kind::Op) return false;
-  const auto opc = static_cast<ghidra::OpCode>(n.opcode);
-  if (opc != ghidra::CPUI_INT_ADD && opc != ghidra::CPUI_INT_SUB) return false;
-
-  auto extract_base = [&](ValueId v) -> std::optional<VA> {
-    if (auto sb = try_extract_stack_base_va(g, v, stack_base_val, stack_base, stack_arena_end, ptr_bits)) {
-      return sb;
-    }
-    if (auto c = g.constant_of(v); c && *c >= stack_base && *c < stack_arena_end) {
-      return *c;
-    }
-    return std::nullopt;
-  };
-
-  std::optional<VA> base_opt;
-  ValueId idx_id = 0;
-  bool subtract = false;
-  if (opc == ghidra::CPUI_INT_ADD) {
-    if (auto b = extract_base(n.b)) {
-      base_opt = *b;
-      idx_id = n.a;
-    } else if (auto a = extract_base(n.a)) {
-      base_opt = *a;
-      idx_id = n.b;
-    } else {
-      return false;
-    }
-  } else {
-    if (auto a = extract_base(n.a)) {
-      base_opt = *a;
-      idx_id = n.b;
-      subtract = true;
-    } else {
-      return false;
-    }
-  }
-  if (!base_opt || *base_opt < stack_base || *base_opt >= stack_arena_end) return false;
-
-  auto max_unsigned_val = [&](ValueId v, auto& self, int depth) -> std::optional<uint64_t> {
-    if (depth > 4 || v == 0 || v >= g.size()) return std::nullopt;
-    if (auto c = g.constant_of(v)) return *c;
-    const ValueGraph::Node& vn = g.node(v);
-    if (vn.bits <= 12) return (uint64_t{1} << vn.bits) - 1u;
-    if (vn.kind != ValueGraph::Kind::Op) return std::nullopt;
-    const auto vopc = static_cast<ghidra::OpCode>(vn.opcode);
-    if (vopc == ghidra::CPUI_INT_ZEXT) {
-      const unsigned ib = g.bits(vn.a);
-      if (ib <= 12) return (uint64_t{1} << ib) - 1u;
-      return self(vn.a, self, depth + 1);
-    }
-    if (vopc == ghidra::CPUI_INT_AND) {
-      if (auto mask = g.constant_of(vn.b); mask && *mask <= 0x4000ULL) return *mask;
-    }
-    if (vopc == ghidra::CPUI_INT_LEFT) {
-      if (auto sh = g.constant_of(vn.b); sh && *sh <= 6u) {
-        if (auto m = self(vn.a, self, depth + 1); m && *m <= (0x4000ULL >> *sh)) {
-          return *m << *sh;
-        }
-      }
-    }
-    if (vopc == ghidra::CPUI_INT_MULT) {
-      if (auto mul = g.constant_of(vn.b); mul && *mul > 0 && *mul <= 64u) {
-        if (auto m = self(vn.a, self, depth + 1); m && *m <= (0x4000ULL / *mul)) {
-          return *m * *mul;
-        }
-      }
-    }
-    return std::nullopt;
-  };
-
-  auto max_delta = max_unsigned_val(idx_id, max_unsigned_val, 0);
-  if (!max_delta || *max_delta > 0x4000ULL) return false;
-
-  const uint64_t bw_max = mask_bits(~uint64_t{0}, ptr_bits);
-  const VA base = *base_opt;
-  if (!subtract) {
-    if (*max_delta > bw_max - store_size || base > bw_max - (*max_delta + store_size)) return false;
-    out_lo = std::max(base, stack_base);
-    out_hi = std::min(base + *max_delta + store_size, stack_arena_end);
-  } else {
-    if (base < *max_delta || base > bw_max - store_size) return false;
-    const VA lo = base - *max_delta;
-    out_lo = std::max(lo, stack_base);
-    out_hi = std::min(base + store_size, stack_arena_end);
-  }
-  return out_lo < out_hi;
-}
-
-template <typename V>
-void erase_u64_pair_range(std::map<uint64_t, std::pair<uint32_t, V>>& m, uint64_t start, uint32_t sz) {
-  if (m.empty() || sz == 0) return;
-  const uint64_t end = (UINT64_MAX - start < sz) ? UINT64_MAX : (start + sz);
-  auto it = m.lower_bound(start);
-  if (it != m.begin()) {
-    auto prev = std::prev(it);
-    if (prev->first + prev->second.first > start) it = prev;
-  }
-  while (it != m.end() && it->first < end) {
-    it = m.erase(it);
-  }
 }
 
 }  // namespace
@@ -184,125 +72,6 @@ ValueId BlockEvaluator::alloc_unknown(unsigned bits, UnknownOrigin origin) {
   return id;
 }
 
-ValueId BlockEvaluator::materialize_for_symbolic(const EvalVal& v) {
-  if (!ctx_.env.opts().fresh_stack || ctx_.stack_base_val == 0 || !v.is_stack_ptr || v.id == 0) return v.id;
-  if (auto c = ctx_.graph.constant_of(v.id);
-      c && ctx_.graph.bits(v.id) == ctx_.env.ptr_bits() && ctx_.env.is_local_stack_va(*c)) {
-    return materialize_local_stack_ptr(ctx_.graph, ctx_.stack_base_val, *c, ctx_.env.opts().stack_base,
-                                       ctx_.env.ptr_bits());
-  }
-  return v.id;
-}
-
-std::optional<uint64_t> BlockEvaluator::resolve_const(ValueId id, bool allow_smt) {
-  if (auto c = ctx_.graph.constant_of(id)) return c;
-  const ValueId exp = ctx_.expand_for_facts ? ctx_.expand_for_facts(id) : id;
-  if (auto c = ctx_.graph.constant_of(exp)) return c;
-  const ValueFacts::Constraints* cptr = ctx_.entry_constraints.empty() ? nullptr : &ctx_.entry_constraints;
-  ValueId simp = exp;
-  if (!ctx_.entry_known.empty() || cptr) {
-    simp = ctx_.facts.with_known(exp, ctx_.entry_known, path_memo_, cptr);
-    if (auto c = ctx_.graph.constant_of(simp)) return c;
-  }
-  return ctx_.facts.prove_constant(simp, cptr, allow_smt);
-}
-
-std::optional<VA> BlockEvaluator::resolve_mem_va(ValueId id) {
-  if (auto c = resolve_const(id, /*allow_smt=*/true)) return *c;
-  if (ctx_.stack_base_val != 0) {
-    if (auto sb = try_extract_stack_base_va(ctx_.graph, id, ctx_.stack_base_val, ctx_.env.opts().stack_base,
-                                            ctx_.env.stack_arena_end(), ctx_.env.ptr_bits())) {
-      return *sb;
-    }
-    if (!ctx_.entry_known.empty() || !ctx_.entry_constraints.empty()) {
-      const ValueId exp = ctx_.expand_for_facts ? ctx_.expand_for_facts(id) : id;
-      const ValueFacts::Constraints* cptr = ctx_.entry_constraints.empty() ? nullptr : &ctx_.entry_constraints;
-      const ValueId simp = ctx_.facts.with_known(exp, ctx_.entry_known, path_memo_, cptr);
-      if (auto sb = try_extract_stack_base_va(ctx_.graph, simp, ctx_.stack_base_val, ctx_.env.opts().stack_base,
-                                              ctx_.env.stack_arena_end(), ctx_.env.ptr_bits())) {
-        return *sb;
-      }
-    }
-  }
-  return std::nullopt;
-}
-
-void BlockEvaluator::mark_stack_derived(ValueId id) {
-  if (id != 0 && !ctx_.graph.constant_of(id)) {
-    ctx_.stack_derived_values.insert(id);
-  }
-}
-
-bool BlockEvaluator::is_stack_derived(const EvalVal& v) const {
-  if (!ctx_.env.opts().fresh_stack || v.id == 0) return false;
-  if (ctx_.graph.constant_of(v.id)) {
-    return v.is_stack_ptr;
-  }
-  if (v.is_stack_ptr) return true;
-  return is_stack_derived_value(ctx_.graph, ctx_.stack_derived_values, v.id);
-}
-
-bool BlockEvaluator::may_alias_local_stack(const EvalVal& addr) const {
-  if (!ctx_.env.opts().fresh_stack || addr.id == 0) return false;
-  if (addr.is_stack_ptr) return true;
-  const VA stk_lo = ctx_.env.opts().stack_base;
-  const VA stk_hi = ctx_.env.stack_arena_end();
-  if (stk_lo >= stk_hi) return false;
-  if (auto c = ctx_.graph.constant_of(addr.id)) {
-    return *c >= stk_lo && *c < stk_hi;
-  }
-
-  std::vector<ValueId> wl{addr.id};
-  std::unordered_set<ValueId> vis{addr.id};
-  size_t visited = 0;
-  while (!wl.empty()) {
-    const ValueId cur = wl.back();
-    wl.pop_back();
-    if (++visited > 256) return true;
-    if (cur == 0 || cur >= ctx_.graph.size()) continue;
-    if (ctx_.stack_derived_values.contains(cur)) return true;
-
-    const ValueGraph::Node& n = ctx_.graph.node(cur);
-    if (n.kind == ValueGraph::Kind::Constant) {
-      if (n.bits == ctx_.env.ptr_bits() && n.imm >= stk_lo && n.imm < stk_hi) return true;
-      continue;
-    }
-    if (n.kind == ValueGraph::Kind::Unknown) {
-      const bool any_stk_in_mem =
-          meta_.stack_addr_escaped || meta_.sym_stack_ptr_spilled || !meta_.mem_stack_ptr.empty();
-      auto oit = ctx_.unknown_origins.find(cur);
-      if (oit == ctx_.unknown_origins.end()) {
-        if (any_stk_in_mem) return true;
-        continue;
-      }
-      switch (oit->second.kind) {
-        case UnknownOrigin::Kind::StackBase:
-          return true;
-        case UnknownOrigin::Kind::EntryArg:
-        case UnknownOrigin::Kind::EntryReg:
-        case UnknownOrigin::Kind::UnreadUnique:
-        case UnknownOrigin::Kind::WayPhi:
-        case UnknownOrigin::Kind::MergePhi:
-          continue;
-        case UnknownOrigin::Kind::CallResult:
-        case UnknownOrigin::Kind::CallClobberReg:
-          if (meta_.stack_addr_escaped) return true;
-          continue;
-        case UnknownOrigin::Kind::OpaqueInsnClobberReg:
-        case UnknownOrigin::Kind::EffectResult:
-        case UnknownOrigin::Kind::OpaqueReg:
-          if (any_stk_in_mem) return true;
-          continue;
-      }
-      continue;
-    }
-    if (n.opcode == ValueGraph::kImageLoad) continue;
-    if (n.a != 0 && vis.insert(n.a).second) wl.push_back(n.a);
-    if (n.b != 0 && vis.insert(n.b).second) wl.push_back(n.b);
-  }
-  return false;
-}
-
 void BlockEvaluator::record_reg_dep(uint32_t coff, uint32_t sz) {
   if (!ctx_.cf_deps || sz == 0) return;
   for (const auto& p : ctx_.cf_deps->regs) {
@@ -311,79 +80,268 @@ void BlockEvaluator::record_reg_dep(uint32_t coff, uint32_t sz) {
   ctx_.cf_deps->regs.emplace_back(coff, sz);
 }
 
-void BlockEvaluator::record_mem_dep(VA va, uint32_t sz) {
-  if (!ctx_.cf_deps || sz == 0) return;
-  for (const auto& p : ctx_.cf_deps->mems) {
-    if (p.first == va && p.second == sz) return;
-  }
-  ctx_.cf_deps->mems.emplace_back(va, sz);
-}
-
 BlockEvaluator::EvalVal BlockEvaluator::coerce_val(const EvalVal& v, unsigned dst_bits) {
   if (v.id == 0) return EvalVal{ctx_.graph.constant(0, dst_bits)};
   const unsigned cur_bits = ctx_.graph.bits(v.id);
   if (cur_bits == dst_bits) return v;
-  const ValueId coerced = ctx_.graph.op(static_cast<uint32_t>(ghidra::CPUI_INT_ZEXT), v.id, 0, dst_bits);
+  const ValueId src_id = materialize_for_symbolic(v);
+  const ValueId coerced = ctx_.graph.op(static_cast<uint32_t>(ghidra::CPUI_INT_ZEXT), src_id, 0, dst_bits);
   const bool keep_stk = v.is_stack_ptr && ctx_.env.opts().fresh_stack && dst_bits == ctx_.env.ptr_bits();
   if (is_stack_derived(v) && dst_bits >= ctx_.env.ptr_bits()) mark_stack_derived(coerced);
   std::optional<VA> keep_iat = (dst_bits == ctx_.env.ptr_bits()) ? v.iat_slot_va : std::nullopt;
   return EvalVal{coerced, keep_stk, keep_iat};
 }
 
-BlockEvaluator::EvalVal BlockEvaluator::read_unique(uint64_t off, uint32_t sz) {
-  if (sz == 0) return EvalVal{ctx_.graph.constant(0, 8)};
-  if (sz > EvalState::kMaxValueBytes) {
-    throw std::runtime_error("BlockEvaluator::read_unique unsupported width " + std::to_string(sz));
-  }
-  EvalCell cells[EvalState::kMaxValueBytes];
-  uint32_t i = 0;
-  while (i < sz) {
-    auto it = uniques_.find(off + i);
-    if (it != uniques_.end() && it->second.kind != EvalCell::Unset && it->second.kind != EvalCell::Opaque) {
-      cells[i] = it->second;
-      ++i;
-      continue;
-    }
-    uint32_t run = 1;
-    while (i + run < sz) {
-      auto nit = uniques_.find(off + i + run);
-      if (nit != uniques_.end() && nit->second.kind != EvalCell::Unset && nit->second.kind != EvalCell::Opaque) {
-        break;
-      }
-      ++run;
-    }
-    const uint64_t csid = ctx_.next_clobber_site_id++;
-    const ValueId u = alloc_unknown(
-        run * 8u, UnknownOrigin{UnknownOrigin::Kind::UnreadUnique, ctx_.node_id, 0, 0, off + i, run, csid});
-    for (uint32_t b = 0; b < run; ++b) {
-      cells[i + b] = EvalCell{u, static_cast<uint8_t>(b), 0, EvalCell::Part};
-    }
-    i += run;
-  }
-  auto val = EvalState::value_of(ctx_.graph, cells, sz);
-  if (!val) {
-    throw std::runtime_error("BlockEvaluator::read_unique failed to reassemble unique slice");
-  }
-  return EvalVal{*val, false, std::nullopt};
-}
+BlockEvaluator::EvalVal BlockEvaluator::eval_pure_op(uint32_t opcode, const EvalVal& a, const EvalVal& b,
+                                                     unsigned out_bits, uint64_t aux) {
+  const auto opc = static_cast<ghidra::OpCode>(opcode);
+  const unsigned pbits = ctx_.env.ptr_bits();
+  const bool fresh_stack = ctx_.env.opts().fresh_stack;
+  const auto ca = ctx_.graph.constant_of(a.id);
+  const auto cb = (b.id != 0) ? ctx_.graph.constant_of(b.id) : std::nullopt;
+  const uint64_t ca_v = ca.value_or(0);
+  const uint64_t cb_v = cb.value_or(0);
+  const bool both_const = ca.has_value() && (b.id == 0 || cb.has_value());
+  const bool a_stk = fresh_stack && a.is_stack_ptr;
+  const bool b_stk = fresh_stack && (b.id != 0) && b.is_stack_ptr;
+  const bool any_stk_const = both_const && (a_stk || b_stk) && ctx_.stack_base_val != 0;
 
-void BlockEvaluator::write_unique(uint64_t off, uint32_t sz, const EvalVal& v) {
-  if (sz == 0) return;
-  uint8_t cbytes[16];
-  if (sz <= 16 && ctx_.graph.extract_constant_bytes(v.id, cbytes, sz)) {
-    for (uint32_t i = 0; i < sz; ++i) {
-      uniques_[off + i] = EvalCell{0, 0, cbytes[i], EvalCell::Known};
+  bool allow_const_fold = !any_stk_const;
+  bool folded_is_stk = false;
+  if (any_stk_const) {
+    const bool a_valid =
+        !a_stk || (ca.has_value() && ctx_.graph.bits(a.id) == pbits && ctx_.env.is_stack_frame_va(ca_v));
+    const bool b_valid =
+        !b_stk || (cb.has_value() && ctx_.graph.bits(b.id) == pbits && ctx_.env.is_stack_frame_va(cb_v));
+    if (a_valid && b_valid) {
+      const VA stk_base = ctx_.env.opts().stack_base;
+      const bool align16 = ((stk_base & 0x0FULL) == 0);
+      const uint64_t full_mask = mask_bits(~uint64_t{0}, pbits);
+
+      switch (opc) {
+        case ghidra::CPUI_INT_ADD:
+          if (out_bits == pbits && (a_stk != b_stk)) {
+            const uint64_t r = mask_bits(ca_v + cb_v, pbits);
+            if (ctx_.env.is_stack_frame_va(r)) {
+              allow_const_fold = true;
+              folded_is_stk = true;
+            }
+          }
+          break;
+
+        case ghidra::CPUI_INT_SUB:
+          if (out_bits == pbits && a_stk && !b_stk) {
+            const uint64_t r = mask_bits(ca_v - cb_v, pbits);
+            if (ctx_.env.is_stack_frame_va(r)) {
+              allow_const_fold = true;
+              folded_is_stk = true;
+            }
+          } else if (out_bits == pbits && a_stk && b_stk &&
+                     ctx_.env.is_local_stack_va(ca_v) == ctx_.env.is_local_stack_va(cb_v)) {
+            allow_const_fold = true;
+            folded_is_stk = false;
+          }
+          break;
+
+        case ghidra::CPUI_INT_AND:
+          if (out_bits == pbits) {
+            if (a_stk && b_stk) {
+              if (ca_v == cb_v) {
+                allow_const_fold = true;
+                folded_is_stk = true;
+              }
+            } else if ((a_stk != b_stk) && align16) {
+              const uint64_t stk_va = a_stk ? ca_v : cb_v;
+              if (ctx_.env.is_local_stack_va(stk_va)) {
+                const uint64_t m = mask_bits(a_stk ? cb_v : ca_v, pbits);
+                const uint64_t cleared = full_mask ^ m;
+                if (cleared <= 0x0FULL) {
+                  const uint64_t r = stk_va & m;
+                  if (ctx_.env.is_local_stack_va(r)) {
+                    allow_const_fold = true;
+                    folded_is_stk = true;
+                  }
+                } else if (m <= 0x0FULL) {
+                  allow_const_fold = true;
+                  folded_is_stk = false;
+                }
+              }
+            }
+          }
+          break;
+
+        case ghidra::CPUI_INT_OR:
+          if (out_bits == pbits) {
+            if (a_stk && b_stk) {
+              if (ca_v == cb_v) {
+                allow_const_fold = true;
+                folded_is_stk = true;
+              }
+            } else if ((a_stk != b_stk) && align16) {
+              const uint64_t stk_va = a_stk ? ca_v : cb_v;
+              if (ctx_.env.is_local_stack_va(stk_va)) {
+                const uint64_t m = mask_bits(a_stk ? cb_v : ca_v, pbits);
+                if (m <= 0x0FULL) {
+                  const uint64_t r = stk_va | m;
+                  if (ctx_.env.is_local_stack_va(r)) {
+                    allow_const_fold = true;
+                    folded_is_stk = true;
+                  }
+                } else if (m == full_mask) {
+                  allow_const_fold = true;
+                  folded_is_stk = false;
+                }
+              }
+            }
+          }
+          break;
+
+        case ghidra::CPUI_INT_XOR:
+          if (out_bits == pbits) {
+            if (a_stk && b_stk) {
+              if (ca_v == cb_v || (align16 && ctx_.env.is_local_stack_va(ca_v) && ctx_.env.is_local_stack_va(cb_v) &&
+                                   ((ca_v ^ cb_v) <= 0x0FULL))) {
+                allow_const_fold = true;
+                folded_is_stk = false;
+              }
+            } else if ((a_stk != b_stk) && align16) {
+              const uint64_t stk_va = a_stk ? ca_v : cb_v;
+              if (ctx_.env.is_local_stack_va(stk_va)) {
+                const uint64_t m = mask_bits(a_stk ? cb_v : ca_v, pbits);
+                if (m <= 0x0FULL) {
+                  const uint64_t r = stk_va ^ m;
+                  if (ctx_.env.is_local_stack_va(r)) {
+                    allow_const_fold = true;
+                    folded_is_stk = true;
+                  }
+                }
+              }
+            }
+          }
+          break;
+
+        case ghidra::CPUI_INT_MULT:
+          if (out_bits == pbits && (a_stk != b_stk)) {
+            const uint64_t c_other = mask_bits(a_stk ? cb_v : ca_v, pbits);
+            if (c_other == 0) {
+              allow_const_fold = true;
+              folded_is_stk = false;
+            } else if (c_other == 1) {
+              allow_const_fold = true;
+              folded_is_stk = true;
+            }
+          }
+          break;
+
+        case ghidra::CPUI_INT_LEFT:
+          if (out_bits == pbits && a_stk && !b_stk && cb_v == 0) {
+            allow_const_fold = true;
+            folded_is_stk = true;
+          }
+          break;
+
+        case ghidra::CPUI_INT_ZEXT:
+        case ghidra::CPUI_INT_SEXT:
+          if (out_bits == pbits && a_stk) {
+            allow_const_fold = true;
+            folded_is_stk = true;
+          }
+          break;
+
+        case ghidra::CPUI_SUBPIECE:
+          if (out_bits == pbits && a_stk && aux == 0) {
+            allow_const_fold = true;
+            folded_is_stk = true;
+          }
+          break;
+
+        case ghidra::CPUI_INT_EQUAL:
+        case ghidra::CPUI_INT_NOTEQUAL:
+        case ghidra::CPUI_INT_LESS:
+        case ghidra::CPUI_INT_LESSEQUAL:
+          if (a_stk && b_stk && ctx_.env.is_local_stack_va(ca_v) == ctx_.env.is_local_stack_va(cb_v)) {
+            allow_const_fold = true;
+            folded_is_stk = false;
+          }
+          break;
+
+        default:
+          break;
+      }
     }
-    return;
   }
-  for (uint32_t i = 0; i < sz; ++i) {
-    uniques_[off + i] = EvalCell{v.id, static_cast<uint8_t>(i), 0, EvalCell::Part};
+
+  const bool fold_concrete = both_const && allow_const_fold;
+  const ValueId a_id = fold_concrete ? a.id : materialize_for_symbolic(a);
+  const ValueId b_id = (b.id == 0 || fold_concrete) ? b.id : materialize_for_symbolic(b);
+  const ValueId res = ctx_.graph.op(opcode, a_id, b_id, out_bits, aux);
+
+  std::optional<VA> out_iat;
+  if (out_bits == pbits && a.iat_slot_va &&
+      (opc == ghidra::CPUI_INT_ZEXT || (opc == ghidra::CPUI_SUBPIECE && aux == 0))) {
+    out_iat = a.iat_slot_va;
   }
+
+  // If symbolic simplification cancelled obfuscation back to `stack_base_val + const_rel` (local)
+  // or `caller_stack_base_val + const_rel` (caller) inside its own region, recover the exact
+  // concrete stack-frame VA without leaking synthetic address bits.
+  if (fresh_stack && ctx_.stack_base_val != 0 && out_bits == pbits && !ctx_.graph.constant_of(res)) {
+    if (auto sb_va =
+            try_extract_stack_frame_va(ctx_.graph, res, ctx_.stack_base_val, ctx_.caller_stack_base_val, ctx_.env)) {
+      return EvalVal{ctx_.graph.constant(*sb_va, pbits), /*stk=*/true, out_iat};
+    }
+  }
+
+  bool out_stk = false;
+  if (fresh_stack) {
+    if (ctx_.graph.constant_of(res)) {
+      out_stk = fold_concrete && any_stk_const && folded_is_stk && out_bits == pbits;
+    } else if (opc != ghidra::CPUI_INT_EQUAL && opc != ghidra::CPUI_INT_NOTEQUAL && opc != ghidra::CPUI_INT_LESS &&
+               opc != ghidra::CPUI_INT_LESSEQUAL && opc != ghidra::CPUI_INT_SLESS &&
+               opc != ghidra::CPUI_INT_SLESSEQUAL && opc != ghidra::CPUI_INT_CARRY && opc != ghidra::CPUI_INT_SCARRY &&
+               opc != ghidra::CPUI_INT_SBORROW) {
+      if (is_stack_derived(a) || (b.id != 0 && is_stack_derived(b))) {
+        mark_stack_derived(res);
+        out_stk = (out_bits == pbits);
+      }
+    }
+  }
+
+  return EvalVal{res, out_stk, out_iat};
 }
 
 BlockEvaluator::EvalVal BlockEvaluator::read_reg(uint32_t coff, uint32_t sz) {
   if (sz == 0 || sz > EvalState::kMaxValueBytes) {
     throw std::runtime_error("BlockEvaluator::read_reg invalid size " + std::to_string(sz));
+  }
+  const uint32_t pb = ctx_.env.ptr_bytes();
+  bool overridden[EvalState::kMaxValueBytes] = {};
+  EvalCell override_cells[EvalState::kMaxValueBytes];
+  bool any_overridden = false;
+  if (ctx_.env.opts().fresh_stack && ctx_.stack_base_val != 0 && !meta_.reg_stack_ptr.empty()) {
+    const uint64_t rd_end = static_cast<uint64_t>(coff) + sz;
+    auto it = meta_.reg_stack_ptr.lower_bound(coff);
+    if (it != meta_.reg_stack_ptr.begin()) {
+      auto prev = std::prev(it);
+      if (static_cast<uint64_t>(prev->first) + prev->second > coff) it = prev;
+    }
+    while (it != meta_.reg_stack_ptr.end() && it->first < rd_end) {
+      const uint32_t base = it->first;
+      const uint32_t bsz = it->second;
+      if (bsz == pb && !(coff == base && sz == bsz)) {
+        if (auto old_va = state_.read_known_reg(base, pb); old_va && ctx_.env.is_stack_frame_va(*old_va)) {
+          const ValueId mat = materialize_stack_va(*old_va);
+          const uint32_t ov_lo = std::max(coff, base);
+          const uint32_t ov_hi = static_cast<uint32_t>(std::min(rd_end, static_cast<uint64_t>(base) + pb));
+          for (uint32_t pos = ov_lo; pos < ov_hi; ++pos) {
+            overridden[pos - coff] = true;
+            override_cells[pos - coff] = EvalCell{mat, static_cast<uint8_t>(pos - base), 0, EvalCell::Part};
+            any_overridden = true;
+          }
+        }
+      }
+      ++it;
+    }
   }
   EvalCell buf[EvalState::kMaxValueBytes];
   bool all_known = true;
@@ -391,7 +349,7 @@ BlockEvaluator::EvalVal BlockEvaluator::read_reg(uint32_t coff, uint32_t sz) {
   bool in_known_run = false;
   uint32_t i = 0;
   while (i < sz) {
-    EvalCell c = state_.reg_cell(coff + i);
+    EvalCell c = overridden[i] ? override_cells[i] : state_.reg_cell(coff + i);
     if (c.kind == EvalCell::Unset) {
       // Untouched dynamic register bytes start zero-initialized.
       c = EvalCell{0, 0, 0, EvalCell::Known};
@@ -402,7 +360,8 @@ BlockEvaluator::EvalVal BlockEvaluator::read_reg(uint32_t coff, uint32_t sz) {
         in_known_run = false;
       }
       uint32_t run = 1;
-      while (i + run < sz && run < 8u && state_.reg_cell(coff + i + run).kind == EvalCell::Opaque) {
+      while (i + run < sz && run < 8u && !overridden[i + run] &&
+             state_.reg_cell(coff + i + run).kind == EvalCell::Opaque) {
         ++run;
       }
       const uint64_t csid = ctx_.next_clobber_site_id++;
@@ -438,15 +397,16 @@ BlockEvaluator::EvalVal BlockEvaluator::read_reg(uint32_t coff, uint32_t sz) {
   if (!val) {
     throw std::runtime_error("BlockEvaluator::read_reg failed to assemble register value");
   }
-  const uint32_t pb = ctx_.env.ptr_bytes();
   bool is_stk = false;
   if (ctx_.env.opts().fresh_stack) {
-    if (sz == pb) {
+    if (sz == pb && !any_overridden) {
       if (auto it = meta_.reg_stack_ptr.find(coff); it != meta_.reg_stack_ptr.end() && it->second == sz) {
         is_stk = true;
       }
     }
-    if (!is_stk && !all_known) {
+    if (any_overridden) {
+      mark_stack_derived(*val);
+    } else if (!is_stk && !all_known) {
       for (uint32_t k = 0; k < sz; ++k) {
         if (meta_.reg_stack_taint.contains(coff + k)) {
           mark_stack_derived(*val);
@@ -466,8 +426,35 @@ BlockEvaluator::EvalVal BlockEvaluator::read_reg(uint32_t coff, uint32_t sz) {
 
 void BlockEvaluator::write_reg(uint32_t coff, uint32_t sz, const EvalVal& raw_v) {
   if (sz == 0) return;
-  const EvalVal v = coerce_val(raw_v, sz * 8u);
+  EvalVal v = coerce_val(raw_v, sz * 8u);
   const uint32_t pb = ctx_.env.ptr_bytes();
+  if (ctx_.env.opts().fresh_stack && ctx_.stack_base_val != 0 && sz <= 8 && !ctx_.graph.constant_of(v.id) &&
+      is_stack_derived(v)) {
+    if (auto proven = try_prove_align16_stack_or_const(v.id, /*allow_stack_ptr=*/(sz == pb), /*allow_smt=*/true,
+                                                       /*require_sole_stack_base_leaf=*/true)) {
+      if (!proven->is_out_of_frame) {
+        v = EvalVal{ctx_.graph.constant(proven->value, sz * 8u), proven->is_stack_ptr, v.iat_slot_va};
+      } else {
+        const unsigned pbits = ctx_.env.ptr_bits();
+        const ValueId canon = (proven->value == 0)
+                                  ? ctx_.stack_base_val
+                                  : ctx_.graph.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), ctx_.stack_base_val,
+                                                  ctx_.graph.constant(proven->value, pbits), pbits);
+        mark_stack_derived(canon);
+        v = EvalVal{canon, /*stk=*/false, v.iat_slot_va};
+      }
+    }
+  }
+
+  // Compute sub-register write policy before erasing provenance so partial preserve-outer overwrites
+  // materialize any overlapping concrete local-stack pointer instead of leaving raw synthetic bytes.
+  const bool is_gpr64 = ctx_.env.layout().is_gpr64_base(coff);
+  const SubRegWritePlan wr_plan = plan_subreg_write(ctx_.env.arch(), is_gpr64, is_gpr64 ? 8u : sz, 0u, sz);
+  const uint32_t effective_sz = (wr_plan.policy == SubRegWritePolicy::ZeroExtendFull)
+                                    ? (wr_plan.zero_hi_byte_offset + wr_plan.zero_hi_bytes)
+                                    : sz;
+
+  materialize_partial_reg_stack_ptrs(state_, meta_, coff, effective_sz);
 
   erase_u32_range(meta_.reg_stack_ptr, coff, sz);
   erase_iat_u32(meta_.reg_iat_slot, coff, sz, pb);
@@ -475,17 +462,19 @@ void BlockEvaluator::write_reg(uint32_t coff, uint32_t sz, const EvalVal& raw_v)
     meta_.reg_stack_taint.erase(coff + i);
   }
 
-  state_.write_reg(ctx_.graph, coff, sz, v.id);
+  const auto vc = ctx_.graph.constant_of(v.id);
+  const bool track_concrete_stk =
+      ctx_.env.opts().fresh_stack && sz == pb && v.is_stack_ptr && vc.has_value() && ctx_.env.is_stack_frame_va(*vc);
+  const ValueId store_id = (v.is_stack_ptr && !track_concrete_stk) ? materialize_for_symbolic(v) : v.id;
+  state_.write_reg(ctx_.graph, coff, sz, store_id);
 
   if (ctx_.env.opts().fresh_stack) {
-    if (ctx_.graph.constant_of(v.id)) {
-      if (v.is_stack_ptr && sz == pb) {
-        meta_.reg_stack_ptr[coff] = sz;
-        for (uint32_t i = 0; i < sz; ++i)
-          meta_.reg_stack_taint.insert(coff + i);
-      }
-    } else if (sz > 1 && is_stack_derived(v)) {
-      mark_stack_derived(v.id);
+    if (track_concrete_stk) {
+      meta_.reg_stack_ptr[coff] = sz;
+      for (uint32_t i = 0; i < sz; ++i)
+        meta_.reg_stack_taint.insert(coff + i);
+    } else if (!ctx_.graph.constant_of(store_id) && sz > 1 && is_stack_derived(EvalVal{store_id, v.is_stack_ptr})) {
+      mark_stack_derived(store_id);
       for (uint32_t i = 0; i < sz; ++i)
         meta_.reg_stack_taint.insert(coff + i);
     }
@@ -494,9 +483,6 @@ void BlockEvaluator::write_reg(uint32_t coff, uint32_t sz, const EvalVal& raw_v)
     meta_.reg_iat_slot[coff] = *v.iat_slot_va;
   }
 
-  // Apply shared x86/x86-64 sub-register write policy (32-bit GPR writes zero-extend to 64 bits on x86-64).
-  const bool is_gpr64 = ctx_.env.layout().is_gpr64_base(coff);
-  const SubRegWritePlan wr_plan = plan_subreg_write(ctx_.env.arch(), is_gpr64, is_gpr64 ? 8u : sz, 0u, sz);
   if (wr_plan.policy == SubRegWritePolicy::ZeroExtendFull) {
     const uint32_t hi_off = coff + wr_plan.zero_hi_byte_offset;
     const uint32_t hi_sz = wr_plan.zero_hi_bytes;
@@ -505,377 +491,6 @@ void BlockEvaluator::write_reg(uint32_t coff, uint32_t sz, const EvalVal& raw_v)
     erase_iat_u32(meta_.reg_iat_slot, hi_off, hi_sz, pb);
     for (uint32_t i = 0; i < hi_sz; ++i)
       meta_.reg_stack_taint.erase(hi_off + i);
-  }
-}
-
-std::optional<BlockEvaluator::EvalVal> BlockEvaluator::try_read_concrete_or_state_mem(VA va, uint32_t sz) {
-  if (sz == 0 || sz > EvalState::kMaxValueBytes || UINT64_MAX - va < sz - 1) return std::nullopt;
-  EvalCell cells[EvalState::kMaxValueBytes];
-  bool all_known = true;
-  uint32_t known_run_start = 0;
-  bool in_known_run = false;
-  for (uint32_t i = 0; i < sz; ++i) {
-    EvalCell c = state_.mem_cell(va + i);
-    if (c.kind == EvalCell::Opaque) return std::nullopt;
-    if (c.kind == EvalCell::Unset) {
-      auto b = ctx_.env.read_base_image_byte(va + i, meta_.writable_image_invalidated);
-      if (!b) return std::nullopt;
-      c = EvalCell{0, 0, *b, EvalCell::Known};
-    }
-    if (c.kind == EvalCell::Known) {
-      if (!in_known_run) {
-        known_run_start = i;
-        in_known_run = true;
-      }
-    } else {
-      all_known = false;
-      if (in_known_run) {
-        record_mem_dep(va + known_run_start, i - known_run_start);
-        in_known_run = false;
-      }
-    }
-    cells[i] = c;
-  }
-  if (in_known_run) {
-    record_mem_dep(va + known_run_start, sz - known_run_start);
-  }
-  auto val = EvalState::value_of(ctx_.graph, cells, sz);
-  if (!val) return std::nullopt;
-  const uint32_t pb = ctx_.env.ptr_bytes();
-  bool is_stk = false;
-  if (ctx_.env.opts().fresh_stack && sz == pb) {
-    if (auto it = meta_.mem_stack_ptr.find(va); it != meta_.mem_stack_ptr.end() && it->second == sz) {
-      is_stk = true;
-    } else if (!all_known && (meta_.sym_stack_ptr_spilled || meta_.stack_addr_escaped)) {
-      if (ctx_.stack_derived_values.contains(*val)) is_stk = true;
-    }
-  }
-  std::optional<VA> iat_slot;
-  if (sz == pb) {
-    if (auto it = meta_.mem_iat_slot.find(va); it != meta_.mem_iat_slot.end()) {
-      iat_slot = it->second;
-    }
-  }
-  return EvalVal{*val, is_stk, iat_slot};
-}
-
-BlockEvaluator::EvalVal BlockEvaluator::mem_load(const EvalVal& addr, uint32_t sz, VA insn_va) {
-  const uint32_t pb = ctx_.env.ptr_bytes();
-  const unsigned out_bits = sz * 8u;
-  if (auto va_opt = resolve_mem_va(addr.id)) {
-    const VA va = *va_opt;
-    if (auto hit = try_read_concrete_or_state_mem(va, sz)) {
-      return *hit;
-    }
-    // Unreadable from `EvalState` + constant/readable base image: emit ordered `EvalEffect::Load`.
-    const uint32_t eff_idx = static_cast<uint32_t>(effects_.size());
-    const ValueId res =
-        alloc_unknown(out_bits, UnknownOrigin{UnknownOrigin::Kind::EffectResult, ctx_.node_id, eff_idx, 0, 0, sz, 0});
-    EvalEffect eff;
-    eff.kind = EvalEffect::Kind::Load;
-    eff.insn_va = insn_va;
-    eff.addr = ctx_.graph.constant(va, ctx_.env.ptr_bits());
-    eff.size = sz;
-    eff.result = res;
-    eff.addr_is_stack_ptr = addr.is_stack_ptr || ctx_.env.is_local_stack_va(va);
-    effects_.push_back(std::move(eff));
-
-    std::optional<VA> iat_slot;
-    if (sz == pb) {
-      if (ctx_.env.iat_imports().contains(va)) {
-        iat_slot = va;
-      } else if (auto it = meta_.mem_iat_slot.find(va); it != meta_.mem_iat_slot.end()) {
-        iat_slot = it->second;
-      }
-    }
-    if (ctx_.env.opts().fresh_stack && sz >= pb && (meta_.stack_addr_escaped || meta_.sym_stack_ptr_spilled)) {
-      mark_stack_derived(res);
-    }
-    return EvalVal{res, false, iat_slot};
-  }
-
-  // Symbolic address: if `finite_domain` is enabled and `ValueFacts` proves every possible address
-  // lands strictly inside immutable `MemoryMutability::Constant` image memory untouched by `EvalState`,
-  // represent as a pure `ValueGraph::kImageLoad` so jump tables and LUTs remain transparent.
-  if (ctx_.env.opts().indirect.finite_domain && ctx_.env.opts().indirect.max_rounds > 0 &&
-      (sz == 1 || sz == 2 || sz == 4 || sz == 8)) {
-    const ValueId orig_exp = ctx_.expand_for_facts ? ctx_.expand_for_facts(addr.id) : addr.id;
-    ValueId exp_addr = orig_exp;
-    const ValueFacts::Constraints* path_ptr = ctx_.entry_constraints.empty() ? nullptr : &ctx_.entry_constraints;
-    auto addrs = ctx_.facts.values(exp_addr, ValueFacts::kMaxCases, path_ptr);
-    if (!addrs) {
-      const ValueId collapsed = ctx_.facts.collapse_const_subexprs(exp_addr);
-      if (collapsed != exp_addr) {
-        exp_addr = collapsed;
-        if (auto cva = ctx_.graph.constant_of(exp_addr)) {
-          if (auto hit = try_read_concrete_or_state_mem(*cva, sz)) return *hit;
-        }
-        addrs = ctx_.facts.values(exp_addr, ValueFacts::kMaxCases, path_ptr);
-      }
-    }
-    if (addrs && !addrs->empty()) {
-      if (addrs->size() == 1) {
-        if (auto hit = try_read_concrete_or_state_mem((*addrs)[0], sz)) return *hit;
-      }
-      bool all_const_image = true;
-      for (VA a : *addrs) {
-        if (!ctx_.env.is_immutable_constant_range(a, sz) || state_.has_written_mem(a, sz)) {
-          all_const_image = false;
-          break;
-        }
-      }
-      if (all_const_image) {
-        const ValueId lift_addr = (exp_addr != orig_exp) ? ctx_.facts.collapse_const_subexprs(addr.id) : addr.id;
-        return EvalVal{ctx_.graph.image_load(lift_addr, sz), false, std::nullopt};
-      }
-    }
-  }
-
-  // General symbolic memory load: emit ordered `EvalEffect::Load`.
-  const uint32_t eff_idx = static_cast<uint32_t>(effects_.size());
-  const ValueId res =
-      alloc_unknown(out_bits, UnknownOrigin{UnknownOrigin::Kind::EffectResult, ctx_.node_id, eff_idx, 0, 0, sz, 0});
-  EvalEffect eff;
-  eff.kind = EvalEffect::Kind::Load;
-  eff.insn_va = insn_va;
-  eff.addr = addr.id;
-  eff.size = sz;
-  eff.result = res;
-  eff.addr_is_stack_ptr = is_stack_derived(addr);
-  effects_.push_back(std::move(eff));
-  if (ctx_.env.opts().fresh_stack && sz >= pb &&
-      (meta_.stack_addr_escaped || meta_.sym_stack_ptr_spilled ||
-       (!meta_.mem_stack_ptr.empty() && may_alias_local_stack(addr)))) {
-    mark_stack_derived(res);
-  }
-  return EvalVal{res, false, std::nullopt};
-}
-
-void BlockEvaluator::check_stack_ptr_escape(const EvalVal& addr, const EvalVal& val, uint32_t sz) {
-  if (!ctx_.env.opts().fresh_stack || meta_.stack_addr_escaped) return;
-  if (!is_stack_derived(val)) return;
-  const auto addr_c = resolve_mem_va(addr.id);
-  if (!addr_c || !ctx_.env.is_local_stack_va(*addr_c)) {
-    meta_.stack_addr_escaped = true;
-  } else if (sz < ctx_.env.ptr_bytes() || !ctx_.graph.constant_of(val.id)) {
-    meta_.sym_stack_ptr_spilled = true;
-  }
-}
-
-void BlockEvaluator::invalidate_concrete_store_shadow(VA va, uint32_t sz, bool mark_opaque) {
-  erase_iat_va(meta_.mem_iat_slot, va, sz, ctx_.env.ptr_bytes());
-  bool had_partial = false;
-  erase_va_range(meta_.mem_stack_ptr, va, sz, nullptr, &had_partial);
-  if (ctx_.env.opts().fresh_stack && had_partial) {
-    meta_.sym_stack_ptr_spilled = true;
-  }
-  if (mark_opaque && sz > 0) {
-    if (va <= UINT64_MAX - sz) {
-      state_.mark_mem_opaque(va, va + sz, /*mark_unset=*/true);
-    } else {
-      for (uint32_t b = 0; b < sz && va + b >= va; ++b) {
-        state_.set_mem_cell(va + b, EvalCell{0, 0, 0, EvalCell::Opaque});
-      }
-    }
-  }
-}
-
-void BlockEvaluator::invalidate_symbolic_store_mem(const EvalVal& addr, uint32_t sz) {
-  meta_.mem_iat_slot.clear();
-  const auto& opts = ctx_.env.opts();
-  const VA stk_lo = opts.stack_base;
-  const VA stk_top = opts.stack_top;
-  const VA stk_end = ctx_.env.stack_arena_end();
-  const VA stk_guard_hi = (UINT64_MAX - stk_end >= 0x200ULL) ? (stk_end + 0x200ULL) : UINT64_MAX;
-
-  // Always mark populated non-arena, non-constant memory cells `Opaque`.
-  state_.mark_mem_opaque_if([&](VA va) {
-    if (opts.fresh_stack && va >= stk_lo && va < stk_guard_hi) return false;
-    if (ctx_.env.find_arena_index(va, 1) >= 0) return false;
-    if (ctx_.env.is_immutable_constant_range(va, 1)) return false;
-    return true;
-  });
-
-  if (opts.fresh_stack && opts.memory.symbolic_store_invalidates_stack) {
-    if (may_alias_local_stack(addr)) {
-      auto invalidate_stk_win = [&](VA lo, VA hi) {
-        if (lo >= hi) return;
-        state_.mark_mem_opaque(lo, hi, /*mark_unset=*/true);
-        bool overlapped = false;
-        erase_va_range(meta_.mem_stack_ptr, lo, hi - lo, &overlapped);
-        if (overlapped) meta_.sym_stack_ptr_spilled = true;
-      };
-
-      bool narrowed = false;
-      ValueId exp_addr = ctx_.expand_for_facts ? ctx_.expand_for_facts(addr.id) : addr.id;
-      const ValueFacts::Constraints* path_ptr = ctx_.entry_constraints.empty() ? nullptr : &ctx_.entry_constraints;
-      if (ctx_.stack_base_val != 0) {
-        std::map<ValueId, uint64_t> known_sb = ctx_.entry_known;
-        known_sb[ctx_.stack_base_val] = opts.stack_base;
-        std::unordered_map<ValueId, ValueId> sb_memo;
-        exp_addr = ctx_.facts.with_known(exp_addr, known_sb, sb_memo, path_ptr);
-      }
-      if (auto addrs = ctx_.facts.values(exp_addr, 16, path_ptr); addrs && !addrs->empty()) {
-        narrowed = true;
-        for (VA sva : *addrs) {
-          if (sva < stk_end && (UINT64_MAX - sva < sz || sva + sz > stk_lo)) {
-            const VA lo = std::max(sva, stk_lo);
-            const VA hi = (UINT64_MAX - sva < sz) ? stk_end : std::min(sva + sz, stk_end);
-            invalidate_stk_win(lo, hi);
-          }
-        }
-      }
-      if (!narrowed) {
-        VA rlo = 0, rhi = 0;
-        if (try_bound_stack_store_range(ctx_.graph, addr.id, sz, ctx_.stack_base_val, stk_lo, stk_end,
-                                        ctx_.env.ptr_bits(), rlo, rhi)) {
-          narrowed = true;
-          invalidate_stk_win(rlo, rhi);
-        }
-      }
-      if (!narrowed) {
-        invalidate_stk_win(stk_lo, stk_top);
-        const VA home_lo = stk_top + ctx_.env.ptr_bytes();
-        invalidate_stk_win(home_lo, stk_end);
-      }
-    }
-  }
-
-  if (opts.memory.symbolic_store_invalidates_writable) {
-    meta_.writable_image_invalidated = true;
-  }
-}
-
-void BlockEvaluator::mem_store(const EvalVal& addr, const EvalVal& val, uint32_t sz, VA insn_va) {
-  check_stack_ptr_escape(addr, val, sz);
-  const uint32_t pb = ctx_.env.ptr_bytes();
-  const ValueId eff_val = materialize_for_symbolic(val);
-  if (auto va_opt = resolve_mem_va(addr.id)) {
-    const VA va = *va_opt;
-    invalidate_concrete_store_shadow(va, sz, /*mark_opaque=*/false);
-    state_.write_mem(ctx_.graph, va, sz, val.id);
-    if (ctx_.env.opts().fresh_stack && sz == pb) {
-      if (ctx_.graph.constant_of(val.id) && val.is_stack_ptr) {
-        meta_.mem_stack_ptr[va] = sz;
-      }
-    }
-    if (val.iat_slot_va && sz == pb) {
-      meta_.mem_iat_slot[va] = *val.iat_slot_va;
-    }
-    EvalEffect eff;
-    eff.kind = EvalEffect::Kind::Store;
-    eff.insn_va = insn_va;
-    eff.addr = ctx_.graph.constant(va, ctx_.env.ptr_bits());
-    eff.value = eff_val;
-    eff.size = sz;
-    eff.val_is_stack_ptr = val.is_stack_ptr;
-    eff.addr_is_stack_ptr = addr.is_stack_ptr || ctx_.env.is_local_stack_va(va);
-    effects_.push_back(std::move(eff));
-    return;
-  }
-
-  invalidate_symbolic_store_mem(addr, sz);
-  EvalEffect eff;
-  eff.kind = EvalEffect::Kind::Store;
-  eff.insn_va = insn_va;
-  eff.addr = materialize_for_symbolic(addr);
-  eff.value = eff_val;
-  eff.size = sz;
-  eff.val_is_stack_ptr = val.is_stack_ptr;
-  eff.addr_is_stack_ptr = is_stack_derived(addr);
-  effects_.push_back(std::move(eff));
-}
-
-void BlockEvaluator::invalidate_opaque_insn_side_effects(const CachedInsn& cinsn, bool always_invalidate_mem,
-                                                         std::vector<EvalEffect::ClobberedReg>& out_clobbers) {
-  meta_.mem_iat_slot.clear();
-  bool writes_mem = false;
-  for (const auto& opnd : cinsn.dis.operands) {
-    if (opnd.type == "mem" && (opnd.access == "write" || opnd.access == "readwrite")) {
-      writes_mem = true;
-      break;
-    }
-  }
-  if (writes_mem || always_invalidate_mem) {
-    meta_.mem_stack_ptr.clear();
-    if (ctx_.env.opts().fresh_stack) {
-      meta_.sym_stack_ptr_spilled = true;
-    }
-    meta_.writable_image_invalidated = true;
-    const auto& opts = ctx_.env.opts();
-    state_.mark_mem_opaque_if([&](VA va) {
-      if (ctx_.env.is_immutable_constant_range(va, 1)) return false;
-      return true;
-    });
-    if (opts.fresh_stack) {
-      if (opts.stack_base < opts.stack_top) {
-        state_.mark_mem_opaque(opts.stack_base, opts.stack_top, /*mark_unset=*/true);
-      }
-      const VA home_lo = opts.stack_top + ctx_.env.ptr_bytes();
-      if (home_lo < ctx_.env.stack_arena_end()) {
-        state_.mark_mem_opaque(home_lo, ctx_.env.stack_arena_end(), /*mark_unset=*/true);
-      }
-    }
-  }
-
-  const uint32_t eff_idx = static_cast<uint32_t>(effects_.size());
-  const uint64_t flag_csid = ctx_.next_clobber_site_id++;
-  const uint32_t pb = ctx_.env.ptr_bytes();
-
-  auto clobber_one_reg = [&](const std::string& raw_reg) {
-    const std::string rname = to_upper_ascii(raw_reg);
-    if (rname == "RFLAGS" || rname == "EFLAGS" || rname == "FLAGS") {
-      for (const char* fl : kX86CoreStatusFlags) {
-        auto slot = ctx_.env.layout().find_reg(fl);
-        if (!slot) continue;
-        const auto [foff, fsz] = *slot;
-        const ValueId u = alloc_unknown(fsz * 8u, UnknownOrigin{UnknownOrigin::Kind::OpaqueInsnClobberReg, ctx_.node_id,
-                                                                eff_idx, 0, foff, fsz, flag_csid});
-        state_.write_reg(ctx_.graph, foff, fsz, u);
-        out_clobbers.push_back({foff, fsz, flag_csid, u});
-      }
-      return;
-    }
-    auto slot = ctx_.env.layout().find_reg(rname);
-    if (!slot) return;
-    const auto [off, sz] = *slot;
-    if (ctx_.env.arch() == Arch::X86_64 && sz == 4 && ctx_.env.layout().is_gpr64_base(off)) {
-      const uint64_t csid = ctx_.next_clobber_site_id++;
-      const ValueId lo32 = alloc_unknown(
-          32, UnknownOrigin{UnknownOrigin::Kind::OpaqueInsnClobberReg, ctx_.node_id, eff_idx, 0, off, 4, csid});
-      const ValueId ext64 = ctx_.graph.op(static_cast<uint32_t>(ghidra::CPUI_INT_ZEXT), lo32, 0, 64);
-      erase_u32_range(meta_.reg_stack_ptr, off, 8);
-      erase_iat_u32(meta_.reg_iat_slot, off, 8, pb);
-      for (uint32_t i = 0; i < 8; ++i)
-        meta_.reg_stack_taint.erase(off + i);
-      state_.write_reg(ctx_.graph, off, 8, ext64);
-      out_clobbers.push_back({off, 4, csid, lo32});
-    } else {
-      erase_u32_range(meta_.reg_stack_ptr, off, sz);
-      erase_iat_u32(meta_.reg_iat_slot, off, sz, pb);
-      for (uint32_t i = 0; i < sz; ++i)
-        meta_.reg_stack_taint.erase(off + i);
-      uint32_t cur = 0;
-      while (cur < sz) {
-        const uint32_t chunk = next_clobber_chunk_size(sz - cur);
-        const uint64_t csid = ctx_.next_clobber_site_id++;
-        const ValueId u = alloc_unknown(chunk * 8u, UnknownOrigin{UnknownOrigin::Kind::OpaqueInsnClobberReg,
-                                                                  ctx_.node_id, eff_idx, 0, off + cur, chunk, csid});
-        state_.write_reg(ctx_.graph, off + cur, chunk, u);
-        out_clobbers.push_back({off + cur, chunk, csid, u});
-        cur += chunk;
-      }
-    }
-  };
-
-  for (const auto& opnd : cinsn.dis.operands) {
-    if (opnd.type == "reg" && (opnd.access == "write" || opnd.access == "readwrite")) {
-      clobber_one_reg(opnd.reg);
-    }
-  }
-  for (const std::string& imp_reg :
-       ctx_.env.disasm().implicit_written_regs(cinsn.dis.raw_bytes.data(), cinsn.dis.raw_bytes.size())) {
-    clobber_one_reg(imp_reg);
   }
 }
 
@@ -894,7 +509,7 @@ bool BlockEvaluator::step_special_insn(const CachedInsn& cinsn, BlockEvalStop& o
           slot ? read_reg(slot->first, slot->second) : EvalVal{ctx_.graph.constant(0, ctx_.env.ptr_bits())};
       out_stop.kind = BlockEvalStop::Kind::FastFail;
       out_stop.insn_va = cinsn.dis.va;
-      out_stop.fastfail_code = cv.id;
+      out_stop.fastfail_code = materialize_for_symbolic(cv);
       return true;
     }
 
@@ -926,7 +541,8 @@ bool BlockEvaluator::step_special_insn(const CachedInsn& cinsn, BlockEvalStop& o
       const EvalVal eax_in = read_reg(slot_ax.first, 4);
       const EvalVal ecx_in = read_reg(slot_cx.first, 4);
 
-      if (!ctx_.env.opts().concrete_cpuid.empty()) {
+      if (!ctx_.env.opts().concrete_cpuid.empty() &&
+          !(ctx_.env.opts().fresh_stack && (eax_in.is_stack_ptr || ecx_in.is_stack_ptr))) {
         if (auto leaf = resolve_const(eax_in.id)) {
           std::optional<uint32_t> subleaf;
           if (auto sub = resolve_const(ecx_in.id)) subleaf = static_cast<uint32_t>(*sub);
@@ -943,8 +559,8 @@ bool BlockEvaluator::step_special_insn(const CachedInsn& cinsn, BlockEvalStop& o
       EvalEffect eff;
       eff.kind = EvalEffect::Kind::Cpuid;
       eff.insn_va = cinsn.dis.va;
-      eff.value = eax_in.id;
-      eff.rhs = ecx_in.id;
+      eff.value = materialize_for_symbolic(eax_in);
+      eff.rhs = materialize_for_symbolic(ecx_in);
       eff.extra_results.reserve(4);
       for (uint32_t sub = 0; sub < 4; ++sub) {
         eff.extra_results.push_back(
@@ -1033,28 +649,20 @@ bool BlockEvaluator::try_eval_pure_forward_skip(const std::vector<PCodeOp>& ops,
   BlockEvaluator fall_eval(ctx_, fall_state, fall_meta, fall_uniques, dummy_effects);
 
   const uint32_t pb = ctx_.env.ptr_bytes();
-  const unsigned pbits = ctx_.env.ptr_bits();
   std::map<uint64_t, std::pair<uint32_t, bool>> u_stk = unique_stack_ptr;
   std::map<uint64_t, std::pair<uint32_t, VA>> u_iat = unique_iat_slot;
   auto read_u = [&](const PCodeVarnode& vn) -> EvalVal {
-    EvalVal v = fall_eval.read_vn(vn);
-    if (vn.space == VarnodeSpace::Unique && vn.size == pb) {
-      if (auto it = u_stk.find(vn.offset); it != u_stk.end() && it->second.first == vn.size) v.is_stack_ptr = true;
-      if (auto it = u_iat.find(vn.offset); it != u_iat.end() && it->second.first == vn.size)
-        v.iat_slot_va = it->second.second;
+    if (vn.space == VarnodeSpace::Unique) {
+      return fall_eval.read_unique_with_prov(vn.offset, vn.size, u_stk, u_iat);
     }
-    return v;
+    return fall_eval.read_vn(vn);
   };
   auto write_u = [&](const PCodeVarnode& vn, const EvalVal& v) {
-    fall_eval.write_vn(vn, v);
     if (vn.space == VarnodeSpace::Unique) {
-      erase_u64_pair_range(u_stk, vn.offset, vn.size);
-      erase_u64_pair_range(u_iat, vn.offset, vn.size);
-      if (vn.size == pb) {
-        if (v.is_stack_ptr) u_stk[vn.offset] = {vn.size, true};
-        if (v.iat_slot_va) u_iat[vn.offset] = {vn.size, *v.iat_slot_va};
-      }
+      fall_eval.write_unique_with_prov(vn.offset, vn.size, v, u_stk, u_iat);
+      return;
     }
+    fall_eval.write_vn(vn, v);
   };
   for (size_t i = start_idx; i < end_idx; ++i) {
     if (atomic_active_ && atomic_plan.kind != LockedAtomicKind::None && i == atomic_plan.store_idx &&
@@ -1076,29 +684,12 @@ bool BlockEvaluator::try_eval_pure_forward_skip(const std::vector<PCodeOp>& ops,
     if (opc == ghidra::CPUI_SUBPIECE) {
       aux = op.inputs[1].offset;
     } else if (opc == ghidra::CPUI_PIECE) {
-      b = read_u(op.inputs[1]);
+      b = (op.inputs[1] == op.inputs[0]) ? a : read_u(op.inputs[1]);
       aux = op.inputs[1].size;
     } else if (op.inputs.size() >= 2) {
       b = (op.inputs[1] == op.inputs[0]) ? a : read_u(op.inputs[1]);
     }
-    const bool both_const =
-        ctx_.graph.constant_of(a.id).has_value() && (b.id == 0 || ctx_.graph.constant_of(b.id).has_value());
-    const ValueId a_id = both_const ? a.id : fall_eval.materialize_for_symbolic(a);
-    const ValueId b_id = (b.id == 0 || both_const) ? b.id : fall_eval.materialize_for_symbolic(b);
-    const ValueId res = ctx_.graph.op(op.opcode, a_id, b_id, out_bits, aux);
-    bool res_stk = false;
-    if (ctx_.env.opts().fresh_stack && out_bits == pbits) {
-      if (fall_eval.is_stack_derived(a) || fall_eval.is_stack_derived(b)) {
-        if (ctx_.graph.constant_of(res)) res_stk = true;
-        else fall_eval.mark_stack_derived(res);
-      }
-    }
-    std::optional<VA> res_iat;
-    if (out_bits == pbits && a.iat_slot_va &&
-        (opc == ghidra::CPUI_INT_ZEXT || (opc == ghidra::CPUI_SUBPIECE && aux == 0))) {
-      res_iat = a.iat_slot_va;
-    }
-    write_u(*op.output, EvalVal{res, res_stk, res_iat});
+    write_u(*op.output, fall_eval.eval_pure_op(op.opcode, a, b, out_bits, aux));
   }
 
   // Detect all differing register bytes (expanding full `ptr_bytes` whenever overlapping `reg_stack_ptr`
@@ -1127,13 +718,13 @@ bool BlockEvaluator::try_eval_pure_forward_skip(const std::vector<PCodeOp>& ops,
       }
     }
   }
-  auto expand_stk_slots = [&](const std::map<uint32_t, uint32_t>& sm) {
+  auto expand_stk_slots = [&](const std::map<uint32_t, uint32_t>& sm, const std::map<uint32_t, uint32_t>& other) {
     for (const auto& [soff, ssz] : sm) {
-      bool any = false;
-      for (uint32_t b = 0; b < ssz && soff + b < diff_reg.size(); ++b) {
+      auto oit = other.find(soff);
+      bool any = (oit == other.end() || oit->second != ssz);
+      for (uint32_t b = 0; b < ssz && soff + b < diff_reg.size() && !any; ++b) {
         if (diff_reg[soff + b]) {
           any = true;
-          break;
         }
       }
       if (any) {
@@ -1143,8 +734,8 @@ bool BlockEvaluator::try_eval_pure_forward_skip(const std::vector<PCodeOp>& ops,
       }
     }
   };
-  expand_stk_slots(meta_.reg_stack_ptr);
-  expand_stk_slots(fall_meta.reg_stack_ptr);
+  expand_stk_slots(meta_.reg_stack_ptr, fall_meta.reg_stack_ptr);
+  expand_stk_slots(fall_meta.reg_stack_ptr, meta_.reg_stack_ptr);
 
   auto read_arm_reg = [&](const EvalState& st_arm, const WalkPathMeta& m_arm, uint32_t coff, uint32_t sz,
                           bool& out_has_stk) -> std::optional<ValueId> {
@@ -1167,8 +758,8 @@ bool BlockEvaluator::try_eval_pure_forward_skip(const std::vector<PCodeOp>& ops,
     if (ctx_.env.opts().fresh_stack && sz == pb) {
       if (auto it = m_arm.reg_stack_ptr.find(coff); it != m_arm.reg_stack_ptr.end() && it->second == sz) {
         out_has_stk = true;
-        if (auto c = ctx_.graph.constant_of(*v); c && ctx_.env.is_local_stack_va(*c)) {
-          return materialize_local_stack_ptr(ctx_.graph, ctx_.stack_base_val, *c, ctx_.env.opts().stack_base, pbits);
+        if (auto c = ctx_.graph.constant_of(*v); c && ctx_.env.is_stack_frame_va(*c)) {
+          return materialize_stack_va(*c);
         }
       }
     }
@@ -1188,13 +779,14 @@ bool BlockEvaluator::try_eval_pure_forward_skip(const std::vector<PCodeOp>& ops,
     const EvalCell fc = fall_uniques.contains(off) ? fall_uniques.at(off) : EvalCell{};
     if (sc != fc) diff_uoffs.insert(off);
   }
-  auto merge_unique_ptr_prov = [&](const std::map<uint64_t, std::pair<uint32_t, bool>>& prov) {
+  auto merge_unique_ptr_prov = [&](const std::map<uint64_t, std::pair<uint32_t, bool>>& prov,
+                                   const std::map<uint64_t, std::pair<uint32_t, bool>>& other) {
     for (const auto& [uoff, p] : prov) {
-      bool any = false;
-      for (uint32_t b = 0; b < p.first; ++b) {
+      auto oit = other.find(uoff);
+      bool any = (oit == other.end() || oit->second != p);
+      for (uint32_t b = 0; b < p.first && !any; ++b) {
         if (diff_uoffs.contains(uoff + b)) {
           any = true;
-          break;
         }
       }
       if (any) {
@@ -1203,8 +795,8 @@ bool BlockEvaluator::try_eval_pure_forward_skip(const std::vector<PCodeOp>& ops,
       }
     }
   };
-  merge_unique_ptr_prov(unique_stack_ptr);
-  merge_unique_ptr_prov(u_stk);
+  merge_unique_ptr_prov(unique_stack_ptr, u_stk);
+  merge_unique_ptr_prov(u_stk, unique_stack_ptr);
 
   if (ctx_.env.opts().fresh_stack) {
     for (uint64_t off : diff_uoffs) {
@@ -1247,7 +839,7 @@ bool BlockEvaluator::try_eval_pure_forward_skip(const std::vector<PCodeOp>& ops,
     erase_iat_u32(meta_.reg_iat_slot, off, sz, pb);
     if (!sv || !fv) {
       for (uint32_t b = 0; b < sz; ++b) {
-        state_.set_reg_cell(off + b, EvalCell{0, 0, 0, EvalCell::Opaque});
+        state_.set_reg_cell(off + b, EvalCell::bulk_opaque());
       }
       if (ctx_.env.opts().fresh_stack && (skip_stk || fall_stk)) {
         for (uint32_t k = 0; k < sz; ++k)
@@ -1293,15 +885,13 @@ bool BlockEvaluator::try_eval_pure_forward_skip(const std::vector<PCodeOp>& ops,
           ValueId sv_m = *sv;
           ValueId fv_m = *fv;
           if (s_is_stk) {
-            if (auto c = ctx_.graph.constant_of(sv_m); c && ctx_.env.is_local_stack_va(*c)) {
-              sv_m =
-                  materialize_local_stack_ptr(ctx_.graph, ctx_.stack_base_val, *c, ctx_.env.opts().stack_base, pbits);
+            if (auto c = ctx_.graph.constant_of(sv_m); c && ctx_.env.is_stack_frame_va(*c)) {
+              sv_m = materialize_stack_va(*c);
             }
           }
           if (f_is_stk) {
-            if (auto c = ctx_.graph.constant_of(fv_m); c && ctx_.env.is_local_stack_va(*c)) {
-              fv_m =
-                  materialize_local_stack_ptr(ctx_.graph, ctx_.stack_base_val, *c, ctx_.env.opts().stack_base, pbits);
+            if (auto c = ctx_.graph.constant_of(fv_m); c && ctx_.env.is_stack_frame_va(*c)) {
+              fv_m = materialize_stack_va(*c);
             }
           }
           const ValueId sel = ctx_.graph.select(cond_id, sv_m, fv_m);
@@ -1318,7 +908,7 @@ bool BlockEvaluator::try_eval_pure_forward_skip(const std::vector<PCodeOp>& ops,
       }
     }
     if (sc0.kind == EvalCell::Opaque || fc0.kind == EvalCell::Opaque) {
-      uniques_[off] = EvalCell{0, 0, 0, EvalCell::Opaque};
+      uniques_[off] = EvalCell::bulk_opaque();
       erase_u64_pair_range(unique_stack_ptr, off, 1);
       erase_u64_pair_range(unique_iat_slot, off, 1);
     } else if (sc0.kind == EvalCell::Unset) {
@@ -1366,6 +956,7 @@ bool BlockEvaluator::try_fork_setcc(const CachedInsn& cinsn, size_t insn_idx, Bl
     arm.meta.branch_tag = btag;
     const uint32_t pb = ctx_.env.ptr_bytes();
     auto set_reg8 = [&](uint32_t off, uint8_t v) {
+      materialize_partial_reg_stack_ptrs(arm.state, arm.meta, off, 1);
       erase_u32_range(arm.meta.reg_stack_ptr, off, 1);
       erase_iat_u32(arm.meta.reg_iat_slot, off, 1, pb);
       arm.meta.reg_stack_taint.erase(off);
@@ -1452,13 +1043,11 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
   std::optional<VA> forced_store_va = init_forced_store_va_;
 
   auto build_two_val_addr_eq_cond = [&](const EvalVal& addr, VA va1) -> ValueId {
-    // Build branch condition `addr == rhs_va1`, using `StackBase + rel` when `va1` is local stack
-    // so runtime comparisons match `ptrtoint(%karyo_cstack) + rel`.
-    const bool va1_is_local_stk = ctx_.env.opts().fresh_stack && ctx_.stack_base_val != 0 &&
-                                  ctx_.env.is_local_stack_va(va1) && is_stack_derived(addr);
-    const ValueId rhs_va1 = va1_is_local_stk ? materialize_local_stack_ptr(ctx_.graph, ctx_.stack_base_val, va1,
-                                                                           ctx_.env.opts().stack_base, pbits)
-                                             : ctx_.graph.constant(va1, pbits);
+    // Build branch condition `addr == rhs_va1`, anchoring local-stack VAs to `StackBase + rel`
+    // and caller-stack VAs to `CallerStackBase + rel` so runtime comparisons match lifted bases.
+    const bool va1_is_stk_frame = ctx_.env.opts().fresh_stack && ctx_.stack_base_val != 0 &&
+                                  ctx_.env.is_stack_frame_va(va1) && is_stack_derived(addr);
+    const ValueId rhs_va1 = va1_is_stk_frame ? materialize_stack_va(va1) : ctx_.graph.constant(va1, pbits);
     if (ctx_.graph.node(addr.id).kind == ValueGraph::Kind::Op &&
         ctx_.graph.node(addr.id).opcode == ValueGraph::kSelect) {
       return ctx_.graph.op(static_cast<uint32_t>(ghidra::CPUI_INT_EQUAL), addr.id, rhs_va1, 8);
@@ -1468,40 +1057,22 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
   };
 
   auto expand_addr_for_two_val = [&](ValueId addr_id, const ValueFacts::Constraints*& out_path_ptr) -> ValueId {
-    ValueId exp_addr = ctx_.expand_for_facts ? ctx_.expand_for_facts(addr_id) : addr_id;
-    out_path_ptr = ctx_.entry_constraints.empty() ? nullptr : &ctx_.entry_constraints;
-    if (ctx_.stack_base_val != 0) {
-      std::map<ValueId, uint64_t> known_sb = ctx_.entry_known;
-      known_sb[ctx_.stack_base_val] = ctx_.env.opts().stack_base;
-      std::unordered_map<ValueId, ValueId> sb_memo;
-      exp_addr = ctx_.facts.with_known(exp_addr, known_sb, sb_memo, out_path_ptr);
-    }
-    return exp_addr;
+    return expand_addr_with_align16_sb(addr_id, out_path_ptr);
   };
 
   auto read_vn_with_uprov = [&](const PCodeVarnode& vn) -> EvalVal {
-    EvalVal v = read_vn(vn);
-    if (vn.space == VarnodeSpace::Unique && vn.size == pb) {
-      if (auto it = unique_stack_ptr.find(vn.offset); it != unique_stack_ptr.end() && it->second.first == vn.size) {
-        v.is_stack_ptr = it->second.second;
-      }
-      if (auto it = unique_iat_slot.find(vn.offset); it != unique_iat_slot.end() && it->second.first == vn.size) {
-        v.iat_slot_va = it->second.second;
-      }
+    if (vn.space == VarnodeSpace::Unique) {
+      return read_unique_with_prov(vn.offset, vn.size, unique_stack_ptr, unique_iat_slot);
     }
-    return v;
+    return read_vn(vn);
   };
 
   auto write_vn_with_uprov = [&](const PCodeVarnode& vn, const EvalVal& v) {
-    write_vn(vn, v);
     if (vn.space == VarnodeSpace::Unique) {
-      erase_u64_pair_range(unique_stack_ptr, vn.offset, vn.size);
-      erase_u64_pair_range(unique_iat_slot, vn.offset, vn.size);
-      if (vn.size == pb) {
-        if (v.is_stack_ptr) unique_stack_ptr[vn.offset] = {vn.size, true};
-        if (v.iat_slot_va) unique_iat_slot[vn.offset] = {vn.size, *v.iat_slot_va};
-      }
+      write_unique_with_prov(vn.offset, vn.size, v, unique_stack_ptr, unique_iat_slot);
+      return;
     }
+    write_vn(vn, v);
   };
 
   for (size_t insn_idx = start_insn_idx; insn_idx < blk.insns.size(); ++insn_idx) {
@@ -1683,20 +1254,15 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
                   }
                   std::vector<EvalEffect> no_eff;
                   BlockEvaluator arm_ev(ctx_, arm.state, arm.meta, arm.uniques, no_eff);
-                  arm_ev.write_vn(*op.output, chosen_v);
                   if (mid_insn && op.output->space == VarnodeSpace::Unique) {
-                    erase_u64_pair_range(arm.unique_stack_ptr, op.output->offset, op.output->size);
-                    erase_u64_pair_range(arm.unique_iat_slot, op.output->offset, op.output->size);
-                    if (op.output->size == pb) {
-                      if (chosen_v.is_stack_ptr) arm.unique_stack_ptr[op.output->offset] = {op.output->size, true};
-                      if (chosen_v.iat_slot_va) {
-                        arm.unique_iat_slot[op.output->offset] = {op.output->size, *chosen_v.iat_slot_va};
-                      }
-                    }
+                    arm_ev.write_unique_with_prov(op.output->offset, op.output->size, chosen_v, arm.unique_stack_ptr,
+                                                  arm.unique_iat_slot);
+                  } else {
+                    arm_ev.write_vn(*op.output, chosen_v);
                   }
                   arm.extra_constraints = ctx_.facts.constraints_that(exp_addr, chosen_va, /*differs=*/false);
                   for (const auto& [k, v] : ctx_.facts.decided_by(exp_addr, chosen_va)) {
-                    if (k != ctx_.stack_base_val) arm.extra_known[k] = v;
+                    if (k != ctx_.stack_base_val && k != ctx_.caller_stack_base_val) arm.extra_known[k] = v;
                   }
                 };
                 fill_load_arm(stop.true_arm, va1, *v1, 1);
@@ -1719,8 +1285,8 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
           if (forced_store_va && insn_idx == start_insn_idx && op_idx == start_op_idx) {
             const VA chosen_va = *forced_store_va;
             forced_store_va.reset();
-            const bool chosen_is_local_stk = ctx_.env.opts().fresh_stack && ctx_.env.is_local_stack_va(chosen_va);
-            const EvalVal forced_addr{ctx_.graph.constant(chosen_va, pbits), chosen_is_local_stk, std::nullopt};
+            const bool chosen_is_stk = ctx_.env.opts().fresh_stack && ctx_.env.is_stack_frame_va(chosen_va);
+            const EvalVal forced_addr{ctx_.graph.constant(chosen_va, pbits), chosen_is_stk, std::nullopt};
             mem_store(forced_addr, val, store_sz, insn_va);
             break;
           }
@@ -1760,7 +1326,7 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
                   }
                   arm.extra_constraints = ctx_.facts.constraints_that(exp_addr, chosen_va, /*differs=*/false);
                   for (const auto& [k, v] : ctx_.facts.decided_by(exp_addr, chosen_va)) {
-                    if (k != ctx_.stack_base_val) arm.extra_known[k] = v;
+                    if (k != ctx_.stack_base_val && k != ctx_.caller_stack_base_val) arm.extra_known[k] = v;
                   }
                 };
                 fill_store_arm(stop.true_arm, va1, 1);
@@ -1780,8 +1346,8 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
           const unsigned out_bits = op.output->size * 8u;
           const EvalVal a = coerce_val(read_vn_with_uprov(op.inputs[0]), out_bits);
           const EvalVal b = coerce_val((op.inputs[1] == op.inputs[0]) ? a : read_vn_with_uprov(op.inputs[1]), out_bits);
-          const auto ca = resolve_const(a.id);
-          const auto cb = resolve_const(b.id);
+          const auto ca = (ctx_.env.opts().fresh_stack && a.is_stack_ptr) ? std::nullopt : resolve_const(a.id);
+          const auto cb = (ctx_.env.opts().fresh_stack && b.is_stack_ptr) ? std::nullopt : resolve_const(b.id);
           const bool is_signed = (opc == ghidra::CPUI_INT_SDIV || opc == ghidra::CPUI_INT_SREM);
           if (ca && cb && out_bits <= 64) {
             if (auto folded = eval_pure_pcode_op(op.opcode, *ca, out_bits, *cb, out_bits, out_bits)) {
@@ -2140,7 +1706,7 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
             const EvalVal cv = slot ? read_reg(slot->first, slot->second) : EvalVal{ctx_.graph.constant(0, pbits)};
             stop.kind = BlockEvalStop::Kind::FastFail;
             stop.insn_va = insn_va;
-            stop.fastfail_code = cv.id;
+            stop.fastfail_code = materialize_for_symbolic(cv);
             return stop;
           }
           std::vector<ValueId> uargs;
@@ -2208,76 +1774,7 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
             b = (op.inputs[1] == op.inputs[0]) ? a : read_vn_with_uprov(op.inputs[1]);
           }
 
-          const bool both_const =
-              ctx_.graph.constant_of(a.id).has_value() && (b.id == 0 || ctx_.graph.constant_of(b.id).has_value());
-          const ValueId a_id = both_const ? a.id : materialize_for_symbolic(a);
-          const ValueId b_id = (b.id == 0 || both_const) ? b.id : materialize_for_symbolic(b);
-          const ValueId res = ctx_.graph.op(op.opcode, a_id, b_id, out_bits, aux);
-
-          // Propagate exact stack-pointer provenance on constant & symbolic arithmetic.
-          bool out_stk = false;
-          if (ctx_.env.opts().fresh_stack && out_bits == pbits) {
-            const auto ca = ctx_.graph.constant_of(a.id);
-            const auto cb = (b.id != 0) ? ctx_.graph.constant_of(b.id) : std::nullopt;
-            const auto cr = ctx_.graph.constant_of(res);
-            if (cr && ca && (b.id == 0 || cb)) {
-              const uint64_t r = *cr;
-              const uint64_t cb_val = cb.value_or(0);
-              const bool has_cb = cb.has_value();
-              const uint64_t neg_r = mask_bits(uint64_t{0} - r, pbits);
-              const bool small_int = (r == 0 || r < 0x10000ULL || neg_r < 0x10000ULL);
-              const bool a_loc = ctx_.env.is_local_stack_va(*ca);
-              const bool b_loc = has_cb && ctx_.env.is_local_stack_va(cb_val);
-              const bool r_loc = ctx_.env.is_local_stack_va(r);
-              if (opc == ghidra::CPUI_INT_ADD || opc == ghidra::CPUI_INT_SUB || opc == ghidra::CPUI_INT_XOR) {
-                if (a.is_stack_ptr != b.is_stack_ptr) {
-                  out_stk = true;
-                } else if (a.is_stack_ptr && b.is_stack_ptr) {
-                  out_stk = !(a_loc && b_loc) && (r_loc || !small_int);
-                }
-              } else if (opc == ghidra::CPUI_INT_AND) {
-                auto is_small_mask = [&](uint64_t m) { return m < 0x10000ULL; };
-                if (a.is_stack_ptr && b.is_stack_ptr) {
-                  out_stk = (r != 0);
-                } else if (a.is_stack_ptr && !b.is_stack_ptr) {
-                  out_stk = has_cb && cb_val != 0 && !is_small_mask(cb_val);
-                } else if (b.is_stack_ptr && !a.is_stack_ptr) {
-                  out_stk = *ca != 0 && !is_small_mask(*ca);
-                }
-              } else if (opc == ghidra::CPUI_INT_OR) {
-                const uint64_t all1 = mask_bits(~uint64_t{0}, pbits);
-                out_stk = (a.is_stack_ptr || b.is_stack_ptr) && *ca != all1 && (!has_cb || cb_val != all1);
-              } else if (opc == ghidra::CPUI_INT_MULT) {
-                out_stk = (a.is_stack_ptr != b.is_stack_ptr) && *ca != 0 && (!has_cb || cb_val != 0);
-              } else if (opc == ghidra::CPUI_INT_LEFT) {
-                out_stk = a.is_stack_ptr && has_cb && cb_val < 4 && r != 0;
-              } else if (opc == ghidra::CPUI_INT_2COMP || opc == ghidra::CPUI_INT_NEGATE) {
-                out_stk = a.is_stack_ptr;
-              } else if (opc == ghidra::CPUI_INT_ZEXT || opc == ghidra::CPUI_INT_SEXT) {
-                out_stk = a.is_stack_ptr && ctx_.graph.bits(a.id) == pbits;
-              } else if (opc == ghidra::CPUI_SUBPIECE) {
-                out_stk = a.is_stack_ptr && aux == 0 && ctx_.graph.bits(a.id) == pbits;
-              }
-            } else if (!cr) {
-              if (opc != ghidra::CPUI_INT_EQUAL && opc != ghidra::CPUI_INT_NOTEQUAL && opc != ghidra::CPUI_INT_LESS &&
-                  opc != ghidra::CPUI_INT_LESSEQUAL && opc != ghidra::CPUI_INT_SLESS &&
-                  opc != ghidra::CPUI_INT_SLESSEQUAL && opc != ghidra::CPUI_INT_CARRY &&
-                  opc != ghidra::CPUI_INT_SCARRY && opc != ghidra::CPUI_INT_SBORROW) {
-                if (is_stack_derived(a) || (b.id != 0 && is_stack_derived(b))) {
-                  mark_stack_derived(res);
-                  out_stk = true;
-                }
-              }
-            }
-          }
-
-          std::optional<VA> out_iat;
-          if (out_bits == pbits && a.iat_slot_va &&
-              (opc == ghidra::CPUI_INT_ZEXT || (opc == ghidra::CPUI_SUBPIECE && aux == 0))) {
-            out_iat = a.iat_slot_va;
-          }
-
-          write_vn_with_uprov(*op.output, EvalVal{res, out_stk, out_iat});
+          write_vn_with_uprov(*op.output, eval_pure_op(op.opcode, a, b, out_bits, aux));
           break;
         }
       }

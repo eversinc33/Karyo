@@ -54,17 +54,38 @@ uint32_t recover_branch_comparisons(llvm::Module& mod, Arch arch, const OverlayM
   std::vector<llvm::WeakTrackingVH> old_conditions;
   uint32_t rewritten = 0;
   for (const BranchComparison& c : found) {
-    if (!c.branch || !c.lhs || !c.rhs) continue;
-    auto* br = const_cast<llvm::BranchInst*>(c.branch);
+    if ((!c.branch && !c.target_cond) || !c.lhs || !c.rhs) continue;
     auto* lhs = const_cast<llvm::Value*>(c.lhs);
     auto* rhs = const_cast<llvm::Value*>(c.rhs);
     if (!lhs->getType()->isIntegerTy() || lhs->getType() != rhs->getType()) continue;
     const unsigned full_bits = lhs->getType()->getIntegerBitWidth();
     if (c.bits == 0 || c.bits > full_bits) continue;
 
-    llvm::IRBuilder<> builder(br);
-    if (c.lhs_offset) lhs = builder.CreateAdd(lhs, const_cast<llvm::ConstantInt*>(c.lhs_offset));
-    if (c.rhs_offset) rhs = builder.CreateAdd(rhs, const_cast<llvm::ConstantInt*>(c.rhs_offset));
+    llvm::Instruction* insert_pt = nullptr;
+    llvm::Instruction* old_inst = nullptr;
+    if (c.branch) {
+      auto* br = const_cast<llvm::BranchInst*>(c.branch);
+      insert_pt = br;
+      old_inst = llvm::dyn_cast<llvm::Instruction>(br->getCondition());
+    } else {
+      auto* target = const_cast<llvm::Instruction*>(c.target_cond);
+      if (llvm::isa<llvm::PHINode>(target)) {
+        auto ip = target->getParent()->getFirstInsertionPt();
+        if (ip == target->getParent()->end()) continue;
+        insert_pt = &*ip;
+      } else {
+        insert_pt = target;
+      }
+      old_inst = target;
+    }
+
+    llvm::IRBuilder<> builder(insert_pt);
+    if (c.lhs_offset && !c.lhs_offset->isZero()) {
+      lhs = builder.CreateAdd(lhs, const_cast<llvm::ConstantInt*>(c.lhs_offset));
+    }
+    if (c.rhs_offset && !c.rhs_offset->isZero()) {
+      rhs = builder.CreateAdd(rhs, const_cast<llvm::ConstantInt*>(c.rhs_offset));
+    }
     if (c.bits < full_bits) {
       llvm::Type* narrow = builder.getIntNTy(c.bits);
       lhs = builder.CreateTrunc(lhs, narrow);
@@ -72,14 +93,21 @@ uint32_t recover_branch_comparisons(llvm::Module& mod, Arch arch, const OverlayM
     }
     llvm::Value* cmp = builder.CreateICmp(c.predicate, lhs, rhs);
 
-    llvm::Value* old_cond = br->getCondition();
-    if (auto* old_inst = llvm::dyn_cast<llvm::Instruction>(old_cond)) {
+    if (old_inst) {
       if (auto* cmp_inst = llvm::dyn_cast<llvm::Instruction>(cmp)) {
         if (llvm::MDNode* va_md = old_inst->getMetadata(va_md_kind)) cmp_inst->setMetadata(va_md_kind, va_md);
       }
     }
-    br->setCondition(cmp);
-    old_conditions.emplace_back(old_cond);
+    if (c.branch) {
+      auto* br = const_cast<llvm::BranchInst*>(c.branch);
+      llvm::Value* old_cond = br->getCondition();
+      br->setCondition(cmp);
+      old_conditions.emplace_back(old_cond);
+    } else {
+      auto* target = const_cast<llvm::Instruction*>(c.target_cond);
+      target->replaceAllUsesWith(cmp);
+      old_conditions.emplace_back(target);
+    }
     ++rewritten;
   }
 

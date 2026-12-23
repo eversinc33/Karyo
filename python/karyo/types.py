@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Optional, Sequence, Tuple, Union
 
 from ._native_loader import _native
@@ -12,30 +13,45 @@ if TYPE_CHECKING:
         BasicBlock as BasicBlock,
         BreakpointHit as BreakpointHit,
         CallEffect as CallEffect,
+        CallGraphEdge as CallGraphEdge,
+        CallGraphNode as CallGraphNode,
         CFG as CFG,
         CoBRAResult as CoBRAResult,
         ConcolicPlace as ConcolicPlace,
         ConcolicRetSite as ConcolicRetSite,
         ConcolicStateProxy as ConcolicStateProxy,
         ConcolicUnresolvedSite as ConcolicUnresolvedSite,
+        ConcolicWalkProfile as ConcolicWalkProfile,
         DifferentialTestResult as DifferentialTestResult,
         DispatcherInfo as DispatcherInfo,
         EmulationResult as EmulationResult,
         ExperimentDiff as ExperimentDiff,
+        GlobalMemoryCluster as GlobalMemoryCluster,
+        IndirectSiteBlocker as IndirectSiteBlocker,
         IRBasicBlock as IRBasicBlock,
         IRInstruction as IRInstruction,
         IRMetrics as IRMetrics,
         IRValue as IRValue,
         JumpIndirectSiteInfo as JumpIndirectSiteInfo,
         MemoryArena as MemoryArena,
+        MemReadEvent as MemReadEvent,
         MemWriteEvent as MemWriteEvent,
+        PassPluginInfo as PassPluginInfo,
         PatchedFunctionRecord as PatchedFunctionRecord,
         PatchReport as PatchReport,
+        PDataCalleeInfo as PDataCalleeInfo,
         PDataEntry as PDataEntry,
+        ResidualLoadExample as ResidualLoadExample,
+        ResidualLoadGroup as ResidualLoadGroup,
+        ResidualLoadReport as ResidualLoadReport,
         StateExpr as StateExpr,
+        StaticCallGraph as StaticCallGraph,
         TriageEntry as TriageEntry,
         UnknownApiDiagnostic as UnknownApiDiagnostic,
         VectorDiffResult as VectorDiffResult,
+        WalkExternalCallSummary as WalkExternalCallSummary,
+        WalkHotVa as WalkHotVa,
+        WalkLoopHeaderInfo as WalkLoopHeaderInfo,
         Win32ApiSig as Win32ApiSig,
     )
     from .ir import LiftedIR
@@ -45,30 +61,45 @@ else:
     BasicBlock = _native.BasicBlock
     BreakpointHit = _native.BreakpointHit
     CallEffect = _native.CallEffect
+    CallGraphEdge = _native.CallGraphEdge
+    CallGraphNode = _native.CallGraphNode
     CFG = _native.CFG
     CoBRAResult = _native.CoBRAResult
     ConcolicPlace = _native.ConcolicPlace
     ConcolicRetSite = _native.ConcolicRetSite
     ConcolicStateProxy = _native.ConcolicStateProxy
     ConcolicUnresolvedSite = _native.ConcolicUnresolvedSite
+    ConcolicWalkProfile = _native.ConcolicWalkProfile
     DifferentialTestResult = _native.DifferentialTestResult
     DispatcherInfo = _native.DispatcherInfo
     EmulationResult = _native.EmulationResult
     ExperimentDiff = _native.ExperimentDiff
+    GlobalMemoryCluster = _native.GlobalMemoryCluster
+    IndirectSiteBlocker = _native.IndirectSiteBlocker
     IRBasicBlock = _native.IRBasicBlock
     IRInstruction = _native.IRInstruction
     IRMetrics = _native.IRMetrics
     IRValue = _native.IRValue
     JumpIndirectSiteInfo = _native.JumpIndirectSiteInfo
     MemoryArena = _native.MemoryArena
+    MemReadEvent = _native.MemReadEvent
     MemWriteEvent = _native.MemWriteEvent
+    PassPluginInfo = _native.PassPluginInfo
     PatchedFunctionRecord = _native.PatchedFunctionRecord
     PatchReport = _native.PatchReport
+    PDataCalleeInfo = _native.PDataCalleeInfo
     PDataEntry = _native.PDataEntry
+    ResidualLoadExample = _native.ResidualLoadExample
+    ResidualLoadGroup = _native.ResidualLoadGroup
+    ResidualLoadReport = _native.ResidualLoadReport
     StateExpr = _native.StateExpr
+    StaticCallGraph = _native.StaticCallGraph
     TriageEntry = _native.TriageEntry
     UnknownApiDiagnostic = _native.UnknownApiDiagnostic
     VectorDiffResult = _native.VectorDiffResult
+    WalkExternalCallSummary = _native.WalkExternalCallSummary
+    WalkHotVa = _native.WalkHotVa
+    WalkLoopHeaderInfo = _native.WalkLoopHeaderInfo
     Win32ApiSig = _native.Win32ApiSig
 
 
@@ -108,6 +139,16 @@ class NodeKeySpec:
     custom_key_fn: Optional[Callable[[ConcolicStateProxy, int, int], int]] = None
 
 
+def _validate_max_inferred_call_arity(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError(f"CallBoundarySpec.max_inferred_call_arity must be an int, not {type(val).__name__}")
+    if val < 0:
+        raise ValueError(f"CallBoundarySpec.max_inferred_call_arity must be >= 0, got {val}")
+    if val > 0xFFFFFFFF:
+        raise ValueError(f"CallBoundarySpec.max_inferred_call_arity exceeds uint32 range, got {val}")
+    return val
+
+
 @dataclass
 class CallBoundarySpec:
     entry_end_va: int = 0
@@ -125,6 +166,7 @@ class CallBoundarySpec:
     stack_out_param_sync_bytes: int = 32
     auto_noop_security_cookie: bool = False
     speculative_indirect_tail_calls: bool = False
+    max_inferred_call_arity: int = 0
     custom_call_fn: Optional[
         Callable[
             [ConcolicStateProxy, int],
@@ -133,6 +175,7 @@ class CallBoundarySpec:
     ] = None
 
     def __post_init__(self) -> None:
+        _validate_max_inferred_call_arity(self.max_inferred_call_arity)
         for attr in ("noop_vas", "noreturn_vas", "defer_vas"):
             val = getattr(self, attr)
             if not isinstance(val, (set, frozenset, list, tuple)):
@@ -158,20 +201,25 @@ class ConcolicBudgetSpec:
 @dataclass
 class ConcolicIndirectSpec:
     finite_domain: bool = True
+    image_loads_in_walk: bool = True
     max_rounds: int = 128
     use_smt: bool = False
     smt_timeout_ms: int = 1500
     smt_max_blocks: int = 128
+    max_refine_blocks: int = 16384
     recover_rsp_on_resume: bool = True
+    recover_regs: bool = False
+    refine_fold_luts: bool = False
 
 
 @dataclass
 class ConcolicPostOptSpec:
-    level: str = "full"  # "full" | "regs_only" | "none"
+    level: str = "full"  # "full" | "minimal" | "regs_only" | "none"
     pipeline: str = ""
     run_cobra_mba: bool = False
     fold_luts_before_gvn: bool = False
     attach_dynamic_arena_accesses: bool = True
+    keep_site_bundles: bool = False
 
 
 @dataclass
@@ -222,9 +270,9 @@ class ConcolicConfig:
             raise ValueError(
                 f"ConcolicMemorySpec.writable_image must be 'file' or 'unknown', got {self.memory.writable_image!r}"
             )
-        if self.post_opt.level not in ("full", "regs_only", "none"):
+        if self.post_opt.level not in ("full", "minimal", "regs_only", "none"):
             raise ValueError(
-                f"ConcolicPostOptSpec.level must be 'full', 'regs_only', or 'none', got {self.post_opt.level!r}"
+                f"ConcolicPostOptSpec.level must be 'full', 'minimal', 'regs_only', or 'none', got {self.post_opt.level!r}"
             )
 
         def _norm_effect(v: Any) -> Dict[str, Any]:
@@ -235,6 +283,8 @@ class ConcolicConfig:
             if len(v) >= 3:
                 return CallEffect(str(v[0]), int(v[1]), int(v[2])).to_dict()
             return CallEffect(str(v[0]), int(v[1])).to_dict()
+
+        _validate_max_inferred_call_arity(self.call_boundary.max_inferred_call_arity)
 
         callee_effects_dict = {int(k): _norm_effect(v) for k, v in self.call_boundary.callee_effects.items()}
         site_effects_dict = {int(k): _norm_effect(v) for k, v in self.call_boundary.site_effects.items()}
@@ -303,6 +353,7 @@ class ConcolicConfig:
                 "stack_out_param_sync_bytes": int(self.call_boundary.stack_out_param_sync_bytes),
                 "auto_noop_security_cookie": bool(self.call_boundary.auto_noop_security_cookie),
                 "speculative_indirect_tail_calls": bool(self.call_boundary.speculative_indirect_tail_calls),
+                "max_inferred_call_arity": int(self.call_boundary.max_inferred_call_arity),
                 "custom_call_fn": self.call_boundary.custom_call_fn,
             },
             "budgets": {
@@ -313,11 +364,15 @@ class ConcolicConfig:
             },
             "indirect": {
                 "finite_domain": bool(self.indirect.finite_domain),
+                "image_loads_in_walk": bool(self.indirect.image_loads_in_walk),
                 "max_rounds": int(self.indirect.max_rounds),
                 "use_smt": bool(self.indirect.use_smt),
                 "smt_timeout_ms": int(self.indirect.smt_timeout_ms),
                 "smt_max_blocks": int(self.indirect.smt_max_blocks),
+                "max_refine_blocks": int(self.indirect.max_refine_blocks),
                 "recover_rsp_on_resume": bool(self.indirect.recover_rsp_on_resume),
+                "recover_regs": bool(self.indirect.recover_regs),
+                "refine_fold_luts": bool(self.indirect.refine_fold_luts),
             },
             "post_opt": {
                 "level": self.post_opt.level,
@@ -325,6 +380,7 @@ class ConcolicConfig:
                 "run_cobra_mba": bool(self.post_opt.run_cobra_mba),
                 "fold_luts_before_gvn": bool(self.post_opt.fold_luts_before_gvn),
                 "attach_dynamic_arena_accesses": bool(self.post_opt.attach_dynamic_arena_accesses),
+                "keep_site_bundles": bool(self.post_opt.keep_site_bundles),
             },
         }
 
@@ -360,6 +416,7 @@ class ConcolicSession:
         site_targets: Optional[Dict[Union[int, str], Sequence[int]]] = None,
         prune_dead_sites: Optional[Iterable[int]] = None,
         overlay: Optional["OverlayMap"] = None,
+        probe_resume_ir_state: bool = True,
     ) -> "ConcolicResult":
         if self._consumed:
             raise ValueError("ConcolicSession has already been consumed by a prior resume()")
@@ -374,6 +431,7 @@ class ConcolicSession:
             site_targets=site_targets,
             prune_dead_sites=prune_dead_sites,
             overlay=overlay,
+            probe_resume_ir_state=probe_resume_ir_state,
         )
         self._consumed = True
         return res
@@ -402,7 +460,18 @@ class ConcolicResult:
     ret_sites: Tuple[ConcolicRetSite, ...] = ()
     unknown_apis: Tuple[UnknownApiDiagnostic, ...] = ()
     resolved_indirect: Dict[int, list[int]] = field(default_factory=dict)
+    walk_profile: Optional[ConcolicWalkProfile] = None
+    dirty_blocks: Tuple[str, ...] = ()
     session: Optional[ConcolicSession] = field(default=None, repr=False, compare=False)
+
+    def diagnose_sites(
+        self,
+        *,
+        overlay: Optional["OverlayMap"] = None,
+        site_id: int = 0,
+    ) -> list[IndirectSiteBlocker]:
+        """Classify why open `@karyo.jump_indirect`/`@karyo.call_indirect` sites in `self.ir` stalled."""
+        return self.ir.diagnose_indirect_sites(overlay=overlay, site_id=site_id)
 
     def resume(
         self,
@@ -412,6 +481,7 @@ class ConcolicResult:
         site_targets: Optional[Dict[Union[int, str], Sequence[int]]] = None,
         prune_dead_sites: Optional[Iterable[int]] = None,
         overlay: Optional["OverlayMap"] = None,
+        probe_resume_ir_state: bool = True,
     ) -> "ConcolicResult":
         if self.session is None:
             raise ValueError("ConcolicResult does not carry an active ConcolicSession")
@@ -421,6 +491,7 @@ class ConcolicResult:
             site_targets=site_targets,
             prune_dead_sites=prune_dead_sites,
             overlay=overlay,
+            probe_resume_ir_state=probe_resume_ir_state,
         )
 
 
@@ -439,3 +510,13 @@ def cobra_simplify(
 def lookup_win32_api(name: str) -> Optional[Win32ApiSig]:
     """Look up a Win32/WDK/NTDLL/CRT API signature in Karyo's generated ABI database."""
     return _native.lookup_win32_api(name)
+
+
+def load_pass_plugin(path: Union[str, os.PathLike[str]]) -> PassPluginInfo:
+    """Load an LLVM 19 NewPM pass plugin `.so` so its passes compose natively inside `run_passes(...)`."""
+    return _native.load_pass_plugin(os.fspath(path))
+
+
+def loaded_pass_plugins() -> list[PassPluginInfo]:
+    """Return metadata for all loaded native LLVM pass plugins in load order."""
+    return list(_native.loaded_pass_plugins())

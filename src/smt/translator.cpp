@@ -1,5 +1,6 @@
 #include "smt_internal.hpp"
 
+#include <karyo/alloca_analysis.hpp>
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
@@ -155,51 +156,67 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
   bool uses_ret_addr = false;
   std::unordered_map<const llvm::AllocaInst*, uint64_t> alloca_offsets;
   std::unordered_map<const llvm::AllocaInst*, uint64_t> alloca_sizes;
+
+  auto allocate_frame_slot = [&](const llvm::AllocaInst* ai, std::optional<uint64_t>* out_size = nullptr) -> uint64_t {
+    if (ai->getAddressSpace() != 0) {
+      mark_unsound("Non-zero address space alloca not supported in SmtTranslator");
+      return total_frame_size;
+    }
+    if (ai->getAllocatedType()->isScalableTy()) {
+      mark_unsound("Scalable alloca type not supported in SmtTranslator");
+      return total_frame_size;
+    }
+    uint64_t sz = dl.getTypeAllocSize(ai->getAllocatedType());
+    bool overflowed = false;
+    bool dynamic_array = false;
+    if (ai->isArrayAllocation()) {
+      if (auto* cnt = llvm::dyn_cast<llvm::ConstantInt>(ai->getArraySize());
+          cnt && cnt->getValue().getActiveBits() <= 64) {
+        if (__builtin_mul_overflow(sz, cnt->getZExtValue(), &sz)) overflowed = true;
+      } else {
+        dynamic_array = true;
+        mark_unsound("Dynamic array alloca not supported in SmtTranslator");
+      }
+    }
+    if (!overflowed && !dynamic_array && out_size) *out_size = sz;
+    uint64_t align = std::max<uint64_t>(16, ai->getAlign().value());
+    max_frame_align = std::max(max_frame_align, align);
+    uint64_t aligned_off = 0;
+    if (!overflowed && __builtin_add_overflow(total_frame_size, align - 1, &aligned_off)) {
+      overflowed = true;
+    }
+    aligned_off &= ~(align - 1);
+    const uint64_t slot_off = overflowed ? total_frame_size : aligned_off;
+    uint64_t end_off = 0;
+    if (!overflowed && (__builtin_add_overflow(aligned_off, sz, &end_off) ||
+                        __builtin_add_overflow(end_off, uint64_t{15}, &end_off))) {
+      overflowed = true;
+    }
+    uint64_t min_slot_end = 0;
+    if (!overflowed && __builtin_add_overflow(aligned_off, uint64_t{16}, &min_slot_end)) {
+      overflowed = true;
+    }
+    uint64_t aligned_next = std::max<uint64_t>(end_off & ~15ULL, min_slot_end);
+    if (overflowed || aligned_next > max_va) {
+      mark_unsound("Alloca address space overflow in SmtTranslator");
+    } else {
+      total_frame_size = aligned_next;
+    }
+    return slot_off;
+  };
+
+  const llvm::BasicBlock* entry_bb = &F.getEntryBlock();
   for (const auto& BB : F) {
     for (const auto& I : BB) {
       if (const auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(&I);
           intr && intr->getIntrinsicID() == llvm::Intrinsic::addressofreturnaddress) {
         uses_ret_addr = true;
       }
-      if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
-        if (ai->getAllocatedType()->isScalableTy()) {
-          mark_unsound("Scalable alloca type not supported in SmtTranslator");
-          alloca_offsets[ai] = total_frame_size;
-          continue;
-        }
-        uint64_t sz = dl.getTypeAllocSize(ai->getAllocatedType());
-        bool overflowed = false;
-        if (ai->isArrayAllocation()) {
-          if (auto* cnt = llvm::dyn_cast<llvm::ConstantInt>(ai->getArraySize());
-              cnt && cnt->getValue().getActiveBits() <= 64) {
-            if (__builtin_mul_overflow(sz, cnt->getZExtValue(), &sz)) overflowed = true;
-          } else {
-            mark_unsound("Dynamic array alloca not supported in SmtTranslator");
-          }
-        }
-        if (!overflowed) alloca_sizes[ai] = sz;
-        uint64_t align = std::max<uint64_t>(16, ai->getAlign().value());
-        max_frame_align = std::max(max_frame_align, align);
-        uint64_t aligned_off = 0;
-        if (!overflowed && __builtin_add_overflow(total_frame_size, align - 1, &aligned_off)) {
-          overflowed = true;
-        }
-        aligned_off &= ~(align - 1);
-        alloca_offsets[ai] = overflowed ? total_frame_size : aligned_off;
-        uint64_t end_off = 0;
-        if (!overflowed && (__builtin_add_overflow(aligned_off, sz, &end_off) ||
-                            __builtin_add_overflow(end_off, uint64_t{15}, &end_off))) {
-          overflowed = true;
-        }
-        uint64_t min_slot_end = 0;
-        if (!overflowed && __builtin_add_overflow(aligned_off, uint64_t{16}, &min_slot_end)) {
-          overflowed = true;
-        }
-        uint64_t aligned_next = std::max<uint64_t>(end_off & ~15ULL, min_slot_end);
-        if (overflowed || aligned_next > max_va) {
-          mark_unsound("Alloca address space overflow in SmtTranslator");
-        } else {
-          total_frame_size = aligned_next;
+      if (&BB == entry_bb) {
+        if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+          std::optional<uint64_t> sz_opt;
+          alloca_offsets[ai] = allocate_frame_slot(ai, &sz_opt);
+          if (sz_opt) alloca_sizes[ai] = *sz_opt;
         }
       }
     }
@@ -239,97 +256,42 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
         smt::uge(ret_addr_ptr_, ctx_.bv_val(static_cast<uint64_t>(kStatePtrVal + guard_sz), ptr_bits_)));
   }
   smt::Expr frame_base = ctx_.bv_const("frame_base_" + std::to_string(tid), ptr_bits_);
-  if (total_frame_size > 0) {
-    if (total_frame_size > frame_region_size) {
-      mark_unsound("Alloca frame size exceeds SmtTranslator stack region");
-    } else {
-      out.frame_base = frame_base;
-      out.frame_size = total_frame_size;
-      init_constraints_.push_back(smt::uge(frame_base, ctx_.bv_val(frame_region_lo, ptr_bits_)));
-      init_constraints_.push_back(smt::ule(frame_base, ctx_.bv_val(frame_region_hi - total_frame_size, ptr_bits_)));
-      if ((max_frame_align & (max_frame_align - 1)) == 0 && max_frame_align > 1) {
-        init_constraints_.push_back((frame_base & ctx_.bv_val(max_frame_align - 1, ptr_bits_)) ==
-                                    ctx_.bv_val(0, ptr_bits_));
-      }
-    }
-  }
 
   // Identify non-escaping static allocas whose accesses are strictly in-bounds constant offsets.
   // Routing them to a dedicated per-translation `frame_mem` array keeps caller `local_mem`
   // completely free of local scratch writes and lets Bitwuzla fold stack read-over-write in O(1).
   llvm::DenseSet<const llvm::AllocaInst*> private_allocas;
+  ir::AllocaAnalysisOptions private_opts;
+  private_opts.require_constant_offsets = true;
+  private_opts.allow_clobber_range = false;
+  private_opts.allow_phi_select = false;
+  private_opts.allow_mem_transfer = false;
+  private_opts.check_access_in_bounds = true;
   for (const auto& [ai, sz] : alloca_sizes) {
-    if (sz == 0 || !ai->isStaticAlloca() || ai->getParent() != &F.getEntryBlock() || ai->getAddressSpace() != 0) {
+    if (sz == 0 || !ai->isStaticAlloca() || ai->getParent() != &F.getEntryBlock() ||
+        ai->getAddressSpace() != ir::kLocalAS) {
       continue;
     }
-    std::vector<std::pair<const llvm::Value*, uint64_t>> work{{ai, 0}};
-    bool escaped = false;
-    while (!work.empty() && !escaped) {
-      auto [cur, off] = work.back();
-      work.pop_back();
-      for (const llvm::Use& u : cur->uses()) {
-        const llvm::User* usr = u.getUser();
-        if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
-          work.emplace_back(bc, off);
-        } else if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
-          if (u.getOperandNo() != 0 || gep->getType()->isVectorTy()) {
-            escaped = true;
-            break;
-          }
-          llvm::APInt delta = ir::gep_offset_apint(dl, gep);
-          if (!gep->accumulateConstantOffset(dl, delta) || delta.isNegative() || delta.getActiveBits() > 64 ||
-              delta.getZExtValue() > sz - off) {
-            escaped = true;
-            break;
-          }
-          work.emplace_back(gep, off + delta.getZExtValue());
-        } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(usr)) {
-          auto bw = smt_fixed_type_bits(li->getType(), ptr_bits_);
-          if (u.getOperandNo() != 0 || li->isVolatile() || li->isAtomic() || li->getPointerAddressSpace() != 0 || !bw) {
-            escaped = true;
-            break;
-          }
-          const uint64_t nb = bit_width_to_byte_size(*bw);
-          if (nb > sz - off) {
-            escaped = true;
-            break;
-          }
-        } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(usr)) {
-          auto bw = smt_fixed_type_bits(si->getValueOperand()->getType(), ptr_bits_);
-          if (u.getOperandNo() != 1 || si->isVolatile() || si->isAtomic() || si->getPointerAddressSpace() != 0 || !bw) {
-            escaped = true;
-            break;
-          }
-          const uint64_t nb = bit_width_to_byte_size(*bw);
-          if (nb > sz - off) {
-            escaped = true;
-            break;
-          }
-        } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(usr)) {
-          auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
-          if (u.getOperandNo() != 0 || msi->isVolatile() || !len_ci || len_ci->getValue().getActiveBits() > 64 ||
-              len_ci->getZExtValue() > sz - off) {
-            escaped = true;
-            break;
-          }
-        } else if (auto* mcpi = llvm::dyn_cast<llvm::MemCpyInst>(usr)) {
-          auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(mcpi->getLength());
-          if ((u.getOperandNo() != 0 && u.getOperandNo() != 1) || mcpi->isVolatile() || !len_ci ||
-              len_ci->getValue().getActiveBits() > 64 || len_ci->getZExtValue() > sz - off) {
-            escaped = true;
-            break;
-          }
-        } else if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(usr);
-                   intr && (intr->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
-                            intr->getIntrinsicID() == llvm::Intrinsic::lifetime_end)) {
-          continue;
-        } else {
-          escaped = true;
-          break;
-        }
+    const ir::AllocaSummary summary = ir::analyze_static_alloca(const_cast<llvm::AllocaInst*>(ai), dl, private_opts);
+    if (summary.escaped || summary.alloc_bytes != sz) continue;
+    bool all_ok = true;
+    for (const auto& use : summary.loads) {
+      auto bw = smt_fixed_type_bits(use.inst->getType(), ptr_bits_);
+      if (!bw || bit_width_to_byte_size(*bw) > sz - use.offset) {
+        all_ok = false;
+        break;
       }
     }
-    if (!escaped) {
+    for (const auto& use : summary.stores) {
+      if (!all_ok) break;
+      auto* si = llvm::cast<llvm::StoreInst>(use.inst);
+      auto bw = smt_fixed_type_bits(si->getValueOperand()->getType(), ptr_bits_);
+      if (!bw || bit_width_to_byte_size(*bw) > sz - use.offset) {
+        all_ok = false;
+        break;
+      }
+    }
+    if (all_ok) {
       private_allocas.insert(ai);
     }
   }
@@ -382,6 +344,7 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
     return acc;
   };
 
+  std::vector<smt::Expr> as0_ptr_arg_vals;
   SymState init_state(ctx_, ctx_.bool_val(true), frame0, local0, ram_seeded);
   if (raw_abi) {
     init_state.env.emplace(F.getArg(0), ctx_.bv_val(kStatePtrVal, ptr_bits_));
@@ -411,9 +374,8 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
         input_args_.try_emplace(sym_name, arg_e);
         arg_val = arg_e;
       }
-      if (total_frame_size > 0 && arg->getType()->isPointerTy() && arg->getType()->getPointerAddressSpace() == 0) {
-        constexpr uint64_t kCallerGuard = 0x10000ULL;
-        init_constraints_.push_back(smt::ult(arg_val, ctx_.bv_val(frame_region_lo - kCallerGuard, ptr_bits_)));
+      if (arg->getType()->isPointerTy() && arg->getType()->getPointerAddressSpace() == 0) {
+        as0_ptr_arg_vals.push_back(arg_val);
       }
     }
   }
@@ -662,7 +624,9 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
           if (private_allocas.contains(ai)) {
             st.env.insert_or_assign(&I, ctx_.bv_val(alloca_offsets.at(ai), ptr_bits_));
           } else {
-            smt::Expr ptr_val = (frame_base + ctx_.bv_val(alloca_offsets.at(ai), ptr_bits_)).simplify();
+            const uint64_t slot_off =
+                (bb == entry_bb && alloca_offsets.contains(ai)) ? alloca_offsets.at(ai) : allocate_frame_slot(ai);
+            smt::Expr ptr_val = (frame_base + ctx_.bv_val(slot_off, ptr_bits_)).simplify();
             st.env.insert_or_assign(&I, ptr_val);
           }
           continue;
@@ -690,7 +654,11 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
                                                          "Volatile/atomic load not supported in SmtTranslator"));
             continue;
           }
+          cur_eval_saw_undef = false;
           smt::Expr ptr_e = eval_value(st, li->getPointerOperand()).simplify();
+          if (cur_eval_saw_undef) {
+            out.ub_triggered = (out.ub_triggered || st.reach).simplify();
+          }
           if (li->getPointerAddressSpace() == kTargetAS) {
             const bool ram_unmodified = smt::same(st.ram_mem, initial_ram_);
             const unsigned byte_sz = bit_width_to_byte_size(bw);
@@ -845,11 +813,16 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
               out.unsound_reason = "Volatile/atomic store not supported in SmtTranslator";
             }
           }
+          cur_eval_saw_undef = false;
           smt::Expr val_e = eval_value(st, si->getValueOperand());
           if (cur_eval_saw_undef) {
             mark_unsound("Storing unfrozen undef-derived value to memory in SmtTranslator");
           }
+          cur_eval_saw_undef = false;
           smt::Expr ptr_e = eval_value(st, si->getPointerOperand()).simplify();
+          if (cur_eval_saw_undef) {
+            out.ub_triggered = (out.ub_triggered || st.reach).simplify();
+          }
           if (si->getPointerAddressSpace() == kTargetAS) {
             if (const std::optional<uint64_t> store_va = overlay_ ? ptr_e.as_u64() : std::nullopt) {
               seed_const_overlay_range(*store_va, bit_width_to_byte_size(val_e.bw()));
@@ -869,7 +842,7 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
               out.trapped = (out.trapped || st.reach).simplify();
               break;
             }
-            if (is_overflow_intrinsic(intr->getIntrinsicID())) continue;
+            if (ir::is_overflow_intrinsic(intr->getIntrinsicID())) continue;
             if (intr->getIntrinsicID() == llvm::Intrinsic::memset) {
               if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(intr); msi && msi->isVolatile()) {
                 mark_unsound("Volatile llvm.memset");
@@ -878,7 +851,12 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
               if (intr->arg_size() >= 3 && intr->getArgOperand(0)->getType()->getPointerAddressSpace() == 0) {
                 auto p_off = resolve_private_alloca_offset(intr->getArgOperand(0));
                 smt::Expr& dst_mem = p_off ? st.frame_mem : st.local_mem;
+                cur_eval_saw_undef = false;
                 smt::Expr dst = p_off ? ctx_.bv_val(*p_off, ptr_bits_) : eval_value(st, intr->getArgOperand(0));
+                if (cur_eval_saw_undef) {
+                  out.ub_triggered = (out.ub_triggered || st.reach).simplify();
+                }
+                cur_eval_saw_undef = false;
                 smt::Expr fill = eval_value(st, intr->getArgOperand(1));
                 if (cur_eval_saw_undef) {
                   mark_unsound("llvm.memset with unfrozen undef-derived fill value in SmtTranslator");
@@ -894,7 +872,11 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
                     dst_mem = smt::store(dst_mem, off_addr, fill);
                   }
                 } else {
+                  cur_eval_saw_undef = false;
                   smt::Expr len_e = eval_value(st, intr->getArgOperand(2));
+                  if (cur_eval_saw_undef) {
+                    out.ub_triggered = (out.ub_triggered || st.reach).simplify();
+                  }
                   if (len_e.bw() != ptr_bits_) {
                     len_e = (len_e.bw() > ptr_bits_) ? len_e.extract(ptr_bits_ - 1, 0)
                                                      : smt::zext(len_e, ptr_bits_ - len_e.bw());
@@ -917,8 +899,12 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
                 if ((dst_as == 0 || dst_as == 1) && (src_as == 0 || src_as == 1)) {
                   auto dst_priv = (dst_as == 0) ? resolve_private_alloca_offset(intr->getArgOperand(0)) : std::nullopt;
                   auto src_priv = (src_as == 0) ? resolve_private_alloca_offset(intr->getArgOperand(1)) : std::nullopt;
+                  cur_eval_saw_undef = false;
                   smt::Expr dst = dst_priv ? ctx_.bv_val(*dst_priv, ptr_bits_) : eval_value(st, intr->getArgOperand(0));
                   smt::Expr src = src_priv ? ctx_.bv_val(*src_priv, ptr_bits_) : eval_value(st, intr->getArgOperand(1));
+                  if (cur_eval_saw_undef) {
+                    out.ub_triggered = (out.ub_triggered || st.reach).simplify();
+                  }
                   smt::Expr& dst_mem = (dst_as == 1) ? st.ram_mem : (dst_priv ? st.frame_mem : st.local_mem);
                   smt::Expr src_snap = (src_as == 1) ? st.ram_mem : (src_priv ? st.frame_mem : st.local_mem);
                   auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(intr->getArgOperand(2));
@@ -932,7 +918,11 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
                     }
                     dst_mem = std::move(updated);
                   } else {
+                    cur_eval_saw_undef = false;
                     smt::Expr len_e = eval_value(st, intr->getArgOperand(2));
+                    if (cur_eval_saw_undef) {
+                      out.ub_triggered = (out.ub_triggered || st.reach).simplify();
+                    }
                     if (len_e.bw() != ptr_bits_) {
                       len_e = (len_e.bw() > ptr_bits_) ? len_e.extract(ptr_bits_ - 1, 0)
                                                        : smt::zext(len_e, ptr_bits_ - len_e.bw());
@@ -967,7 +957,11 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
             const intrinsics::Kind ikind = intrinsics::classify(cname);
             const intrinsics::SmtPolicy ipol = intrinsics::smt_policy(ikind);
 
-            if (ipol == intrinsics::SmtPolicy::IndirectJump && call->arg_size() >= 1) {
+            if (ipol == intrinsics::SmtPolicy::IndirectJump) {
+              if (call->arg_size() < 1) {
+                mark_unsound("Malformed @karyo.jump_indirect without target operand");
+                break;
+              }
               smt::Expr target_bv = eval_value(st, call->getArgOperand(0));
               VA insn_va = 0;
               if (call->arg_size() >= 2) {
@@ -977,8 +971,10 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
               }
               if (const auto* jmp_ci = llvm::dyn_cast<llvm::CallInst>(call)) {
                 out.indirect_jumps.push_back({jmp_ci, insn_va, bb->getName().str(), st.reach, target_bv});
+              } else {
+                mark_unsound("Non-CallInst @karyo.jump_indirect not supported in SmtTranslator");
               }
-              continue;
+              break;
             }
 
             if (ipol == intrinsics::SmtPolicy::FreshPerInvocation) {
@@ -1019,7 +1015,7 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
               } else {
                 mark_unsound("Impure external call: " + cname.str());
               }
-              if (!callee->doesNotAccessMemory() && !callee->onlyReadsMemory()) {
+              if (!call->doesNotAccessMemory() && !call->onlyReadsMemory() && !call->onlyAccessesInaccessibleMemory()) {
                 st.ram_mem = ctx_.byte_array_const("ram_postcall_" + std::to_string(next_undef_id_++), ptr_bits_);
                 st.local_mem = ctx_.byte_array_const("local_postcall_" + std::to_string(next_undef_id_++), ptr_bits_);
               }
@@ -1063,7 +1059,11 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
           if (br->isUnconditional()) {
             push_edge(br->getSuccessor(0), ctx_.bool_val(true), st);
           } else {
+            cur_eval_saw_undef = false;
             smt::Expr cv = eval_value(st, br->getCondition());
+            if (cur_eval_saw_undef) {
+              out.ub_triggered = (out.ub_triggered || st.reach).simplify();
+            }
             smt::Expr cb = (cv == ctx_.bv_val(1, 1)).simplify();
             push_edge(br->getSuccessor(0), cb, st);
             push_edge(br->getSuccessor(1), !cb, st);
@@ -1072,7 +1072,11 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
         }
 
         if (auto* sw = llvm::dyn_cast<llvm::SwitchInst>(&I)) {
+          cur_eval_saw_undef = false;
           smt::Expr cv = eval_value(st, sw->getCondition());
+          if (cur_eval_saw_undef) {
+            out.ub_triggered = (out.ub_triggered || st.reach).simplify();
+          }
           smt::Expr any_case = ctx_.bool_val(false);
           for (const auto& cs : sw->cases()) {
             smt::Expr k = smt_bv_from_apint(ctx_, cs.getCaseValue()->getValue());
@@ -1115,6 +1119,25 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
 
     pending_in = std::move(next_iter_backedges);
     if (pending_in.empty()) break;
+  }
+
+  if (total_frame_size > 0) {
+    if (total_frame_size > frame_region_size || max_frame_align > frame_region_lo) {
+      mark_unsound("Alloca frame size exceeds SmtTranslator stack region");
+    } else {
+      out.frame_base = frame_base;
+      out.frame_size = total_frame_size;
+      init_constraints_.push_back(smt::uge(frame_base, ctx_.bv_val(frame_region_lo, ptr_bits_)));
+      init_constraints_.push_back(smt::ule(frame_base, ctx_.bv_val(frame_region_hi - total_frame_size, ptr_bits_)));
+      if ((max_frame_align & (max_frame_align - 1)) == 0 && max_frame_align > 1) {
+        init_constraints_.push_back((frame_base & ctx_.bv_val(max_frame_align - 1, ptr_bits_)) ==
+                                    ctx_.bv_val(0, ptr_bits_));
+      }
+      constexpr uint64_t kCallerGuard = 0x10000ULL;
+      for (const smt::Expr& arg_val : as0_ptr_arg_vals) {
+        init_constraints_.push_back(smt::ult(arg_val, ctx_.bv_val(frame_region_lo - kCallerGuard, ptr_bits_)));
+      }
+    }
   }
 
   if (returns.empty()) {

@@ -191,3 +191,28 @@ def test_patch_raw_shim(tmp_path: Path) -> None:
     assert emu.final_regs["rbx"] == 0x1122334455667788
 
 
+def test_from_raw_code_reopen_roundtrip(tmp_path: Path) -> None:
+    """Verify projects created with `karyo.from_raw_code()` reopen cleanly via `karyo.open()`."""
+    code = bytes([0x48, 0x8D, 0x41, 0x05, 0xC3])  # lea rax, [rcx+5]; ret
+    ws_dir = tmp_path / "raw_reopen.karyo"
+
+    proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code, ws_dir)
+    with proj.experiment("lift_raw") as exp:
+        ir = proj.func(0x140001000).lift()
+        assert "add i64 %rcx, 5" in ir.text
+        exp.commit("lifted raw code")
+    del proj
+
+    reopened = karyo.open(ws_dir)
+    assert reopened.arch == "x86_64"
+    assert reopened.image_base == 0x140000000
+    assert reopened.entry_point == 0x140001000
+    assert reopened.read_bytes(0x140001000, len(code)) == code
+    loaded_ir = reopened.func(0x140001000).load_ir()
+    assert loaded_ir is not None
+    assert "add i64 %rcx, 5" in loaded_ir.text
+    emu = reopened.emulate(0x140001000, regs={"rcx": 37})
+    assert emu.halted_cleanly, emu.error
+    assert emu.final_regs["rax"] == 42
+
+

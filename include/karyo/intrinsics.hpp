@@ -70,19 +70,24 @@ inline constexpr llvm::StringLiteral kSymVaPrefix("__karyo_va_");
 inline constexpr llvm::StringLiteral kSymIatPrefix("__karyo_iat_");
 inline constexpr llvm::StringLiteral kSymKeepArena("__karyo_keep_arena");
 inline constexpr llvm::StringLiteral kSymKeepCloneArena("__karyo_keep_clone_arena");
+inline constexpr llvm::StringLiteral kSymOpenSitePrefix("__karyo_open_site_");
+inline constexpr llvm::StringLiteral kSymUnexploredPrefix("__karyo_unexplored_");
 inline constexpr llvm::StringLiteral kStackAllocaPrefix("karyo_stack");
 
 inline constexpr llvm::StringLiteral kBundleSiteRet("karyo.ret");
 inline constexpr llvm::StringLiteral kBundleSiteRsp("karyo.rsp");
+inline constexpr llvm::StringLiteral kBundleSiteRegs("karyo.regs");
 
 inline constexpr llvm::StringLiteral kMdLocalFrame("karyo.local_frame");
 inline constexpr llvm::StringLiteral kMdImageBounds("karyo.image_bounds");
 inline constexpr llvm::StringLiteral kMdExternSyms("karyo.extern_syms");
 inline constexpr llvm::StringLiteral kMdSite("karyo.site");
+inline constexpr llvm::StringLiteral kMdPreviewStubbed("karyo.preview_stubbed");
 inline constexpr llvm::StringLiteral kMdCallSp("karyo.call_sp");
 inline constexpr llvm::StringLiteral kMdVa("karyo.va");
 inline constexpr llvm::StringLiteral kAttrRawStateAbi("karyo.raw_state_abi");
 inline constexpr llvm::StringLiteral kAttrEntryFunc("karyo.entry_func");
+inline constexpr llvm::StringLiteral kAttrPreservesConstOverlay("karyo.preserves_const_overlay");
 
 /// Classifies an LLVM function or symbol name into its Karyo intrinsic `Kind`.
 Kind classify(llvm::StringRef name);

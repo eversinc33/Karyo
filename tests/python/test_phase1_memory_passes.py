@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+import pytest
+
 from karyo import LiftedIR, passes
 
 _WIN64_HEADER = """\
@@ -437,4 +439,45 @@ halt:
     assert "store i64 444" not in ir.text
     assert "store i64 222" in ir.text
     assert "store i64 555" in ir.text
+
+
+def test_scalarize_allocas_escaped_cstack_default_vs_opt_in_and_param_validation():
+    """Default ScalarizeAllocas fails closed on call-escaped ptrtoint; opt-in assume_isolated_slots=True splits disjoint slots."""
+    spec = passes.ScalarizeAllocas(max_bytes=128, assume_isolated_slots=True)
+    assert spec.to_pipeline_token() == "scalarize_allocas<max_bytes=128;assume_isolated_slots=1>"
+
+    ir_text = """
+declare void @ext(i32)
+
+define i32 @x86_cstack_escaped_call(i32 %x) {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i32
+  %p200 = getelementptr inbounds i8, ptr %karyo_cstack, i32 512
+  store i32 %x, ptr %p200, align 4
+  call void @ext(i32 %base)
+  %v = load i32, ptr %p200, align 4
+  ret i32 %v
+}
+"""
+    # Default sound mode refuses to split when %base escapes to external call @ext.
+    ir_default = LiftedIR.from_ir(ir_text, arch="x86", entry_va=0x00401000)
+    ir_default.run_passes([passes.ScalarizeAllocas, passes.SROA, passes.DCE])
+    ok, err = ir_default.verify()
+    assert ok, err
+    assert "load i32, ptr %p200" in ir_default.text, ir_default.text
+
+    # Opt-in assume_isolated_slots=True splits %p200 into an unescaped slice so SROA promotes it.
+    ir_optin = LiftedIR.from_ir(ir_text, arch="x86", entry_va=0x00401000)
+    ir_optin.run_passes([passes.ScalarizeAllocas(assume_isolated_slots=True), passes.SROA, passes.DCE])
+    ok, err = ir_optin.verify()
+    assert ok, err
+    assert "load i32" not in ir_optin.text, ir_optin.text
+    assert "ret i32 %x" in ir_optin.text, ir_optin.text
+    assert "call void @ext(i32 %base)" in ir_optin.text, ir_optin.text
+
+    # Invalid parameter value must raise an error.
+    with pytest.raises((ValueError, RuntimeError)):
+        ir_optin.run_passes("scalarize_allocas<assume_isolated_slots=2>")
+
 

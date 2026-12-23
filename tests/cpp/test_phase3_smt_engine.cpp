@@ -5044,3 +5044,1042 @@ no:
     EXPECT_TRUE(karyo::SmtEngine::find_opaque_predicates(m_fl->module(), karyo::Arch::X86_64).empty());
   }
 }
+
+TEST(Phase3SmtTest, ParallelConcretePreFilterOpaquePredAndBranchCmpSoundness) {
+  // 1. 8-branch function exercising multi-threaded `find_opaque_predicates` (>= 4 branches),
+  //    guarded concrete pre-filtering (`reach && !ub`), tight path-guarded opaque predicates,
+  //    path-guarded UB refusal, and deterministic result ordering across repeated runs.
+  {
+    const char* ir = R"(
+define i32 @multi_branch_opaque(i32 noundef %x, i32 noundef %y, i32 noundef %z) {
+entry:
+  %g0 = icmp eq i32 %x, 324478056
+  br i1 %g0, label %tight_true, label %check_b1
+
+tight_true:
+  %tx = xor i32 %x, 324478056
+  %op_tight = icmp eq i32 %tx, 0
+  br i1 %op_tight, label %ret_1, label %ret_2
+
+check_b1:
+  %g1 = icmp eq i32 %y, 0
+  br i1 %g1, label %ub_guarded, label %check_b2
+
+ub_guarded:
+  %div0 = udiv i32 %x, %y
+  %ub_cmp = icmp eq i32 %div0, 0
+  br i1 %ub_cmp, label %ret_1, label %ret_2
+
+check_b2:
+  %xp1 = add i32 %x, 1
+  %prod = mul i32 %x, %xp1
+  %par = and i32 %prod, 1
+  %op_even = icmp eq i32 %par, 0
+  br i1 %op_even, label %check_b3, label %ret_2
+
+check_b3:
+  %low1 = and i32 %z, 1
+  %op_false = icmp eq i32 %low1, 2
+  br i1 %op_false, label %ret_2, label %check_b4
+
+check_b4:
+  %real0 = icmp ult i32 %x, %z
+  br i1 %real0, label %check_b5, label %ret_1
+
+check_b5:
+  %real1 = icmp ne i32 %y, %z
+  br i1 %real1, label %ret_1, label %ret_2
+
+ret_1:
+  ret i32 1
+ret_2:
+  ret i32 2
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    auto d1 = karyo::SmtEngine::find_opaque_predicates(mod->module(), karyo::Arch::X86_64, nullptr, 1500);
+    auto d2 = karyo::SmtEngine::find_opaque_predicates(mod->module(), karyo::Arch::X86_64, nullptr, 1500);
+    ASSERT_EQ(d1.size(), 3u);
+    ASSERT_EQ(d2.size(), d1.size());
+    for (size_t i = 0; i < d1.size(); ++i) {
+      EXPECT_EQ(d1[i].branch, d2[i].branch);
+      EXPECT_EQ(d1[i].always_true, d2[i].always_true);
+    }
+    EXPECT_EQ(d1[0].branch->getParent()->getName(), "tight_true");
+    EXPECT_TRUE(d1[0].always_true);
+    EXPECT_EQ(d1[1].branch->getParent()->getName(), "check_b2");
+    EXPECT_TRUE(d1[1].always_true);
+    EXPECT_EQ(d1[2].branch->getParent()->getName(), "check_b3");
+    EXPECT_FALSE(d1[2].always_true);
+  }
+
+  // 2. 6-branch obfuscated comparison function exercising multi-threaded `find_branch_comparisons`,
+  //    guarded concrete witness pre-filtering, threshold discovery (`ConstantInt::get` materialized
+  //    on the main thread), and deterministic ordering across repeated runs.
+  {
+    const char* ir = R"(
+define i32 @multi_branch_cmp(i32 noundef %a, i32 noundef %b, i32 noundef %c) {
+entry:
+  %d0 = sub i32 %a, %b
+  %o0 = or i32 %d0, 0
+  %z0 = xor i32 %o0, 0
+  %k0 = icmp eq i32 %z0, 0
+  br i1 %k0, label %b1, label %b2
+
+b1:
+  %x1 = xor i32 %a, 42
+  %y1 = add i32 %x1, 0
+  %k1 = icmp eq i32 %y1, 0
+  br i1 %k1, label %b2, label %b3
+
+b2:
+  %s2 = sub i32 %b, %c
+  %m2 = and i32 %s2, -1
+  %n2 = xor i32 %m2, 0
+  %k2 = icmp ne i32 %n2, 0
+  br i1 %k2, label %b3, label %b4
+
+b3:
+  %u3 = lshr i32 %a, 3
+  %v3 = add i32 %u3, 0
+  %k3 = icmp eq i32 %v3, 0
+  br i1 %k3, label %b4, label %b5
+
+b4:
+  %u4 = lshr i32 %b, 4
+  %v4 = or i32 %u4, 0
+  %k4 = icmp ne i32 %v4, 0
+  br i1 %k4, label %b5, label %ret0
+
+b5:
+  %d5 = xor i32 %c, 77
+  %m5 = and i32 %d5, -1
+  %k5 = icmp ne i32 %m5, 0
+  br i1 %k5, label %ret1, label %ret0
+
+ret0:
+  ret i32 0
+ret1:
+  ret i32 1
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    auto c1 = karyo::SmtEngine::find_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 1500);
+    auto c2 = karyo::SmtEngine::find_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 1500);
+    ASSERT_GE(c1.size(), 5u);
+    ASSERT_EQ(c2.size(), c1.size());
+    for (size_t i = 0; i < c1.size(); ++i) {
+      EXPECT_EQ(c1[i].branch, c2[i].branch);
+      EXPECT_EQ(c1[i].predicate, c2[i].predicate);
+      EXPECT_EQ(c1[i].lhs, c2[i].lhs);
+      EXPECT_EQ(c1[i].rhs, c2[i].rhs);
+      EXPECT_EQ(c1[i].bits, c2[i].bits);
+    }
+
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    ASSERT_NE(orig, nullptr);
+    EXPECT_GE(karyo::passes::recover_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 1500), 5u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, *mod);
+    EXPECT_TRUE(eq.equivalent) << eq.reason;
+  }
+}
+
+TEST(Phase3SmtTest, VerifyEquivRejectsReachableIndirectJumpAndPreservesEnumeration) {
+  auto make_mod = [](const char* ir) {
+    auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_NE(m, nullptr) << ir;
+    return m;
+  };
+  karyo::EquivOptions no_fuzz;
+  no_fuzz.fuzz_rounds = 0;
+
+  // 1. One-sided reachable `@karyo.jump_indirect` with placeholder `ret 0` vs `ret 0` -> Unknown.
+  {
+    auto mod_ind = make_mod(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define i32 @f(i64 %t) {
+entry:
+  call void @karyo.jump_indirect(i64 %t, i64 5368713232)
+  ret i32 0
+}
+)");
+    auto mod_ret0 = make_mod(R"(
+define i32 @f(i64 %t) {
+entry:
+  ret i32 0
+}
+)");
+    auto r_def = karyo::SmtEngine::verify_equiv(*mod_ind, *mod_ret0);
+    EXPECT_FALSE(r_def.equivalent) << r_def.reason;
+    EXPECT_EQ(r_def.status, karyo::EquivStatus::Unknown) << r_def.reason;
+
+    auto r_smt = karyo::SmtEngine::verify_equiv(*mod_ind, *mod_ret0, no_fuzz);
+    EXPECT_FALSE(r_smt.equivalent) << r_smt.reason;
+    EXPECT_EQ(r_smt.status, karyo::EquivStatus::Unknown) << r_smt.reason;
+
+    // 2. Two-sided reachable `@karyo.jump_indirect` with diverging targets -> Unknown.
+    auto mod_ind2 = make_mod(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define i32 @f(i64 %t) {
+entry:
+  %t2 = add i64 %t, 16
+  call void @karyo.jump_indirect(i64 %t2, i64 5368713232)
+  ret i32 0
+}
+)");
+    auto r2_def = karyo::SmtEngine::verify_equiv(*mod_ind, *mod_ind2);
+    EXPECT_FALSE(r2_def.equivalent) << r2_def.reason;
+    EXPECT_EQ(r2_def.status, karyo::EquivStatus::Unknown) << r2_def.reason;
+
+    auto r2_smt = karyo::SmtEngine::verify_equiv(*mod_ind, *mod_ind2, no_fuzz);
+    EXPECT_FALSE(r2_smt.equivalent) << r2_smt.reason;
+    EXPECT_EQ(r2_smt.status, karyo::EquivStatus::Unknown) << r2_smt.reason;
+  }
+
+  // 3. Rare-branch reachable `@karyo.jump_indirect` (missed by random fuzzing) -> Unknown.
+  {
+    auto mod_rare = make_mod(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define i32 @f(i64 %x, i64 %t) {
+entry:
+  %hit = icmp eq i64 %x, -2401053088876216320
+  br i1 %hit, label %ind, label %done
+ind:
+  call void @karyo.jump_indirect(i64 %t, i64 5368713232)
+  ret i32 0
+done:
+  ret i32 0
+}
+)");
+    auto mod_ret0 = make_mod(R"(
+define i32 @f(i64 %x, i64 %t) {
+entry:
+  ret i32 0
+}
+)");
+    auto r_def = karyo::SmtEngine::verify_equiv(*mod_rare, *mod_ret0);
+    EXPECT_FALSE(r_def.equivalent) << r_def.reason;
+    EXPECT_EQ(r_def.status, karyo::EquivStatus::Unknown) << r_def.reason;
+
+    auto r_smt = karyo::SmtEngine::verify_equiv(*mod_rare, *mod_ret0, no_fuzz);
+    EXPECT_FALSE(r_smt.equivalent) << r_smt.reason;
+    EXPECT_EQ(r_smt.status, karyo::EquivStatus::Unknown) << r_smt.reason;
+  }
+
+  // 4. Unreachable `@karyo.jump_indirect` under unsatisfiable branch still proves Proven.
+  {
+    auto mod_dead = make_mod(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define i32 @f(i64 %x, i64 %t) {
+entry:
+  %dead = icmp ne i64 %x, %x
+  br i1 %dead, label %ind, label %done
+ind:
+  call void @karyo.jump_indirect(i64 %t, i64 5368713232)
+  ret i32 0
+done:
+  ret i32 0
+}
+)");
+    auto mod_ret0 = make_mod(R"(
+define i32 @f(i64 %x, i64 %t) {
+entry:
+  ret i32 0
+}
+)");
+    auto r_def = karyo::SmtEngine::verify_equiv(*mod_dead, *mod_ret0);
+    EXPECT_TRUE(r_def.equivalent) << r_def.reason;
+    EXPECT_EQ(r_def.status, karyo::EquivStatus::Proven) << r_def.reason;
+
+    auto r_smt = karyo::SmtEngine::verify_equiv(*mod_dead, *mod_ret0, no_fuzz);
+    EXPECT_TRUE(r_smt.equivalent) << r_smt.reason;
+    EXPECT_EQ(r_smt.status, karyo::EquivStatus::Proven) << r_smt.reason;
+  }
+
+  // 5. `enumerate_indirect_targets` through `SmtTranslator` (stack store-load + trailing `unreachable`)
+  //    terminates the block at `@karyo.jump_indirect` without triggering UB and enumerates all targets.
+  {
+    auto mod_enum = make_mod(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define void @f(i1 %c) {
+bb_140001000:
+  %slot = alloca i64, align 8
+  %t = select i1 %c, i64 5368713264, i64 5368713280
+  store i64 %t, ptr %slot, align 8
+  %loaded = load i64, ptr %slot, align 8
+  call void @karyo.jump_indirect(i64 %loaded, i64 5368713232)
+  unreachable
+}
+)");
+    auto sets = karyo::SmtEngine::enumerate_indirect_targets(*mod_enum);
+    ASSERT_EQ(sets.size(), 1u);
+    EXPECT_TRUE(sets[0].complete);
+    EXPECT_EQ(sets[0].targets, (std::vector<karyo::VA>{0x140001030ULL, 0x140001040ULL}));
+  }
+}
+
+TEST(Phase3SmtTest, VerifyEquivAllocatesDistinctSlotsForNonEntryAndLoopAllocas) {
+  auto make_mod = [](const char* ir) {
+    auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_NE(m, nullptr) << ir;
+    return m;
+  };
+  karyo::EquivOptions no_fuzz;
+  no_fuzz.fuzz_rounds = 0;
+
+  // 1. Loop `alloca` storing iteration index (0 then 1) and reading prior iteration's slot:
+  //    must NOT alias across iterations (must refute `ret 1` and prove `ret 0`).
+  {
+    auto mod_loop = make_mod(R"(
+define i32 @f() {
+entry:
+  %init = alloca i32, align 4
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inc, %cont ]
+  %prev = phi ptr [ %init, %entry ], [ %cur, %cont ]
+  %cur = alloca i32, align 4
+  store i32 %i, ptr %cur, align 4
+  %done_c = icmp eq i32 %i, 1
+  br i1 %done_c, label %done, label %cont
+cont:
+  %inc = add i32 %i, 1
+  br label %loop
+done:
+  %v = load i32, ptr %prev, align 4
+  ret i32 %v
+}
+)");
+    auto mod_one = make_mod(R"(
+define i32 @f() {
+entry:
+  ret i32 1
+}
+)");
+    auto mod_zero = make_mod(R"(
+define i32 @f() {
+entry:
+  ret i32 0
+}
+)");
+    auto r1_def = karyo::SmtEngine::verify_equiv(*mod_loop, *mod_one);
+    EXPECT_FALSE(r1_def.equivalent) << r1_def.reason;
+    EXPECT_EQ(r1_def.status, karyo::EquivStatus::CounterexampleFound) << r1_def.reason;
+
+    auto r1_smt = karyo::SmtEngine::verify_equiv(*mod_loop, *mod_one, no_fuzz);
+    EXPECT_FALSE(r1_smt.equivalent) << r1_smt.reason;
+    EXPECT_EQ(r1_smt.status, karyo::EquivStatus::CounterexampleFound) << r1_smt.reason;
+
+    auto r0_def = karyo::SmtEngine::verify_equiv(*mod_loop, *mod_zero);
+    EXPECT_TRUE(r0_def.equivalent) << r0_def.reason;
+    EXPECT_EQ(r0_def.status, karyo::EquivStatus::Proven) << r0_def.reason;
+
+    auto r0_smt = karyo::SmtEngine::verify_equiv(*mod_loop, *mod_zero, no_fuzz);
+    EXPECT_TRUE(r0_smt.equivalent) << r0_smt.reason;
+    EXPECT_EQ(r0_smt.status, karyo::EquivStatus::Proven) << r0_smt.reason;
+  }
+
+  // 2. Loop `alloca` pointer distinctness (`icmp ne ptr %prev, %cur` is always true, never false).
+  {
+    auto mod_neq = make_mod(R"(
+define i1 @f() {
+entry:
+  %init = alloca i32, align 4
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inc, %cont ]
+  %prev = phi ptr [ %init, %entry ], [ %cur, %cont ]
+  %cur = alloca i32, align 4
+  %done_c = icmp eq i32 %i, 1
+  br i1 %done_c, label %done, label %cont
+cont:
+  %inc = add i32 %i, 1
+  br label %loop
+done:
+  %neq = icmp ne ptr %prev, %cur
+  ret i1 %neq
+}
+)");
+    auto mod_false = make_mod("define i1 @f() {\nentry:\n  ret i1 false\n}\n");
+    auto mod_true = make_mod("define i1 @f() {\nentry:\n  ret i1 true\n}\n");
+
+    auto rf_def = karyo::SmtEngine::verify_equiv(*mod_neq, *mod_false);
+    EXPECT_FALSE(rf_def.equivalent) << rf_def.reason;
+    EXPECT_EQ(rf_def.status, karyo::EquivStatus::CounterexampleFound) << rf_def.reason;
+
+    auto rf_smt = karyo::SmtEngine::verify_equiv(*mod_neq, *mod_false, no_fuzz);
+    EXPECT_FALSE(rf_smt.equivalent) << rf_smt.reason;
+    EXPECT_EQ(rf_smt.status, karyo::EquivStatus::CounterexampleFound) << rf_smt.reason;
+
+    auto rt_def = karyo::SmtEngine::verify_equiv(*mod_neq, *mod_true);
+    EXPECT_TRUE(rt_def.equivalent) << rt_def.reason;
+    EXPECT_EQ(rt_def.status, karyo::EquivStatus::Proven) << rt_def.reason;
+
+    auto rt_smt = karyo::SmtEngine::verify_equiv(*mod_neq, *mod_true, no_fuzz);
+    EXPECT_TRUE(rt_smt.equivalent) << rt_smt.reason;
+    EXPECT_EQ(rt_smt.status, karyo::EquivStatus::Proven) << rt_smt.reason;
+  }
+
+  // 3. Non-entry dynamic array `alloca` fails closed with Unknown.
+  {
+    auto mod_dyn = make_mod(R"(
+define i32 @f(i64 %n) {
+entry:
+  br label %dyn
+dyn:
+  %buf = alloca i8, i64 %n, align 1
+  ret i32 0
+}
+)");
+    auto mod_zero = make_mod(R"(
+define i32 @f(i64 %n) {
+entry:
+  ret i32 0
+}
+)");
+    auto rd_def = karyo::SmtEngine::verify_equiv(*mod_dyn, *mod_zero);
+    EXPECT_FALSE(rd_def.equivalent) << rd_def.reason;
+    EXPECT_EQ(rd_def.status, karyo::EquivStatus::Unknown) << rd_def.reason;
+
+    auto rd_smt = karyo::SmtEngine::verify_equiv(*mod_dyn, *mod_zero, no_fuzz);
+    EXPECT_FALSE(rd_smt.equivalent) << rd_smt.reason;
+    EXPECT_EQ(rd_smt.status, karyo::EquivStatus::Unknown) << rd_smt.reason;
+  }
+
+  // 4. Single-execution non-entry `alloca` with caller `addrspace(0)` pointer argument:
+  //    dynamic slot stays disjoint from caller memory and proves Proven.
+  {
+    auto mod_nonentry = make_mod(R"(
+define i32 @f(ptr %p, i1 %c) {
+entry:
+  br i1 %c, label %then, label %done
+then:
+  %tmp = alloca i32, align 4
+  store i32 77, ptr %tmp, align 4
+  br label %done
+done:
+  %v = load i32, ptr %p, align 4
+  ret i32 %v
+}
+)");
+    auto mod_clean = make_mod(R"(
+define i32 @f(ptr %p, i1 %c) {
+entry:
+  %v = load i32, ptr %p, align 4
+  ret i32 %v
+}
+)");
+    auto rc_def = karyo::SmtEngine::verify_equiv(*mod_nonentry, *mod_clean);
+    EXPECT_TRUE(rc_def.equivalent) << rc_def.reason;
+    EXPECT_EQ(rc_def.status, karyo::EquivStatus::Proven) << rc_def.reason;
+
+    auto rc_smt = karyo::SmtEngine::verify_equiv(*mod_nonentry, *mod_clean, no_fuzz);
+    EXPECT_TRUE(rc_smt.equivalent) << rc_smt.reason;
+    EXPECT_EQ(rc_smt.status, karyo::EquivStatus::Proven) << rc_smt.reason;
+  }
+}
+
+TEST(Phase3SmtTest, ProvePureReturnConstantRejectsMultiUseUnfrozenUndef) {
+  auto prove = [](const char* ir, uint64_t candidate) -> bool {
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_NE(mod, nullptr) << ir;
+    if (!mod) return false;
+    const llvm::Function* fn = mod->module().getFunction("f");
+    EXPECT_NE(fn, nullptr);
+    if (!fn) return false;
+    return karyo::SmtEngine::prove_pure_return_constant(mod->module(), *fn, candidate, {}, /*timeout_ms=*/500);
+  };
+
+  // 1. Direct repeated use of unfrozen `undef`-derived SSA value must NOT prove 0.
+  EXPECT_FALSE(prove(R"(
+define i64 @f(i64 %x) {
+entry:
+  %a = xor i64 %x, undef
+  %b = xor i64 %a, %a
+  ret i64 %b
+}
+)",
+                     0));
+
+  // 2. Transitive unfrozen `undef` taint read twice must NOT prove 0.
+  EXPECT_FALSE(prove(R"(
+define i64 @f(i64 %x) {
+entry:
+  %a = xor i64 %x, undef
+  %b = add i64 %a, 7
+  %c = sub i64 %b, %b
+  ret i64 %c
+}
+)",
+                     0));
+
+  // 3. Two distinct freezes of the same unfrozen `undef`-derived value must NOT prove 0.
+  EXPECT_FALSE(prove(R"(
+define i64 @f(i64 %x) {
+entry:
+  %a = xor i64 %x, undef
+  %f1 = freeze i64 %a
+  %f2 = freeze i64 %a
+  %b = xor i64 %f1, %f2
+  ret i64 %b
+}
+)",
+                     0));
+
+  // 4. Positive control: single `freeze` reused twice IS always 0.
+  EXPECT_TRUE(prove(R"(
+define i64 @f(i64 %x) {
+entry:
+  %a = xor i64 %x, undef
+  %f = freeze i64 %a
+  %b = xor i64 %f, %f
+  ret i64 %b
+}
+)",
+                    0));
+
+  // 5. Positive control: single use of `undef`-derived value masked by 0 IS always 0.
+  EXPECT_TRUE(prove(R"(
+define i64 @f(i64 %x) {
+entry:
+  %a = xor i64 %x, undef
+  %b = and i64 %a, 0
+  ret i64 %b
+}
+)",
+                    0));
+}
+
+TEST(Phase3SmtTest, VerifyEquivFlagsUndefConditionAndPointerAsUB) {
+  auto make_mod = [](const char* ir) {
+    auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_NE(m, nullptr) << ir;
+    return m;
+  };
+  karyo::EquivOptions no_fuzz;
+  no_fuzz.fuzz_rounds = 0;
+
+  auto mod_zero64 = make_mod("define i64 @f(i1 %c) {\nentry:\n  ret i64 0\n}\n");
+  auto mod_zero32 = make_mod("define i32 @f() {\nentry:\n  ret i32 0\n}\n");
+
+  // 1. `br i1 undef` with identical arm returns is immediate UB -> Unknown (not Proven).
+  {
+    auto mod_br = make_mod(R"(
+define i64 @f(i1 %c) {
+entry:
+  br i1 undef, label %a, label %b
+a:
+  ret i64 0
+b:
+  ret i64 0
+}
+)");
+    auto r_def = karyo::SmtEngine::verify_equiv(*mod_br, *mod_zero64);
+    EXPECT_FALSE(r_def.equivalent) << r_def.reason;
+    EXPECT_EQ(r_def.status, karyo::EquivStatus::Unknown) << r_def.reason;
+
+    auto r_smt = karyo::SmtEngine::verify_equiv(*mod_br, *mod_zero64, no_fuzz);
+    EXPECT_FALSE(r_smt.equivalent) << r_smt.reason;
+    EXPECT_EQ(r_smt.status, karyo::EquivStatus::Unknown) << r_smt.reason;
+  }
+
+  // 2. `br` on unfrozen `undef`-derived SSA value -> Unknown.
+  {
+    auto mod_br_derived = make_mod(R"(
+define i64 @f(i1 %c) {
+entry:
+  %u = xor i1 %c, undef
+  br i1 %u, label %a, label %b
+a:
+  ret i64 0
+b:
+  ret i64 0
+}
+)");
+    auto r_def = karyo::SmtEngine::verify_equiv(*mod_br_derived, *mod_zero64);
+    EXPECT_FALSE(r_def.equivalent) << r_def.reason;
+    EXPECT_EQ(r_def.status, karyo::EquivStatus::Unknown) << r_def.reason;
+
+    auto r_smt = karyo::SmtEngine::verify_equiv(*mod_br_derived, *mod_zero64, no_fuzz);
+    EXPECT_FALSE(r_smt.equivalent) << r_smt.reason;
+    EXPECT_EQ(r_smt.status, karyo::EquivStatus::Unknown) << r_smt.reason;
+  }
+
+  // 3. `switch i32 undef` with identical arm returns is immediate UB -> Unknown.
+  {
+    auto mod_sw = make_mod(R"(
+define i64 @f(i1 %c) {
+entry:
+  switch i32 undef, label %dflt [
+    i32 0, label %c0
+    i32 1, label %c1
+  ]
+c0:
+  ret i64 0
+c1:
+  ret i64 0
+dflt:
+  ret i64 0
+}
+)");
+    auto r_def = karyo::SmtEngine::verify_equiv(*mod_sw, *mod_zero64);
+    EXPECT_FALSE(r_def.equivalent) << r_def.reason;
+    EXPECT_EQ(r_def.status, karyo::EquivStatus::Unknown) << r_def.reason;
+
+    auto r_smt = karyo::SmtEngine::verify_equiv(*mod_sw, *mod_zero64, no_fuzz);
+    EXPECT_FALSE(r_smt.equivalent) << r_smt.reason;
+    EXPECT_EQ(r_smt.status, karyo::EquivStatus::Unknown) << r_smt.reason;
+  }
+
+  // 4. Positive controls: `br` / `switch` on `freeze` of `undef` with identical arm returns -> Proven.
+  {
+    auto mod_br_frozen = make_mod(R"(
+define i64 @f(i1 %c) {
+entry:
+  %fc = freeze i1 undef
+  br i1 %fc, label %a, label %b
+a:
+  ret i64 0
+b:
+  ret i64 0
+}
+)");
+    auto mod_sw_frozen = make_mod(R"(
+define i64 @f(i1 %c) {
+entry:
+  %fv = freeze i32 undef
+  switch i32 %fv, label %dflt [
+    i32 0, label %c0
+  ]
+c0:
+  ret i64 0
+dflt:
+  ret i64 0
+}
+)");
+    auto rb_def = karyo::SmtEngine::verify_equiv(*mod_br_frozen, *mod_zero64);
+    EXPECT_TRUE(rb_def.equivalent) << rb_def.reason;
+    EXPECT_EQ(rb_def.status, karyo::EquivStatus::Proven) << rb_def.reason;
+
+    auto rb_smt = karyo::SmtEngine::verify_equiv(*mod_br_frozen, *mod_zero64, no_fuzz);
+    EXPECT_TRUE(rb_smt.equivalent) << rb_smt.reason;
+    EXPECT_EQ(rb_smt.status, karyo::EquivStatus::Proven) << rb_smt.reason;
+
+    auto rs_def = karyo::SmtEngine::verify_equiv(*mod_sw_frozen, *mod_zero64);
+    EXPECT_TRUE(rs_def.equivalent) << rs_def.reason;
+    EXPECT_EQ(rs_def.status, karyo::EquivStatus::Proven) << rs_def.reason;
+
+    auto rs_smt = karyo::SmtEngine::verify_equiv(*mod_sw_frozen, *mod_zero64, no_fuzz);
+    EXPECT_TRUE(rs_smt.equivalent) << rs_smt.reason;
+    EXPECT_EQ(rs_smt.status, karyo::EquivStatus::Proven) << rs_smt.reason;
+  }
+
+  // 5. Dead `br i1 undef` under unsatisfiable guard still proves Proven.
+  {
+    auto mod_dead_br = make_mod(R"(
+define i64 @f(i1 %c) {
+entry:
+  %dead = icmp ne i1 %c, %c
+  br i1 %dead, label %ub_bb, label %done
+ub_bb:
+  br i1 undef, label %a, label %b
+a:
+  ret i64 0
+b:
+  ret i64 0
+done:
+  ret i64 0
+}
+)");
+    auto r_def = karyo::SmtEngine::verify_equiv(*mod_dead_br, *mod_zero64);
+    EXPECT_TRUE(r_def.equivalent) << r_def.reason;
+    EXPECT_EQ(r_def.status, karyo::EquivStatus::Proven) << r_def.reason;
+
+    auto r_smt = karyo::SmtEngine::verify_equiv(*mod_dead_br, *mod_zero64, no_fuzz);
+    EXPECT_TRUE(r_smt.equivalent) << r_smt.reason;
+    EXPECT_EQ(r_smt.status, karyo::EquivStatus::Proven) << r_smt.reason;
+  }
+
+  // 6. Sibling UB: `load` / `store` / `memcpy` / `memset` on `undef` pointer or length -> Unknown.
+  {
+    auto mod_load_undef = make_mod(R"(
+define i32 @f() {
+entry:
+  %dead = load i32, ptr undef, align 4
+  ret i32 0
+}
+)");
+    auto mod_store_undef = make_mod(R"(
+define i32 @f() {
+entry:
+  store i32 0, ptr undef, align 4
+  ret i32 0
+}
+)");
+    auto mod_memcpy_undef = make_mod(R"(
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+
+define i32 @f() {
+entry:
+  %dst = alloca i32, align 4
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr undef, i64 4, i1 false)
+  ret i32 0
+}
+)");
+    auto mod_memset_undef_len = make_mod(R"(
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+
+define i32 @f() {
+entry:
+  %dst = alloca i32, align 4
+  call void @llvm.memset.p0.i64(ptr %dst, i8 0, i64 undef, i1 false)
+  ret i32 0
+}
+)");
+    for (const auto* ub_mod :
+         {mod_load_undef.get(), mod_store_undef.get(), mod_memcpy_undef.get(), mod_memset_undef_len.get()}) {
+      auto r_def = karyo::SmtEngine::verify_equiv(*ub_mod, *mod_zero32);
+      EXPECT_FALSE(r_def.equivalent) << r_def.reason;
+      EXPECT_EQ(r_def.status, karyo::EquivStatus::Unknown) << r_def.reason;
+
+      auto r_smt = karyo::SmtEngine::verify_equiv(*ub_mod, *mod_zero32, no_fuzz);
+      EXPECT_FALSE(r_smt.equivalent) << r_smt.reason;
+      EXPECT_EQ(r_smt.status, karyo::EquivStatus::Unknown) << r_smt.reason;
+    }
+  }
+}
+
+TEST(Phase3SmtTest, BranchComparisonsTwoBoundaryRangesCompoundStandInsAndNonBranchI1) {
+  auto verify_recover = [](const char* ir, uint32_t expected_rewrites) -> std::string {
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_NE(orig, nullptr);
+    EXPECT_NE(opt, nullptr);
+    if (!orig || !opt) return {};
+    const uint32_t rw = karyo::passes::recover_branch_comparisons(opt->module(), karyo::Arch::X86_64, nullptr, 1500);
+    EXPECT_EQ(rw, expected_rewrites) << opt->to_ir_string();
+    EXPECT_EQ(karyo::passes::recover_branch_comparisons(opt->module(), karyo::Arch::X86_64, nullptr, 1500), 0u)
+        << opt->to_ir_string();
+    std::string err;
+    EXPECT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    karyo::EquivOptions opts;
+    opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\nOPT:\n" << opt->to_ir_string();
+    return opt->to_ir_string();
+  };
+
+  // 1. 2-boundary modular range checks: inclusion `(a - 48) ult 10`, complement `(a - 48) uge 10`,
+  //    wrap-around `[0xF0, 0x10)` on `i8`, and wrap-around `[0xFFFFFFF0, 0x10)` on `i32`.
+  {
+    const char* ir_range = R"(
+define i32 @range_digit_incl(i32 noundef %a) {
+entry:
+  %ge = icmp uge i32 %a, 48
+  %le = icmp ule i32 %a, 57
+  %cond = and i1 %ge, %le
+  br i1 %cond, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    std::string out = verify_recover(ir_range, 1u);
+    EXPECT_NE(out.find("add i32 %a, -48"), std::string::npos) << out;
+    EXPECT_NE(out.find("icmp ult i32"), std::string::npos) << out;
+    EXPECT_NE(out.find(", 10"), std::string::npos) << out;
+  }
+
+  {
+    const char* ir_comp = R"(
+define i32 @range_digit_excl(i64 noundef %a) {
+entry:
+  %lt = icmp ult i64 %a, 48
+  %gt = icmp ugt i64 %a, 57
+  %cond = or i1 %lt, %gt
+  br i1 %cond, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    std::string out = verify_recover(ir_comp, 1u);
+    EXPECT_NE(out.find("add i64 %a, -48"), std::string::npos) << out;
+    EXPECT_NE(out.find("icmp uge i64"), std::string::npos) << out;
+    EXPECT_NE(out.find(", 10"), std::string::npos) << out;
+  }
+
+  {
+    const char* ir_wrap8 = R"(
+define i32 @range_wrap_i8(i8 noundef %a) {
+entry:
+  %hi = icmp uge i8 %a, -16
+  %lo = icmp ult i8 %a, 16
+  %cond = or i1 %hi, %lo
+  br i1 %cond, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    std::string out = verify_recover(ir_wrap8, 1u);
+    EXPECT_NE(out.find("add i8 %a, 16"), std::string::npos) << out;
+    EXPECT_NE(out.find("icmp ult i8"), std::string::npos) << out;
+    EXPECT_NE(out.find(", 32"), std::string::npos) << out;
+  }
+
+  {
+    const char* ir_wrap32 = R"(
+define i32 @range_wrap_i32(i32 noundef %a) {
+entry:
+  %hi = icmp uge i32 %a, -16
+  %lo = icmp ult i32 %a, 16
+  %cond = or i1 %hi, %lo
+  br i1 %cond, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    std::string out = verify_recover(ir_wrap32, 1u);
+    EXPECT_NE(out.find("add i32 %a, 16"), std::string::npos) << out;
+    EXPECT_NE(out.find("icmp ult i32"), std::string::npos) << out;
+    EXPECT_NE(out.find(", 32"), std::string::npos) << out;
+  }
+
+  // 2. Compound stand-in `sub i64 %ptr, %str` limb-split threshold (`< 256`) and 2-boundary range
+  //    check (`[10, 50)`), proving both simplify and reach idempotent fixpoint.
+  {
+    const char* ir_compound_thr = R"(
+define i32 @compound_sub_limb_threshold(i64 noundef %ptr, i64 noundef %str) {
+entry:
+  %d = sub i64 %ptr, %str
+  %lo = trunc i64 %d to i32
+  %hi = lshr i64 %d, 32
+  %hi32 = trunc i64 %hi to i32
+  %hi_z = icmp eq i32 %hi32, 0
+  %lo_lt = icmp ult i32 %lo, 256
+  %cond = and i1 %hi_z, %lo_lt
+  br i1 %cond, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    std::string out = verify_recover(ir_compound_thr, 1u);
+    EXPECT_NE(out.find("icmp ult i64 %d, 256"), std::string::npos) << out;
+    EXPECT_EQ(out.find("lshr"), std::string::npos) << out;
+  }
+
+  {
+    const char* ir_compound_range = R"(
+define i32 @compound_sub_limb_range(i64 noundef %ptr, i64 noundef %str) {
+entry:
+  %d = sub i64 %ptr, %str
+  %lo = trunc i64 %d to i32
+  %hi = lshr i64 %d, 32
+  %hi32 = trunc i64 %hi to i32
+  %hi_z = icmp eq i32 %hi32, 0
+  %lo_ge = icmp uge i32 %lo, 10
+  %lo_lt = icmp ult i32 %lo, 50
+  %in_lo = and i1 %lo_ge, %lo_lt
+  %cond = and i1 %hi_z, %in_lo
+  br i1 %cond, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    std::string out = verify_recover(ir_compound_range, 1u);
+    EXPECT_NE(out.find("add i64 %d, -10"), std::string::npos) << out;
+    EXPECT_NE(out.find("icmp ult i64"), std::string::npos) << out;
+    EXPECT_NE(out.find(", 40"), std::string::npos) << out;
+    EXPECT_EQ(out.find("lshr"), std::string::npos) << out;
+  }
+
+  // 3. Non-branch `i1` predicate recovery feeding `select`, `zext`, `sext`, `ret`, and a
+  //    non-branch acyclic merge `PHINode` (verifying `branch == nullptr && target_cond != nullptr`).
+  {
+    const char* ir_non_branch = R"(
+define i32 @non_branch_select_zext_sext(i32 noundef %a, i32 noundef %b) {
+entry:
+  %d1 = sub i32 %a, %b
+  %ab = xor i32 %a, %b
+  %da = xor i32 %d1, %a
+  %ov = and i32 %ab, %da
+  %sfo = xor i32 %d1, %ov
+  %c_sel = icmp slt i32 %sfo, 0
+  %s = select i1 %c_sel, i32 100, i32 200
+
+  %ge = icmp uge i32 %a, 48
+  %le = icmp ule i32 %a, 57
+  %both = and i1 %ge, %le
+  %c_zext = xor i1 %both, false
+  %z = zext i1 %c_zext to i32
+
+  %lt2 = icmp ult i32 %b, 10
+  %gt2 = icmp ugt i32 %b, 20
+  %out2 = or i1 %lt2, %gt2
+  %c_sext = xor i1 %out2, false
+  %sx = sext i1 %c_sext to i32
+
+  %t1 = add i32 %s, %z
+  %t2 = add i32 %t1, %sx
+  ret i32 %t2
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir_non_branch, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    auto found = karyo::SmtEngine::find_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 1500);
+    ASSERT_EQ(found.size(), 3u);
+    for (const auto& fc : found) {
+      EXPECT_EQ(fc.branch, nullptr);
+      EXPECT_NE(fc.target_cond, nullptr);
+    }
+
+    std::string out = verify_recover(ir_non_branch, 3u);
+    EXPECT_NE(out.find("icmp slt i32 %a, %b"), std::string::npos) << out;
+    EXPECT_NE(out.find("add i32 %a, -48"), std::string::npos) << out;
+    EXPECT_NE(out.find("add i32 %b, -10"), std::string::npos) << out;
+  }
+
+  {
+    const char* ir_non_branch_ret_and_phi = R"(
+define i1 @non_branch_ret_i1(i32 noundef %a, i32 noundef %b) {
+entry:
+  %d = sub i32 %a, %b
+  %nd = sub i32 0, %d
+  %o = or i32 %d, %nd
+  %sh = lshr i32 %o, 31
+  %c = icmp eq i32 %sh, 0
+  ret i1 %c
+}
+)";
+    std::string out = verify_recover(ir_non_branch_ret_and_phi, 1u);
+    EXPECT_NE(out.find("icmp eq i32 %a, %b"), std::string::npos) << out;
+  }
+
+  {
+    const char* ir_non_branch_phi = R"(
+define i32 @non_branch_diamond_phi(i64 noundef %a, i64 noundef %b) {
+entry:
+  %lt = icmp ult i64 %a, %b
+  br i1 %lt, label %merge, label %rhs
+rhs:
+  %eq = icmp eq i64 %a, %b
+  br label %merge
+merge:
+  %p = phi i1 [ true, %entry ], [ %eq, %rhs ]
+  %r = zext i1 %p to i32
+  ret i32 %r
+}
+)";
+    std::string out = verify_recover(ir_non_branch_phi, 1u);
+    EXPECT_NE(out.find("icmp ule i64 %a, %b"), std::string::npos) << out;
+    EXPECT_EQ(out.find("phi i1"), std::string::npos) << out;
+  }
+
+  // 4. Adversarial negatives:
+  //    - 3+/4-transition non-range predicates (`a == 10 || a == 20`, `(a & 1) == 0`) MUST NOT fold.
+  //    - Non-branch `i1` inside `collect_freeze_cone(F)` MUST NOT fold.
+  //    - Non-branch `i1` with reachable `add nsw` UB/poison in its cone MUST NOT fold.
+  //    - Trivial `<= 3`-inst non-branch `i1` MUST NOT fold.
+  //    - Already-simplified 2-inst range check over compound `sub` MUST NOT rewrite.
+  const std::vector<std::pair<std::string, std::string>> neg_cases = {
+      {"four_transition_non_range", R"(
+define i32 @four_transitions(i32 noundef %a) {
+entry:
+  %c1 = icmp eq i32 %a, 10
+  %c2 = icmp eq i32 %a, 20
+  %cond = or i1 %c1, %c2
+  br i1 %cond, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)"},
+      {"parity_many_transitions", R"(
+define i32 @parity_check(i32 noundef %a) {
+entry:
+  %m = and i32 %a, 1
+  %z = xor i32 %m, 0
+  %cond = icmp eq i32 %z, 0
+  br i1 %cond, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)"},
+      {"non_branch_in_freeze_cone", R"(
+define i32 @non_branch_frozen(i32 noundef %a, i32 noundef %b) {
+entry:
+  %d = sub i32 %a, %b
+  %nd = sub i32 0, %d
+  %o = or i32 %d, %nd
+  %sh = lshr i32 %o, 31
+  %c = icmp eq i32 %sh, 0
+  %z = zext i1 %c to i32
+  %fr = freeze i32 %z
+  ret i32 %fr
+}
+)"},
+      {"non_branch_nsw_ub", R"(
+define i32 @non_branch_nsw(i32 noundef %a, i32 noundef %b) {
+entry:
+  %d = sub nsw i32 %a, %b
+  %nd = sub i32 0, %d
+  %o = or i32 %d, %nd
+  %sh = lshr i32 %o, 31
+  %c = icmp eq i32 %sh, 0
+  %z = zext i1 %c to i32
+  ret i32 %z
+}
+)"},
+      {"non_branch_trivial_3inst", R"(
+define i32 @non_branch_small(i32 noundef %a) {
+entry:
+  %ge = icmp uge i32 %a, 48
+  %le = icmp ule i32 %a, 57
+  %c = and i1 %ge, %le
+  %z = zext i1 %c to i32
+  ret i32 %z
+}
+)"},
+      {"already_simplified_compound_range", R"(
+define i32 @already_range(i64 noundef %ptr, i64 noundef %str) {
+entry:
+  %d = sub i64 %ptr, %str
+  %sh = add i64 %d, -10
+  %c = icmp ult i64 %sh, 40
+  br i1 %c, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)"},
+  };
+  for (const auto& [name, ir] : neg_cases) {
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr) << name;
+    auto found = karyo::SmtEngine::find_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 1000);
+    EXPECT_EQ(found.size(), 0u) << name;
+  }
+}

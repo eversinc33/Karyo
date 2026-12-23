@@ -342,6 +342,35 @@ def test_karyo_allow_ratchet_and_cmake_dag_check_tree(tmp_path: Path) -> None:
     assert "karyo_smt must not link higher-layer target karyo_passes" in res2.stderr
 
 
+def test_file_loc_ratchet_check_tree(tmp_path: Path) -> None:
+    repo_cpp = _repo(tmp_path / "cpp_over")
+    (repo_cpp / "src" / "big.cpp").write_text("// line\n" * 2001)
+    res_cpp = _check(repo_cpp, "check-tree", str(repo_cpp))
+    assert res_cpp.returncode == 1
+    assert "src/big.cpp: line count 2001 exceeds LOC ratchet 2000" in res_cpp.stderr
+
+    repo_hpp = _repo(tmp_path / "hpp_over")
+    (repo_hpp / "include" / "karyo").mkdir(parents=True)
+    (repo_hpp / "include" / "karyo" / "big.hpp").write_text("// line\n" * 601)
+    res_hpp = _check(repo_hpp, "check-tree", str(repo_hpp))
+    assert res_hpp.returncode == 1
+    assert "include/karyo/big.hpp: line count 601 exceeds LOC ratchet 600" in res_hpp.stderr
+
+    repo_ok = _repo(tmp_path / "within_limits")
+    (repo_ok / "src" / "ok.cpp").write_text("// line\n" * 2000)
+    (repo_ok / "include" / "karyo").mkdir(parents=True)
+    (repo_ok / "include" / "karyo" / "ok.hpp").write_text("// line\n" * 600)
+    (repo_ok / "include" / "karyo" / "concolic_explorer.hpp").write_text("// line\n" * 630)
+    assert _check(repo_ok, "check-tree", str(repo_ok)).returncode == 0
+
+    repo_base_over = _repo(tmp_path / "baseline_over")
+    (repo_base_over / "include" / "karyo").mkdir(parents=True)
+    (repo_base_over / "include" / "karyo" / "concolic_explorer.hpp").write_text("// line\n" * 631)
+    res_base = _check(repo_base_over, "check-tree", str(repo_base_over))
+    assert res_base.returncode == 1
+    assert "include/karyo/concolic_explorer.hpp: line count 631 exceeds LOC ratchet 630" in res_base.stderr
+
+
 def test_live_repo_passes_karyo_guard_check_tree() -> None:
     repo_root = Path(__file__).resolve().parents[2]
     res = _check(repo_root, "check-tree", str(repo_root))

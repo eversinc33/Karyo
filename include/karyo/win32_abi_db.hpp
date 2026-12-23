@@ -18,11 +18,13 @@ struct Win32ApiSig {
   bool is_fastcall = false;  // True for x86 `__fastcall` (`ECX`/`EDX` + callee pops remaining stack bytes)
   bool is_noreturn = false;  // True for non-returning APIs (`ExitProcess`, `KeBugCheckEx`, `abort`, ...)
   bool is_variadic = false;  // True for variadic `cdecl` APIs (`DbgPrint`, `wsprintfA`, `printf`, ...)
+  bool is_x64_only = false;  // True when parsed solely from x64 headers (x86 calling convention/stack bytes unknown)
   uint16_t stack_bytes = 0;  // Exact x86 callee-cleanup pop bytes (0 => `num_args * 4` for `is_stdcall`, 0 otherwise)
 
   bool has_known_arity() const { return !is_variadic && num_args != kUnknownArity; }
 
   uint32_t x86_stdcall_pop_bytes() const {
+    if (is_x64_only) return 0u;
     if (is_fastcall) return static_cast<uint32_t>(stack_bytes);
     if (!is_stdcall) return 0u;
     if (stack_bytes > 0) return static_cast<uint32_t>(stack_bytes);

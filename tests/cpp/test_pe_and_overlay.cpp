@@ -1032,6 +1032,117 @@ TEST(PEImageTest, Win32AbiDbGeneratedTableWdmFastcallVariadicAndDiagnostics) {
   EXPECT_FALSE(amsg->is_stdcall);
   EXPECT_EQ(amsg->num_args, 1u);
 
+  // x64 WDK/WDM/SEH APIs from MinGW-w64 x64 headers and Code Integrity exports.
+  auto ke_acq = karyo::lookup_win32_api("KeAcquireSpinLockRaiseToDpc");
+  ASSERT_TRUE(ke_acq.has_value());
+  EXPECT_TRUE(ke_acq->has_known_arity());
+  EXPECT_EQ(ke_acq->num_args, 1u);
+  EXPECT_FALSE(ke_acq->is_stdcall);
+  EXPECT_FALSE(ke_acq->is_fastcall);
+  EXPECT_FALSE(ke_acq->is_noreturn);
+  EXPECT_FALSE(ke_acq->is_variadic);
+  EXPECT_TRUE(ke_acq->is_x64_only);
+
+  auto ex_slist = karyo::lookup_win32_api("ExQueryDepthSList");
+  ASSERT_TRUE(ex_slist.has_value());
+  EXPECT_TRUE(ex_slist->has_known_arity());
+  EXPECT_EQ(ex_slist->num_args, 1u);
+  EXPECT_FALSE(ex_slist->is_stdcall);
+  EXPECT_FALSE(ex_slist->is_fastcall);
+  EXPECT_FALSE(ex_slist->is_noreturn);
+  EXPECT_TRUE(ex_slist->is_x64_only);
+
+  auto wmi_prov = karyo::lookup_win32_api("IoWMIDeviceObjectToProviderId");
+  ASSERT_TRUE(wmi_prov.has_value());
+  EXPECT_TRUE(wmi_prov->has_known_arity());
+  EXPECT_EQ(wmi_prov->num_args, 1u);
+  EXPECT_FALSE(wmi_prov->is_stdcall);
+  EXPECT_FALSE(wmi_prov->is_fastcall);
+  EXPECT_FALSE(wmi_prov->is_noreturn);
+  EXPECT_TRUE(wmi_prov->is_x64_only);
+
+  auto wmi_trace = karyo::lookup_win32_api("WmiTraceMessage");
+  ASSERT_TRUE(wmi_trace.has_value());
+  EXPECT_TRUE(wmi_trace->is_variadic);
+  EXPECT_FALSE(wmi_trace->has_known_arity());
+  EXPECT_FALSE(wmi_trace->is_stdcall);
+  EXPECT_FALSE(wmi_trace->is_fastcall);
+  EXPECT_FALSE(wmi_trace->is_x64_only);
+  EXPECT_EQ(wmi_trace->num_args, karyo::Win32ApiSig::kUnknownArity);
+  EXPECT_EQ(wmi_trace->x86_stdcall_pop_bytes(), 0u);
+
+  auto seh_handler = karyo::lookup_win32_api("__C_specific_handler");
+  ASSERT_TRUE(seh_handler.has_value());
+  EXPECT_TRUE(seh_handler->has_known_arity());
+  EXPECT_EQ(seh_handler->num_args, 4u);
+  EXPECT_FALSE(seh_handler->is_stdcall);
+  EXPECT_FALSE(seh_handler->is_fastcall);
+  EXPECT_FALSE(seh_handler->is_noreturn);
+  EXPECT_TRUE(seh_handler->is_x64_only);
+
+  auto nt_job_tok = karyo::lookup_win32_api("NtOpenJobObjectToken");
+  ASSERT_TRUE(nt_job_tok.has_value());
+  EXPECT_TRUE(nt_job_tok->has_known_arity());
+  EXPECT_EQ(nt_job_tok->num_args, 3u);
+  EXPECT_TRUE(nt_job_tok->is_x64_only);
+  EXPECT_EQ(nt_job_tok->x86_stdcall_pop_bytes(), 0u);
+
+  auto ci_free = karyo::lookup_win32_api("CiFreePolicyInfo");
+  ASSERT_TRUE(ci_free.has_value());
+  EXPECT_TRUE(ci_free->has_known_arity());
+  EXPECT_EQ(ci_free->num_args, 1u);
+  EXPECT_TRUE(ci_free->is_stdcall);
+  EXPECT_FALSE(ci_free->is_fastcall);
+  EXPECT_FALSE(ci_free->is_noreturn);
+  EXPECT_FALSE(ci_free->is_x64_only);
+  EXPECT_EQ(ci_free->x86_stdcall_pop_bytes(), 4u);
+
+  auto ci_validate = karyo::lookup_win32_api("CiValidateFileObject");
+  ASSERT_TRUE(ci_validate.has_value());
+  EXPECT_TRUE(ci_validate->has_known_arity());
+  EXPECT_EQ(ci_validate->num_args, 8u);
+  EXPECT_TRUE(ci_validate->is_stdcall);
+  EXPECT_FALSE(ci_validate->is_fastcall);
+  EXPECT_FALSE(ci_validate->is_noreturn);
+  EXPECT_FALSE(ci_validate->is_x64_only);
+  EXPECT_EQ(ci_validate->x86_stdcall_pop_bytes(), 32u);
+
+  auto ps_peb = karyo::lookup_win32_api("PsGetProcessPeb");
+  ASSERT_TRUE(ps_peb.has_value());
+  EXPECT_TRUE(ps_peb->has_known_arity());
+  EXPECT_EQ(ps_peb->num_args, 1u);
+  EXPECT_TRUE(ps_peb->is_stdcall);
+  EXPECT_FALSE(ps_peb->is_fastcall);
+  EXPECT_FALSE(ps_peb->is_noreturn);
+  EXPECT_FALSE(ps_peb->is_x64_only);
+  EXPECT_EQ(ps_peb->x86_stdcall_pop_bytes(), 4u);
+
+  // x64-only header entries must fail closed on Arch::X86 unless COFF `@N` decoration is present.
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86_64, "NtOpenJobObjectToken"),
+            karyo::Win32ApiAbiStatus::Known);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86, "NtOpenJobObjectToken"),
+            karyo::Win32ApiAbiStatus::NotFound);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86, "NtOpenJobObjectToken@12"),
+            karyo::Win32ApiAbiStatus::Known);
+  EXPECT_EQ(karyo::win32_stdcall_pop_bytes("NtOpenJobObjectToken"), 0u);
+  EXPECT_EQ(karyo::win32_stdcall_pop_bytes("NtOpenJobObjectToken@12"), 12u);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86_64, "KeAcquireSpinLockRaiseToDpc"),
+            karyo::Win32ApiAbiStatus::Known);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86, "KeAcquireSpinLockRaiseToDpc"),
+            karyo::Win32ApiAbiStatus::NotFound);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86, "WmiTraceMessage"), karyo::Win32ApiAbiStatus::Known);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86, "PsGetProcessPeb"), karyo::Win32ApiAbiStatus::Known);
+
+  // Kernel data globals and compiler stack-probe helpers must stay excluded.
+  EXPECT_FALSE(karyo::lookup_win32_api("IoFileObjectType").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("KdDebuggerNotPresent").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("MmHighestUserAddress").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("MmSystemRangeStart").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("PsLoadedModuleList").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("PsProcessType").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("PsThreadType").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("__chkstk").has_value());
+
   // Unified ABI classifier across x86 and x64.
   EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86_64, "VirtualAlloc"), karyo::Win32ApiAbiStatus::Known);
   EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86_64, "DbgPrint"), karyo::Win32ApiAbiStatus::Known);
@@ -1063,4 +1174,247 @@ TEST(PEImageTest, Win32AbiDbGeneratedTableWdmFastcallVariadicAndDiagnostics) {
                                            karyo::Win32ApiAbiStatus::ArityUnknown);
   EXPECT_EQ(diag_arity_only.find("only x86 stack cleanup bytes"), std::string::npos);
   EXPECT_NE(diag_arity_only.find("exact parameter count is not in win32_abi_db"), std::string::npos);
+}
+
+TEST(MicroEmulatorTest, ProtectRangesSelfModifyingTextX64AndX86) {
+  // x86-64:
+  //   0x00: C6 05 03 00 00 00 42  mov byte ptr [rip + 3], 0x42   ; patches imm8 at offset 10
+  //   0x07: EB 00                 jmp short $+2
+  //   0x09: B8 00 00 00 00        mov eax, 0
+  //   0x0E: C3                    ret
+  {
+    const std::vector<uint8_t> code64 = {
+        0xC6, 0x05, 0x03, 0x00, 0x00, 0x00, 0x42, 0xEB, 0x00, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xC3,
+    };
+    auto img = karyo::PEImage::load_bytes(build_minimal_pe64(code64, std::vector<uint8_t>(8, 0)), "smc64.exe");
+    ASSERT_NE(img, nullptr);
+
+    const karyo::VA text_va = 0x140001000ULL;
+    karyo::MicroEmulator emu(karyo::Arch::X86_64);
+
+    // Default strict W^X faults on write to r-x .text.
+    auto res_wx = emu.emulate(*img, text_va);
+    EXPECT_FALSE(res_wx.halted_cleanly);
+    EXPECT_NE(res_wx.error.find("UC_ERR_WRITE_PROT"), std::string::npos) << res_wx.error;
+
+    // Explicit VirtualProtect-style rwx override allows self-modification and captures patched bytes.
+    karyo::EmulationOptions opts;
+    opts.protect_ranges.push_back(
+        {text_va, code64.size(), karyo::MemPerm::Read | karyo::MemPerm::Write | karyo::MemPerm::Exec});
+    opts.snapshot_ranges.emplace_back(text_va, code64.size());
+    auto res_rwx = emu.emulate(*img, text_va, nullptr, opts);
+    ASSERT_TRUE(res_rwx.halted_cleanly) << res_rwx.error;
+    EXPECT_EQ(res_rwx.final_regs["rax"], 0x42ULL);
+    ASSERT_TRUE(res_rwx.snapshots.contains(text_va));
+    ASSERT_EQ(res_rwx.snapshots[text_va].size(), code64.size());
+    EXPECT_EQ(res_rwx.snapshots[text_va][10], 0x42u);
+  }
+
+  // x86-32:
+  //   0x00: C6 05 0A 10 40 00 42  mov byte ptr [0x0040100A], 0x42 ; patches imm8 at offset 10
+  //   0x07: EB 00                 jmp short $+2
+  //   0x09: B8 00 00 00 00        mov eax, 0
+  //   0x0E: C3                    ret
+  {
+    const std::vector<uint8_t> code32 = {
+        0xC6, 0x05, 0x0A, 0x10, 0x40, 0x00, 0x42, 0xEB, 0x00, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xC3,
+    };
+    auto img = karyo::PEImage::load_bytes(build_minimal_pe32(code32), "smc32.exe");
+    ASSERT_NE(img, nullptr);
+
+    const karyo::VA text_va = 0x00401000ULL;
+    karyo::MicroEmulator emu(karyo::Arch::X86);
+
+    auto res_wx = emu.emulate(*img, text_va);
+    EXPECT_FALSE(res_wx.halted_cleanly);
+    EXPECT_NE(res_wx.error.find("UC_ERR_WRITE_PROT"), std::string::npos) << res_wx.error;
+
+    karyo::EmulationOptions opts;
+    opts.protect_ranges.push_back(
+        {text_va, code32.size(), karyo::MemPerm::Read | karyo::MemPerm::Write | karyo::MemPerm::Exec});
+    opts.snapshot_ranges.emplace_back(text_va, code32.size());
+    auto res_rwx = emu.emulate(*img, text_va, nullptr, opts);
+    ASSERT_TRUE(res_rwx.halted_cleanly) << res_rwx.error;
+    EXPECT_EQ(res_rwx.final_regs["eax"], 0x42ULL);
+    ASSERT_TRUE(res_rwx.snapshots.contains(text_va));
+    ASSERT_EQ(res_rwx.snapshots[text_va].size(), code32.size());
+    EXPECT_EQ(res_rwx.snapshots[text_va][10], 0x42u);
+  }
+}
+
+TEST(MicroEmulatorTest, ProtectRangesExecutableOverlayAndGuardPage) {
+  // (a) Mutable overlay scratch buffer outside PE sections (default rw-) made rwx.
+  {
+    const karyo::VA text_va = 0x140001000ULL;
+    const karyo::VA buf_va = 0x150000000ULL;
+    // movabs rax, 0x150000000; jmp rax
+    const std::vector<uint8_t> code64 = {
+        0x48, 0xB8, 0x00, 0x00, 0x00, 0x50, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xE0,
+    };
+    auto img = karyo::PEImage::load_bytes(build_minimal_pe64(code64, std::vector<uint8_t>(8, 0)), "execbuf.exe");
+    ASSERT_NE(img, nullptr);
+
+    karyo::OverlayMap ov = img->clone_overlay();
+    // mov eax, 0x1337; ret
+    ov.add_region(buf_va, {0xB8, 0x37, 0x13, 0x00, 0x00, 0xC3}, karyo::MemoryMutability::Mutable, "scratch");
+
+    karyo::MicroEmulator emu(karyo::Arch::X86_64);
+    auto res_nx = emu.emulate(*img, text_va, &ov);
+    EXPECT_FALSE(res_nx.halted_cleanly);
+    EXPECT_NE(res_nx.error.find("UC_ERR_FETCH_PROT"), std::string::npos) << res_nx.error;
+
+    karyo::EmulationOptions opts;
+    opts.protect_ranges.push_back(
+        {buf_va, 0x1000, karyo::MemPerm::Read | karyo::MemPerm::Write | karyo::MemPerm::Exec});
+    auto res_exec = emu.emulate(*img, text_va, &ov, opts);
+    ASSERT_TRUE(res_exec.halted_cleanly) << res_exec.error;
+    EXPECT_EQ(res_exec.final_regs["rax"], 0x1337ULL);
+  }
+
+  // (b) Guard page (MemPerm::None) on mapped .rdata faults on read.
+  {
+    const karyo::VA text_va = 0x140001000ULL;
+    const karyo::VA rdata_va = 0x140002000ULL;
+    // mov eax, dword ptr [rip + 0xFFA] (0x140002000); ret
+    const std::vector<uint8_t> code64 = {0x8B, 0x05, 0xFA, 0x0F, 0x00, 0x00, 0xC3};
+    const std::vector<uint8_t> rdata = {0x78, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00};
+    auto img = karyo::PEImage::load_bytes(build_minimal_pe64(code64, rdata), "guard.exe");
+    ASSERT_NE(img, nullptr);
+
+    karyo::MicroEmulator emu(karyo::Arch::X86_64);
+    auto res_ok = emu.emulate(*img, text_va);
+    ASSERT_TRUE(res_ok.halted_cleanly) << res_ok.error;
+    EXPECT_EQ(res_ok.final_regs["rax"], 0x12345678ULL);
+
+    karyo::EmulationOptions opts;
+    opts.protect_ranges.push_back({rdata_va, 0x1000, karyo::MemPerm::None});
+    auto res_guard = emu.emulate(*img, text_va, nullptr, opts);
+    EXPECT_FALSE(res_guard.halted_cleanly);
+    EXPECT_NE(res_guard.error.find("UC_ERR_READ_PROT"), std::string::npos) << res_guard.error;
+  }
+}
+
+TEST(MicroEmulatorTest, ProtectRangesLastWriterWinsPartialSplitAndValidation) {
+  const karyo::VA text_va = 0x140001000ULL;
+  const karyo::VA arena_va = 0x160000000ULL;
+  // mov byte ptr [rcx], 0x55; movzx eax, byte ptr [rcx]; ret
+  const std::vector<uint8_t> write_rcx_code = {0xC6, 0x01, 0x55, 0x0F, 0xB6, 0x01, 0xC3};
+  auto img = karyo::PEImage::load_bytes(build_minimal_pe64(write_rcx_code, std::vector<uint8_t>(8, 0)), "split.exe");
+  ASSERT_NE(img, nullptr);
+
+  karyo::OverlayMap ov = img->clone_overlay();
+  ov.add_region(arena_va, std::vector<uint8_t>(0x3000, 0x11), karyo::MemoryMutability::Mutable, "arena3");
+
+  karyo::MicroEmulator emu(karyo::Arch::X86_64);
+
+  // Apply rwx over [arena_va, arena_va + 0x3000), then r-- over middle page [arena_va + 0x1000, arena_va + 0x2000),
+  // plus a zero-size no-op entry at an unmapped VA.
+  karyo::EmulationOptions base_opts;
+  base_opts.protect_ranges.push_back({0xDEAD0000ULL, 0, karyo::MemPerm::Read});
+  base_opts.protect_ranges.push_back(
+      {arena_va, 0x3000, karyo::MemPerm::Read | karyo::MemPerm::Write | karyo::MemPerm::Exec});
+  base_opts.protect_ranges.push_back({arena_va + 0x1000, 0x1000, karyo::MemPerm::Read});
+
+  // Page 0 (left remainder) stays writable.
+  {
+    auto opts = base_opts;
+    opts.initial_regs["rcx"] = arena_va + 0x10;
+    auto res = emu.emulate(*img, text_va, &ov, opts);
+    ASSERT_TRUE(res.halted_cleanly) << res.error;
+    EXPECT_EQ(res.final_regs["rax"], 0x55ULL);
+  }
+  // Page 1 (middle overridden to r--) faults on write.
+  {
+    auto opts = base_opts;
+    opts.initial_regs["rcx"] = arena_va + 0x1010;
+    auto res = emu.emulate(*img, text_va, &ov, opts);
+    EXPECT_FALSE(res.halted_cleanly);
+    EXPECT_NE(res.error.find("UC_ERR_WRITE_PROT"), std::string::npos) << res.error;
+  }
+  // Page 2 (right remainder) stays writable.
+  {
+    auto opts = base_opts;
+    opts.initial_regs["rcx"] = arena_va + 0x2010;
+    auto res = emu.emulate(*img, text_va, &ov, opts);
+    ASSERT_TRUE(res.halted_cleanly) << res.error;
+    EXPECT_EQ(res.final_regs["rax"], 0x55ULL);
+  }
+  // Unaligned range rounds out to full page: overriding [arena_va + 0x2123, +4) to r-- blocks write at arena_va +
+  // 0x2000.
+  {
+    auto opts = base_opts;
+    opts.protect_ranges.push_back({arena_va + 0x2123, 4, karyo::MemPerm::Read});
+    opts.initial_regs["rcx"] = arena_va + 0x2000;
+    auto res = emu.emulate(*img, text_va, &ov, opts);
+    EXPECT_FALSE(res.halted_cleanly);
+    EXPECT_NE(res.error.find("UC_ERR_WRITE_PROT"), std::string::npos) << res.error;
+  }
+
+  // Validation error: unmapped VA.
+  {
+    karyo::EmulationOptions opts;
+    opts.protect_ranges.push_back({0x199999000ULL, 0x1000, karyo::MemPerm::Read});
+    auto res = emu.emulate(*img, text_va, &ov, opts);
+    EXPECT_FALSE(res.halted_cleanly);
+    EXPECT_NE(res.error.find("unmapped"), std::string::npos) << res.error;
+  }
+  // Validation error: partially unmapped range crossing past .rdata.
+  {
+    karyo::EmulationOptions opts;
+    opts.protect_ranges.push_back({0x140002000ULL, 0x2000, karyo::MemPerm::Read});
+    auto res = emu.emulate(*img, text_va, &ov, opts);
+    EXPECT_FALSE(res.halted_cleanly);
+    EXPECT_NE(res.error.find("unmapped"), std::string::npos) << res.error;
+  }
+  // Validation error: range spanning an unmapped gap between two mapped regions (.rdata and arena_va).
+  {
+    karyo::EmulationOptions opts;
+    opts.protect_ranges.push_back(
+        {0x140002000ULL, static_cast<size_t>(arena_va + 0x1000 - 0x140002000ULL), karyo::MemPerm::Read});
+    auto res = emu.emulate(*img, text_va, &ov, opts);
+    EXPECT_FALSE(res.halted_cleanly);
+    EXPECT_NE(res.error.find("unmapped"), std::string::npos) << res.error;
+  }
+  // Validation error: invalid MemPerm bits (rejected even when size == 0).
+  {
+    karyo::EmulationOptions opts;
+    opts.protect_ranges.push_back({text_va, 0, static_cast<karyo::MemPerm>(0xFF)});
+    auto res = emu.emulate(*img, text_va, &ov, opts);
+    EXPECT_FALSE(res.halted_cleanly);
+    EXPECT_NE(res.error.find("invalid MemPerm"), std::string::npos) << res.error;
+  }
+  // Validation error: va + size overflow.
+  {
+    karyo::EmulationOptions opts;
+    opts.protect_ranges.push_back({std::numeric_limits<uint64_t>::max() - 0x10ULL, 0x100, karyo::MemPerm::Read});
+    auto res = emu.emulate(*img, text_va, &ov, opts);
+    EXPECT_FALSE(res.halted_cleanly);
+    EXPECT_NE(res.error.find("overflow"), std::string::npos) << res.error;
+  }
+  // Validation error: page-aligned end overflow.
+  {
+    karyo::EmulationOptions opts;
+    opts.protect_ranges.push_back({0xFFFFFFFFFFFFF000ULL, 1, karyo::MemPerm::Read});
+    auto res = emu.emulate(*img, text_va, &ov, opts);
+    EXPECT_FALSE(res.halted_cleanly);
+    EXPECT_NE(res.error.find("overflow"), std::string::npos) << res.error;
+  }
+  // Validation error: Arch::X86 range exceeding 4 GiB.
+  {
+    auto img32 = karyo::PEImage::load_bytes(build_minimal_pe32({0x31, 0xC0, 0xC3}), "x86_4g.exe");
+    ASSERT_NE(img32, nullptr);
+    karyo::MicroEmulator emu32(karyo::Arch::X86);
+
+    karyo::EmulationOptions opts1;
+    opts1.protect_ranges.push_back({0x100000000ULL, 0x1000, karyo::MemPerm::Read});
+    auto res1 = emu32.emulate(*img32, 0x00401000ULL, nullptr, opts1);
+    EXPECT_FALSE(res1.halted_cleanly);
+    EXPECT_NE(res1.error.find("32-bit"), std::string::npos) << res1.error;
+
+    karyo::EmulationOptions opts2;
+    opts2.protect_ranges.push_back({0xFFFFF000ULL, 0x1001, karyo::MemPerm::Read});
+    auto res2 = emu32.emulate(*img32, 0x00401000ULL, nullptr, opts2);
+    EXPECT_FALSE(res2.halted_cleanly);
+    EXPECT_NE(res2.error.find("32-bit"), std::string::npos) << res2.error;
+  }
 }

@@ -5,20 +5,28 @@
 
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringRef.h>
 #include <llvm/IR/PassManager.h>
+#include <llvm/IR/ValueHandle.h>
 #include <llvm/Passes/PassBuilder.h>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace llvm {
+class AllocaInst;
+class BasicBlock;
+class Function;
 class IRBuilderBase;
+class LoadInst;
 class SwitchInst;
+class Value;
 }  // namespace llvm
 
 namespace karyo {
@@ -27,14 +35,24 @@ struct FiniteTargets;
 
 namespace passes {
 
-/// Replaces `addrspace(1)` loads from constant addresses backed by `overlay` with `ConstantInt`s.
-uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay);
+/// Replaces `addrspace(1)` loads from constant addresses (and 2-const or mixed 1-const/1-non-const
+/// `select` pointers) backed by `overlay` with `ConstantInt`/`ConstantFP`s, in-place static-alloca
+/// selects, or guarded 1-arm diamond loads. When `trust_const` is true, assumes dynamic target-memory
+/// writes and unmarked calls do not modify `Constant`-marked overlay regions while still failing
+/// closed on static-VA overlapping writes. If `out_cfg_changed` is non-null, sets `*out_cfg_changed`
+/// to true iff any CFG edge was created.
+uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay, bool trust_const = false,
+                                bool* out_cfg_changed = nullptr);
 
 /// Synthesizes provably-bounded constant-overlay LUT cones (single-load, compositional multi-load,
 /// `ICmp`-rooted S-box consumers, and Myhill-Nerode permuted state-chains over 0..3 inputs) into
 /// direct arithmetic/bitwise/select IR and fuses bit-parallel Boolean trees, multi-digit
 /// carry/borrow ripple chains, slice reductions, and equality chains into wide scalar operations.
-uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr, uint32_t max_combos = 65536);
+/// When `demand_loads` is non-null, only `addrspace(1)` loads in `*demand_loads` are analyzed.
+/// When `trust_const` is true, assumes dynamic target-memory writes and unmarked calls do not modify
+/// `Constant`-marked overlay regions while still failing closed on static-VA overlapping writes.
+uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr, uint32_t max_combos = 65536,
+                   const llvm::DenseSet<const llvm::LoadInst*>* demand_loads = nullptr, bool trust_const = false);
 
 /// Promotes constant-offset RSP/ESP (`karyo_stack`) accesses from `addrspace(1)` to `addrspace(0)`.
 uint32_t promote_stack(llvm::Module& mod, Arch arch);
@@ -56,6 +74,32 @@ uint32_t eliminate_dead_allocas(llvm::Module& mod);
 /// Rewrites surviving synthetic concolic stack VAs (recorded in `!karyo.local_frame`)
 /// and frame-derived `addrspace(1)` accesses onto a local `addrspace(0)` stack frame alloca.
 uint32_t localize_stack_frame(llvm::Module& mod, Arch arch);
+
+/// Configuration for single-function stack-frame compaction (`compact_stack_frame_in_func`).
+struct StackCompactionOptions {
+  std::string target_alloca_name;
+  std::optional<VA> arena_base;
+  std::optional<VA> stack_top;
+  const std::vector<llvm::WeakVH>* call_ret_push_stores = nullptr;
+};
+
+/// Result of single-function stack-frame compaction (`compact_stack_frame_in_func`).
+struct StackCompactionResult {
+  bool changed = false;
+  llvm::AllocaInst* new_frame_alloca = nullptr;
+  uint64_t esc_lo = 0;
+  uint64_t esc_sz = 0;
+};
+
+/// Partitions and compacts a static byte-array stack-frame alloca in `fn` into a tight escaped
+/// frame (`%karyo_cstack_frame`) and an unescaped private slice (`%karyo_cstack_priv`), eliding
+/// dead self-stores and dead call return-address pushes while failing closed on unbounded escapes.
+StackCompactionResult compact_stack_frame_in_func(llvm::Function& fn, Arch arch,
+                                                  const StackCompactionOptions& opts = {});
+
+/// Runs stack-frame compaction across all defined functions in `mod`, honoring and updating
+/// `!karyo.local_frame` metadata (module-level or per-function) when present.
+uint32_t compact_stack_frame(llvm::Module& mod, Arch arch);
 
 /// Rewrites `addrspace(1)` loads/stores in `fn` whose pointer is provably derived from `base_alloca`
 /// into `addrspace(0)` GEPs off `base_alloca`, returning the number of rewritten instructions.
@@ -117,8 +161,10 @@ uint32_t split_overlapping_allocas(llvm::Module& mod);
 /// byte-granular accesses into per-byte `i8` allocas.
 uint32_t scalarize_small_byte_allocas(llvm::Module& mod, uint64_t max_bytes = 128);
 
-/// Runs `split_overlapping_allocas` followed by `scalarize_small_byte_allocas`.
-uint32_t scalarize_allocas(llvm::Module& mod, uint64_t max_bytes = 128);
+/// Runs `split_overlapping_allocas`, 2-arm constant-offset `select ptr` access lowering,
+/// `split_non_aliasing_alloca_slices` (with optional opt-in `assume_isolated_slots`), and
+/// `scalarize_small_byte_allocas`.
+uint32_t scalarize_allocas(llvm::Module& mod, uint64_t max_bytes = 128, bool assume_isolated_slots = false);
 
 /// Erases `@karyo.intrinsic.clobber_range` barriers on non-escaping static allocas when no
 /// load on that alloca overlaps the barrier's byte range.
@@ -143,17 +189,80 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
 /// Live timing/CPUID calls are preserved intact so LLVM GVN never CSEs distinct timestamps.
 uint32_t strip_dead_timing(llvm::Module& mod);
 
+/// Strips internal `"karyo.ret"`, `"karyo.rsp"`, and `"karyo.regs"` operand bundles from all call
+/// instructions in `mod`. Returns the number of call instructions rewritten.
+uint32_t strip_site_bundles(llvm::Module& mod);
+
+/// Replaces live `@karyo.jump_indirect` and `@karyo.intrinsic.unexplored` calls (and optionally
+/// `@karyo.intrinsic.clobber_reg.*` calls when `zero_clobber_regs` is true) with external preview
+/// stub calls for decompiler inspection, tagging `mod` with `!karyo.preview_stubbed` whenever any
+/// site is rewritten so production COFF codegen and binary patching refuse the tainted IR.
+/// If `out_cfg_changed` is non-null, sets `*out_cfg_changed` to true iff any CFG-terminating site
+/// (`jump_indirect` or `unexplored`) was stubbed.
+uint32_t stub_open_sites_for_preview(llvm::Module& mod, bool zero_clobber_regs = false,
+                                     bool* out_cfg_changed = nullptr);
+
 /// Clones a `LoadInst` or `StoreInst` targeting `new_ptr`, preserving alignment, atomicity,
 /// volatility, and metadata (and replacing uses for loads).
 bool clone_mem_inst_with_ptr(llvm::Instruction* mem_inst, llvm::Value* new_ptr, llvm::IRBuilderBase& B);
+
+/// Configuration for extracting an isolated single-entry basic-block region into a standalone module.
+struct RegionSliceOptions {
+  std::string func_name;
+  bool capture_live_outs = true;
+};
+
+/// Describes one live-in parameter synthesized on an extracted region function.
+struct RegionLiveIn {
+  uint32_t arg_index = 0;
+  std::string arg_name;
+  const llvm::Value* orig_value = nullptr;
+};
+
+/// Result of extracting a single-entry basic-block region via `extract_block_region`.
+struct RegionSliceResult {
+  std::unique_ptr<LiftedModule> module;
+  std::vector<RegionLiveIn> live_ins;
+  std::optional<uint32_t> entry_edge_arg_index;
+};
+
+/// Extracts a single-entry basic-block region of `src_fn` into an independent `LiftedModule`
+/// without mutating `src_fn`, promoting live-in SSA values to conservative parameters,
+/// remapping external globals/callees, and optionally anchoring live-out values on exit stubs.
+RegionSliceResult extract_block_region(const llvm::Function& src_fn, Arch arch, VA entry_va, VA image_lo, VA image_hi,
+                                       llvm::ArrayRef<const llvm::BasicBlock*> blocks,
+                                       const llvm::BasicBlock* entry_bb = nullptr, const RegionSliceOptions& opts = {});
+
+/// String-named overload of `extract_block_region` resolving blocks by display name or slot.
+RegionSliceResult extract_block_region(const llvm::Function& src_fn, Arch arch, VA entry_va, VA image_lo, VA image_hi,
+                                       const std::vector<std::string>& block_names, const std::string& entry_block = "",
+                                       const RegionSliceOptions& opts = {});
+
+/// Options configuring the greatest-fixpoint Hoare loop-invariant prover (`prove_loop_invariants`).
+struct LoopInvariantOptions {
+  std::string probe_pipeline;
+  uint32_t max_loop_blocks = 16;
+  uint32_t max_iters = 8;
+  uint32_t max_function_rounds = 4;
+};
+
+/// Proves inductive natural-loop header PHI invariants via greatest-fixpoint single-iteration
+/// region probes and replaces each proven invariant PHI with its entry value.
+uint32_t prove_loop_invariants(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr,
+                               const LoopInvariantOptions& opts = {});
 
 }  // namespace passes
 
 struct OverlayFoldPass : llvm::PassInfoMixin<OverlayFoldPass> {
   Arch arch = Arch::X86_64;
   const OverlayMap* overlay = nullptr;
+  bool trust_const = false;
   llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
-    if (!overlay || passes::fold_overlay_constants(mod, arch, *overlay) == 0) return llvm::PreservedAnalyses::all();
+    bool cfg_changed = false;
+    if (!overlay || passes::fold_overlay_constants(mod, arch, *overlay, trust_const, &cfg_changed) == 0) {
+      return llvm::PreservedAnalyses::all();
+    }
+    if (cfg_changed) return llvm::PreservedAnalyses::none();
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -164,8 +273,11 @@ struct FoldLutsPass : llvm::PassInfoMixin<FoldLutsPass> {
   Arch arch = Arch::X86_64;
   const OverlayMap* overlay = nullptr;
   uint32_t max_combos = 65536;
+  bool trust_const = false;
   llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
-    if (passes::fold_luts(mod, arch, overlay, max_combos) == 0) return llvm::PreservedAnalyses::all();
+    if (passes::fold_luts(mod, arch, overlay, max_combos, nullptr, trust_const) == 0) {
+      return llvm::PreservedAnalyses::all();
+    }
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -336,10 +448,21 @@ struct LocalizeStackFramePass : llvm::PassInfoMixin<LocalizeStackFramePass> {
   }
 };
 
+struct CompactStackFramePass : llvm::PassInfoMixin<CompactStackFramePass> {
+  Arch arch = Arch::X86_64;
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::compact_stack_frame(mod, arch) == 0) return llvm::PreservedAnalyses::all();
+    llvm::PreservedAnalyses pa;
+    pa.preserveSet<llvm::CFGAnalyses>();
+    return pa;
+  }
+};
+
 struct ScalarizeAllocasPass : llvm::PassInfoMixin<ScalarizeAllocasPass> {
   uint64_t max_bytes = 128;
+  bool assume_isolated_slots = false;
   llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
-    if (passes::scalarize_allocas(mod, max_bytes) == 0) return llvm::PreservedAnalyses::all();
+    if (passes::scalarize_allocas(mod, max_bytes, assume_isolated_slots) == 0) return llvm::PreservedAnalyses::all();
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -375,6 +498,47 @@ struct CanonicalizeConstantCallsPass : llvm::PassInfoMixin<CanonicalizeConstantC
 struct StripDeadTimingPass : llvm::PassInfoMixin<StripDeadTimingPass> {
   llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
     if (passes::strip_dead_timing(mod) == 0) return llvm::PreservedAnalyses::all();
+    llvm::PreservedAnalyses pa;
+    pa.preserveSet<llvm::CFGAnalyses>();
+    return pa;
+  }
+};
+
+struct StripSiteBundlesPass : llvm::PassInfoMixin<StripSiteBundlesPass> {
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::strip_site_bundles(mod) == 0) return llvm::PreservedAnalyses::all();
+    llvm::PreservedAnalyses pa;
+    pa.preserveSet<llvm::CFGAnalyses>();
+    return pa;
+  }
+};
+
+struct StubOpenSitesForPreviewPass : llvm::PassInfoMixin<StubOpenSitesForPreviewPass> {
+  bool zero_clobber_regs = false;
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    bool cfg_changed = false;
+    if (passes::stub_open_sites_for_preview(mod, zero_clobber_regs, &cfg_changed) == 0) {
+      return llvm::PreservedAnalyses::all();
+    }
+    if (cfg_changed) return llvm::PreservedAnalyses::none();
+    llvm::PreservedAnalyses pa;
+    pa.preserveSet<llvm::CFGAnalyses>();
+    return pa;
+  }
+};
+
+struct ProveLoopInvariantsPass : llvm::PassInfoMixin<ProveLoopInvariantsPass> {
+  Arch arch = Arch::X86_64;
+  const OverlayMap* overlay = nullptr;
+  uint32_t max_loop_blocks = 16;
+  uint32_t max_iters = 8;
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    passes::LoopInvariantOptions opts;
+    opts.max_loop_blocks = max_loop_blocks;
+    opts.max_iters = max_iters;
+    if (passes::prove_loop_invariants(mod, arch, overlay, opts) == 0) {
+      return llvm::PreservedAnalyses::all();
+    }
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -419,8 +583,10 @@ inline bool is_karyo_pass_name(llvm::StringRef name) {
          base == "finite_set_prop" || base == "flag_compare_fold" || base == "cobra_mba" || base == "smt_opaque_pred" ||
          base == "smt_branch_cmp" || base == "smt_indirect_br" || base == "cleanup_split_phis" ||
          base == "forward_alloca_loads" || base == "dead_alloca_stores" || base == "dead_alloca" ||
-         base == "localize_stack_frame" || base == "scalarize_allocas" || base == "prune_dead_clobber_ranges" ||
-         base == "prune_covered_switches" || base == "canonicalize_constant_calls" || base == "strip_dead_timing";
+         base == "localize_stack_frame" || base == "compact_stack_frame" || base == "scalarize_allocas" ||
+         base == "prune_dead_clobber_ranges" || base == "prune_covered_switches" ||
+         base == "canonicalize_constant_calls" || base == "strip_dead_timing" || base == "strip_site_bundles" ||
+         base == "stub_open_sites_for_preview" || base == "prove_loop_invariants";
 }
 
 /// Register all Karyo `PassInfoMixin` passes on an LLVM `PassBuilder` so they compose natively
@@ -436,8 +602,21 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
     }
 
     if (base == "overlay_fold") {
-      if (!params.empty()) return false;
-      mpm.addPass(OverlayFoldPass{{}, arch, overlay});
+      OverlayFoldPass pass{{}, arch, overlay};
+      for (const auto& [k, v] : params) {
+        if (k == "trust_const") {
+          if (v == "1") {
+            pass.trust_const = true;
+          } else if (v == "0") {
+            pass.trust_const = false;
+          } else {
+            return false;
+          }
+        } else {
+          return false;
+        }
+      }
+      mpm.addPass(std::move(pass));
       return true;
     }
     if (base == "fold_luts") {
@@ -445,6 +624,14 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
       for (const auto& [k, v] : params) {
         if (k == "max_combos") {
           if (v.getAsInteger(10, pass.max_combos) || pass.max_combos == 0) return false;
+        } else if (k == "trust_const") {
+          if (v == "1") {
+            pass.trust_const = true;
+          } else if (v == "0") {
+            pass.trust_const = false;
+          } else {
+            return false;
+          }
         } else {
           return false;
         }
@@ -585,11 +772,24 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
       mpm.addPass(LocalizeStackFramePass{{}, arch});
       return true;
     }
+    if (base == "compact_stack_frame") {
+      if (!params.empty()) return false;
+      mpm.addPass(CompactStackFramePass{{}, arch});
+      return true;
+    }
     if (base == "scalarize_allocas") {
       ScalarizeAllocasPass pass{};
       for (const auto& [k, v] : params) {
         if (k == "max_bytes") {
           if (v.getAsInteger(10, pass.max_bytes)) return false;
+        } else if (k == "assume_isolated_slots") {
+          if (v == "1") {
+            pass.assume_isolated_slots = true;
+          } else if (v == "0") {
+            pass.assume_isolated_slots = false;
+          } else {
+            return false;
+          }
         } else {
           return false;
         }
@@ -617,8 +817,60 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
       mpm.addPass(StripDeadTimingPass{});
       return true;
     }
+    if (base == "strip_site_bundles") {
+      if (!params.empty()) return false;
+      mpm.addPass(StripSiteBundlesPass{});
+      return true;
+    }
+    if (base == "stub_open_sites_for_preview") {
+      StubOpenSitesForPreviewPass pass{};
+      for (const auto& [k, v] : params) {
+        if (k == "zero_clobber_regs") {
+          if (v == "1") {
+            pass.zero_clobber_regs = true;
+          } else if (v == "0") {
+            pass.zero_clobber_regs = false;
+          } else {
+            return false;
+          }
+        } else {
+          return false;
+        }
+      }
+      mpm.addPass(std::move(pass));
+      return true;
+    }
+    if (base == "prove_loop_invariants") {
+      ProveLoopInvariantsPass pass{{}, arch, overlay};
+      for (const auto& [k, v] : params) {
+        if (k == "max_loop_blocks") {
+          if (v.getAsInteger(10, pass.max_loop_blocks) || pass.max_loop_blocks == 0) return false;
+        } else if (k == "max_iters") {
+          if (v.getAsInteger(10, pass.max_iters) || pass.max_iters == 0) return false;
+        } else {
+          return false;
+        }
+      }
+      mpm.addPass(std::move(pass));
+      return true;
+    }
     return false;
   });
 }
+
+/// Metadata for a dynamically loaded LLVM New PassManager pass plugin (`.so`).
+struct PassPluginInfo {
+  std::string path;
+  std::string name;
+  std::string version;
+};
+
+/// Load an LLVM 19 New PassManager pass plugin shared library exporting `llvmGetPassPluginInfo()`
+/// and register it process-wide so its passes and analyses compose natively in `LiftedModule::run_passes`.
+/// Idempotent per canonical library path; throws `std::runtime_error` on load failure.
+PassPluginInfo load_pass_plugin(const std::string& path);
+
+/// Return metadata for all currently loaded LLVM pass plugins in load order.
+std::vector<PassPluginInfo> loaded_pass_plugins();
 
 }  // namespace karyo

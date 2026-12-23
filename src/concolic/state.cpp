@@ -124,26 +124,31 @@ void populate_iat_effect_base(const IATImportBinding& binding, Arch arch, CallEf
   if (arch == Arch::X86 && binding.is_fastcall && out_eff.calling_conv == X86CallingConv::Auto) {
     out_eff.calling_conv = X86CallingConv::FastCall;
   }
-  if (auto sig = lookup_win32_api(binding.name)) {
+  if (auto sig = lookup_win32_api(binding.name); sig && !(arch == Arch::X86 && sig->is_x64_only)) {
     apply_win32_api_sig(*sig, arch, out_eff);
-  } else if (arch == Arch::X86) {
-    const DemangledCoffSymbol dem = demangle_coff_symbol(binding.name, Arch::X86);
-    if (dem.stack_bytes) {
-      if (dem.is_fastcall) {
-        if (out_eff.calling_conv == X86CallingConv::Auto) {
-          out_eff.calling_conv = X86CallingConv::FastCall;
-        }
-        if (*dem.stack_bytes == 0u) {
-          out_eff.arity = 0;
-        } else if (*dem.stack_bytes == 4u) {
-          out_eff.arity = 1;
-        }
-      } else {
-        if (out_eff.calling_conv == X86CallingConv::Auto) {
-          out_eff.calling_conv = X86CallingConv::StdCall;
-        }
-        if (*dem.stack_bytes == 0u) {
-          out_eff.arity = 0;
+  } else {
+    if (sig && sig->is_noreturn) {
+      out_eff.is_noreturn = true;
+    }
+    if (arch == Arch::X86) {
+      const DemangledCoffSymbol dem = demangle_coff_symbol(binding.name, Arch::X86);
+      if (dem.stack_bytes) {
+        if (dem.is_fastcall) {
+          if (out_eff.calling_conv == X86CallingConv::Auto) {
+            out_eff.calling_conv = X86CallingConv::FastCall;
+          }
+          if (*dem.stack_bytes == 0u) {
+            out_eff.arity = 0;
+          } else if (*dem.stack_bytes == 4u) {
+            out_eff.arity = 1;
+          }
+        } else {
+          if (out_eff.calling_conv == X86CallingConv::Auto) {
+            out_eff.calling_conv = X86CallingConv::StdCall;
+          }
+          if (*dem.stack_bytes == 0u) {
+            out_eff.arity = 0;
+          }
         }
       }
     }
@@ -185,12 +190,6 @@ bool in_va_ranges(VA va, const std::vector<std::pair<VA, VA>>& ranges) {
 
 llvm::Type* resolve_call_ret_ty(Arch arch, uint32_t ret_bits, llvm::LLVMContext& ctx, llvm::Type* iptr_ty) {
   return (arch == Arch::X86 && ret_bits == 64) ? static_cast<llvm::Type*>(llvm::Type::getInt64Ty(ctx)) : iptr_ty;
-}
-
-int x86_cc_reg_arg_count(llvm::CallingConv::ID cc) {
-  if (cc == llvm::CallingConv::X86_ThisCall) return 1;
-  if (cc == llvm::CallingConv::X86_FastCall) return 2;
-  return 0;
 }
 
 bool is_x86_callee_cleanup_cc(llvm::CallingConv::ID cc) {
@@ -258,41 +257,58 @@ void finalize_x86_calling_conv(X86CallingConv eff_cc, int arity, bool allow_synt
 
 void apply_default_win32_abi_to_explicit_effect(Arch arch, CallEffect& eff) {
   if (eff.symbol_name.empty()) return;
+  const bool arity_unspecified = (eff.arity < 0);
   std::optional<std::string> parsed_iat = parse_karyo_iat_symbol(eff.symbol_name, Arch::X86_64);
   const std::string_view api_name = parsed_iat ? std::string_view(*parsed_iat) : std::string_view(eff.symbol_name);
   if (auto sig = lookup_win32_api(api_name)) {
-    if (eff.arity < 0 && sig->has_known_arity()) {
-      eff.arity = static_cast<int>(sig->num_args);
+    if (arity_unspecified && sig->is_noreturn) {
+      eff.is_noreturn = true;
     }
-    if (sig->is_variadic &&
-        (arch != Arch::X86 || eff.calling_conv == X86CallingConv::Auto || eff.calling_conv == X86CallingConv::Cdecl)) {
-      eff.is_variadic = true;
-    }
-    if (arch == Arch::X86 && eff.stdcall_pop_bytes == 0 && eff.calling_conv == X86CallingConv::Auto) {
-      if (sig->is_fastcall) {
-        eff.calling_conv = X86CallingConv::FastCall;
-        eff.stdcall_pop_bytes = sig->x86_stdcall_pop_bytes();
-      } else if (!sig->is_stdcall) {
-        eff.calling_conv = X86CallingConv::Cdecl;
-        eff.stdcall_pop_bytes = 0;
-      } else {
-        eff.stdcall_pop_bytes = sig->x86_stdcall_pop_bytes();
+    if (!(arch == Arch::X86 && sig->is_x64_only)) {
+      if (arity_unspecified && sig->has_known_arity()) {
+        eff.arity = static_cast<int>(sig->num_args);
       }
+      if (sig->is_variadic && (arch != Arch::X86 || eff.calling_conv == X86CallingConv::Auto ||
+                               eff.calling_conv == X86CallingConv::Cdecl)) {
+        eff.is_variadic = true;
+      }
+      if (arch == Arch::X86 && eff.stdcall_pop_bytes == 0) {
+        if (sig->is_fastcall) {
+          if (eff.calling_conv == X86CallingConv::Auto) {
+            eff.calling_conv = X86CallingConv::FastCall;
+            eff.stdcall_pop_bytes = sig->x86_stdcall_pop_bytes();
+          } else if (arity_unspecified && eff.calling_conv == X86CallingConv::FastCall) {
+            eff.stdcall_pop_bytes = sig->x86_stdcall_pop_bytes();
+          }
+        } else if (!sig->is_stdcall) {
+          if (eff.calling_conv == X86CallingConv::Auto) {
+            eff.calling_conv = X86CallingConv::Cdecl;
+            eff.stdcall_pop_bytes = 0;
+          }
+        } else if (eff.calling_conv == X86CallingConv::Auto ||
+                   (arity_unspecified && eff.calling_conv == X86CallingConv::StdCall)) {
+          eff.stdcall_pop_bytes = sig->x86_stdcall_pop_bytes();
+        }
+      }
+      return;
     }
-    return;
   }
-  if (arch == Arch::X86 && eff.stdcall_pop_bytes == 0 && eff.calling_conv == X86CallingConv::Auto) {
+  if (arch == Arch::X86 && eff.stdcall_pop_bytes == 0) {
     const DemangledCoffSymbol dem = demangle_coff_symbol(api_name, Arch::X86);
     if (dem.stack_bytes) {
       if (dem.is_fastcall) {
-        eff.calling_conv = X86CallingConv::FastCall;
-        eff.stdcall_pop_bytes = (*dem.stack_bytes > 8u) ? (*dem.stack_bytes - 8u) : 0u;
-        if (eff.arity < 0 && *dem.stack_bytes == 0u) eff.arity = 0;
-        else if (eff.arity < 0 && *dem.stack_bytes == 4u) eff.arity = 1;
-      } else {
+        if (eff.calling_conv == X86CallingConv::Auto ||
+            (arity_unspecified && eff.calling_conv == X86CallingConv::FastCall)) {
+          eff.calling_conv = X86CallingConv::FastCall;
+          eff.stdcall_pop_bytes = (*dem.stack_bytes > 8u) ? (*dem.stack_bytes - 8u) : 0u;
+          if (arity_unspecified && *dem.stack_bytes == 0u) eff.arity = 0;
+          else if (arity_unspecified && *dem.stack_bytes == 4u) eff.arity = 1;
+        }
+      } else if (eff.calling_conv == X86CallingConv::Auto ||
+                 (arity_unspecified && eff.calling_conv == X86CallingConv::StdCall)) {
         eff.calling_conv = X86CallingConv::StdCall;
         eff.stdcall_pop_bytes = *dem.stack_bytes;
-        if (eff.arity < 0 && *dem.stack_bytes == 0u) eff.arity = 0;
+        if (arity_unspecified && *dem.stack_bytes == 0u) eff.arity = 0;
       }
     }
   }

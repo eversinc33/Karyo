@@ -5,12 +5,14 @@ Welcome to **Karyo**.
 ## SDD Documentation Layout
 Markdown documentation lives under `docs/`:
 - [docs/spec/SPEC.md](docs/spec/SPEC.md) — Source of truth for architecture, module boundaries and invariants.
+- [docs/CFAE.md](docs/CFAE.md) — Contract-First Adversarial Engineering (CFAE) development methodology (empirical falsification, contract locking, disjoint fan-out, mechanical ratchets, and 5-point adversarial review).
 
 Agent config & usage guides stay in their standard discovery locations:
 - [AGENTS.md](AGENTS.md) — Repository rules and invariants.
 - [skills/karyo/SKILL.md](skills/karyo/SKILL.md) — Agent-facing usage skill for the Karyo OOP Python API (keep in sync whenever public API changes, enforced by git commit hook).
 
 ## Development Workflow Rules
+Follow [docs/CFAE.md](docs/CFAE.md) for all non-trivial engineering work:
 1. **Check the spec first:** Every new subsystem or public API must align with `docs/spec/SPEC.md`. If design realities force a change, update `docs/spec/SPEC.md` in the same commit.
 2. **Small, verified commits:** Keep git history clean with atomic, passing commits (`feat:`, `fix:`, `docs:`, `test:`, `refactor:`). Never commit failing builds or failing tests.
 3. **Verify end-to-end:** Always run both C++ tests (`ctest --test-dir build --output-on-failure`) and Python tests (`PYTHONPATH=build/python:python pytest tests/python -v`) before committing.

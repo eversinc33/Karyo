@@ -13,10 +13,13 @@ from .overlay import OverlayMap
 from .passes import CustomPass, PassSpec, format_pipeline
 from .types import (
     DispatcherInfo,
+    GlobalMemoryCluster,
+    IndirectSiteBlocker,
     IRBasicBlock,
     IRInstruction,
     IRMetrics,
     IRValue,
+    ResidualLoadReport,
 )
 
 
@@ -338,9 +341,50 @@ class LiftedIR:
             va=int(entry_va),
         )
 
+    def clone(self) -> "LiftedIR":
+        """Return a workspace-detached deep copy in an independent LLVMContext."""
+        return LiftedIR(self._handle.clone(), project=None, va=0)
+
+    def extract_region(
+        self,
+        blocks: Sequence[str],
+        *,
+        entry_block: str = "",
+        capture_live_outs: bool = True,
+    ) -> "LiftedIR":
+        """Extract a single-entry basic-block region into a workspace-detached `LiftedIR`."""
+        if isinstance(blocks, (str, bytes)):
+            raise TypeError("extract_region() expects a sequence of block names, not str or bytes")
+        return LiftedIR(
+            self._handle.extract_region(
+                [str(b) for b in blocks],
+                str(entry_block),
+                bool(capture_live_outs),
+            ),
+            project=None,
+            va=0,
+        )
+
+    def link(
+        self,
+        other: "LiftedIR",
+        *,
+        internalize: bool = False,
+        always_inline: bool = False,
+    ) -> "LiftedIR":
+        """Link defined functions and globals from `other` into this module in-place."""
+        if not isinstance(other, LiftedIR):
+            raise TypeError(f"link() expects a LiftedIR, got {type(other).__name__}")
+        self._handle.link(other._handle, bool(internalize), bool(always_inline))
+        self._sync_workspace()
+        return self
+
     def apply_pass(self, fn: Callable[[str], str]) -> "LiftedIR":
         """Apply a Python IR transform `(ir_text: str) -> str` in-place and sync workspace."""
-        new_ir_text = fn(self.text)
+        old_ir_text = self.text
+        new_ir_text = fn(old_ir_text)
+        if new_ir_text == old_ir_text:
+            return self
         new_handle = _native.LiftedModule.from_ir_like(self._handle, new_ir_text)
         ok, err = new_handle.verify()
         if not ok:
@@ -631,6 +675,21 @@ class LiftedIR:
             self._sync_workspace()
         return count
 
+    def strip_site_bundles(self) -> int:
+        """Strip internal `"karyo.ret"`, `"karyo.rsp"`, and `"karyo.regs"` operand bundles from call instructions."""
+        count = int(self._handle.strip_site_bundles())
+        if count > 0:
+            self._sync_workspace()
+        return count
+
+    def stub_open_sites_for_preview(self, *, zero_clobber_regs: bool = False) -> int:
+        """Replace open `@karyo.jump_indirect`/`@karyo.intrinsic.unexplored` sites (and optionally zero
+        `@karyo.intrinsic.clobber_reg.*`) with preview-only external stubs and taint IR with `!karyo.preview_stubbed`."""
+        count = int(self._handle.stub_open_sites_for_preview(bool(zero_clobber_regs)))
+        if count > 0:
+            self._sync_workspace()
+        return count
+
     def replace_symbol_addr(
         self, inst: IRInstruction, symbol_name: str, *, erase: bool = True
     ) -> bool:
@@ -667,8 +726,8 @@ class LiftedIR:
             int(inst.bb_index), int(inst.inst_index), bool(strict_01), int(max_leaves)
         )
 
-    def fold_overlay(self, overlay: OverlayMap) -> int:
-        count = int(self._handle.fold_overlay(overlay._handle))
+    def fold_overlay(self, overlay: OverlayMap, *, trust_const: bool = False) -> int:
+        count = int(self._handle.fold_overlay(overlay._handle, bool(trust_const)))
         if count > 0:
             self._sync_workspace()
         return count
@@ -687,6 +746,36 @@ class LiftedIR:
 
     def find_dispatchers(self) -> List[DispatcherInfo]:
         return self._handle.find_dispatchers()
+
+    def diagnose_indirect_sites(
+        self,
+        *,
+        overlay: Optional[OverlayMap] = None,
+        site_id: int = 0,
+    ) -> List[IndirectSiteBlocker]:
+        """Slice open `@karyo.jump_indirect`/`@karyo.call_indirect` sites and classify why they stalled."""
+        ov_handle = overlay._handle if overlay is not None else None
+        return list(self._handle.diagnose_indirect_sites(ov_handle, int(site_id)))
+
+    def inspect_global_memory(
+        self,
+        *,
+        overlay: Optional[OverlayMap] = None,
+        cluster_gap_bytes: int = 64,
+    ) -> List[GlobalMemoryCluster]:
+        """Cluster `addrspace(1)` global accesses into contiguous ranges and classify arena/lock/table candidates."""
+        ov_handle = overlay._handle if overlay is not None else None
+        return list(self._handle.inspect_global_memory(ov_handle, int(cluster_gap_bytes)))
+
+    def diagnose_residual_loads(
+        self,
+        *,
+        overlay: Optional[OverlayMap] = None,
+        max_examples: int = 8,
+    ) -> ResidualLoadReport:
+        """Group surviving `addrspace(1)` loads by exact failure reason and suggest remediation."""
+        ov_handle = overlay._handle if overlay is not None else None
+        return self._handle.diagnose_residual_loads(ov_handle, int(max_examples))
 
     def specialize_paths(
         self,
@@ -770,7 +859,7 @@ class LiftedIR:
         overlay: Optional[OverlayMap] = None,
         timeout_ms: int = 1000,
     ) -> int:
-        """Rewrite obfuscated branch conditions proven equal to a single `icmp` via Bitwuzla."""
+        """Rewrite obfuscated branch and non-branch `i1` predicates proven equal to an `icmp` or 2-boundary modular range check via Bitwuzla."""
         ov_handle = overlay._handle if overlay is not None else None
         count = int(self._handle.recover_branch_comparisons(ov_handle, timeout_ms))
         if count > 0:
@@ -781,10 +870,12 @@ class LiftedIR:
         self,
         overlay: Optional[OverlayMap] = None,
         max_combos: int = 65536,
+        *,
+        trust_const: bool = False,
     ) -> int:
         """Synthesize bounded constant-overlay LUT loads and fuse multi-digit lanes."""
         ov_handle = overlay._handle if overlay is not None else None
-        count = int(self._handle.fold_luts(ov_handle, int(max_combos)))
+        count = int(self._handle.fold_luts(ov_handle, int(max_combos), bool(trust_const)))
         if count > 0:
             self._sync_workspace()
         return count
@@ -837,6 +928,41 @@ class LiftedIR:
             self._sync_workspace()
         return count
 
+    def compact_stack_frame(self) -> int:
+        """Partition and compact escaped stack-frame allocas into tight frame + private allocas."""
+        count = int(self._handle.compact_stack_frame())
+        if count > 0:
+            self._sync_workspace()
+        return count
+
+    def prove_loop_invariants(
+        self,
+        pipeline: Union[str, PassSpec, Sequence[Union[str, PassSpec]]] = "",
+        *,
+        overlay: Optional[OverlayMap] = None,
+        max_loop_blocks: int = 16,
+        max_iters: int = 8,
+    ) -> int:
+        """Prove inductive natural-loop header PHI invariants via greatest-fixpoint region probes."""
+        if isinstance(pipeline, str):
+            pipe_str = pipeline
+        elif isinstance(pipeline, PassSpec):
+            pipe_str = pipeline.to_pipeline_token()
+        else:
+            pipe_str = format_pipeline(pipeline)
+        ov_handle = overlay._handle if overlay is not None else None
+        count = int(
+            self._handle.prove_loop_invariants(
+                pipe_str,
+                ov_handle,
+                int(max_loop_blocks),
+                int(max_iters),
+            )
+        )
+        if count > 0:
+            self._sync_workspace()
+        return count
+
     def run_passes(
         self,
         pipeline: Union[str, PassSpec, CustomPass, Iterable[Union[str, PassSpec, CustomPass]]],
@@ -866,6 +992,7 @@ class LiftedIR:
                 if chunk:
                     self._handle.run_passes(format_pipeline(chunk), ov_handle)
                     chunk.clear()
+                    self._sync_workspace()
                 self.apply_pass(p.fn)
             else:
                 chunk.append(p)
@@ -881,18 +1008,27 @@ class LiftedIR:
         overlay: Optional[OverlayMap] = None,
     ) -> tuple[bool, IRMetrics]:
         """Run `pipeline` and keep the result only if instruction count strictly decreases."""
-        before_bc = self.bitcode
+        before_handle = self._handle.clone()
         before_m = self.metrics
-        after_m = self.run_passes(pipeline, overlay=overlay)
+        try:
+            after_m = self.run_passes(pipeline, overlay=overlay)
+        except Exception:
+            self._handle = before_handle
+            self._sync_workspace()
+            raise
         if after_m.insn_count < before_m.insn_count:
             return True, after_m
-        arch = self._project.arch if self._project is not None else "x86_64"
-        self._handle = _native.LiftedModule.from_bitcode(before_bc, arch, int(self._va))
+        self._handle = before_handle
         self._sync_workspace()
         return False, before_m
 
-    def emit_coff(self, out_path: Optional[Union[str, Path]] = None) -> bytes:
-        obj = self._handle.emit_coff()
+    def emit_coff(
+        self,
+        out_path: Optional[Union[str, Path]] = None,
+        *,
+        allow_preview: bool = False,
+    ) -> bytes:
+        obj = self._handle.emit_coff(bool(allow_preview))
         if out_path is not None:
             Path(out_path).write_bytes(obj)
         return obj

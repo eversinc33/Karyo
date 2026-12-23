@@ -64,20 +64,20 @@ class ConcolicStateView {
   virtual std::optional<uint64_t> read_reg(const std::string& name) const = 0;
   virtual std::optional<uint64_t> read_mem(VA va, uint32_t size) const = 0;
   virtual VA pc() const { return 0; }
+  virtual VA from_va() const { return 0; }
   std::optional<uint64_t> eval(const StateExpr& expr) const;
 };
 
-/// Promotable virtual memory region mapped to a local `addrspace(0)` byte-array alloca in the
-/// emitted LLVM function so LLVM `SROA` scalarizes virtual registers and stack slots.
+/// Promotable region mapped to a local `addrspace(0)` scratch alloca initialized at entry from target
+/// memory/overlay; no writeback to `addrspace(1)` before external calls or `ret` (writes stay local).
 struct MemoryArenaSpec {
   std::string name;
   VA base_va = 0;
   uint64_t size = 0;
-  /// Explicit opt-in for thread-private arenas (e.g. a single-threaded VM context pool): when true,
-  /// concrete `LOCK`-prefixed atomic operations inside this arena evaluate against local arena shadow
-  /// memory instead of emitting opaque `atomicrmw`/`cmpxchg` barriers (still failing closed on
-  /// symbolic addresses or external-call clobbers). Defaults to `false` (preserving atomic barriers).
+  /// If true, concrete `LOCK` atomics use local shadow memory (fails closed on symbolic addrs/clobbers).
   bool thread_private = false;
+  /// If false (default), `promote_memory_arena` fails closed on aliasing `as(1)` accesses or calls.
+  bool assume_isolated = false;
 };
 
 /// Configures how exploration graph nodes `NodeKey = (addr, vpc, rsp, state_hash)` are keyed.
@@ -185,6 +185,9 @@ struct CallEffect {
   bool is_noreturn = false;
   bool is_variadic = false;
   bool clobber_writable_image = false;
+  /// When true, this call may modify `MemoryMutability::Constant` image pages (e.g. `VirtualProtect` /
+  /// `WriteProcessMemory` / self-modifying code), preventing `karyo.preserves_const_overlay` from being attached.
+  bool clobber_constant_memory = false;
   std::vector<std::pair<VA, uint64_t>> clobber_ranges;
   /// Register names preserved across this call (empty = standard Win64 / x86 callee-saved ABI).
   std::vector<std::string> preserved_regs;
@@ -193,6 +196,10 @@ struct CallEffect {
 /// Applies a `Win32ApiSig` from `win32_abi_db` to `eff` consistently across concolic exploration
 /// and `Project::iat_callee_effects`.
 inline void apply_win32_api_sig(const Win32ApiSig& sig, Arch arch, CallEffect& eff) {
+  if (arch == Arch::X86 && sig.is_x64_only) {
+    if (sig.is_noreturn) eff.is_noreturn = true;
+    return;
+  }
   if (sig.has_known_arity()) {
     eff.arity = static_cast<int>(sig.num_args);
   }
@@ -244,6 +251,7 @@ enum class ConcolicOptLevel : uint8_t {
   None = 0,
   RegsOnly = 1,
   Full = 2,
+  Minimal = 3,
 };
 
 /// Configures VM internal code vs. external call / VMEXIT / re-entry boundaries.
@@ -300,6 +308,11 @@ struct CallBoundarySpec {
   /// when `[RSP]` holds `sentinel_va` or an in-image return address.
   bool speculative_indirect_tail_calls = false;
 
+  /// Upper bound on inferred call arity for external/indirect calls without an explicit `CallEffect::arity >= 0`
+  /// or x86 `stdcall_pop_bytes` (`0` = default cap of 32; non-zero clamps inferred arity without affecting
+  /// explicit arities or x86 callee-cleanup stack pop counts).
+  uint32_t max_inferred_call_arity = 0;
+
   /// Optional rich custom callback `(state, target_va) -> optional<CallEffect>`.
   std::function<std::optional<CallEffect>(const ConcolicStateView&, VA)> custom_call_effect_fn;
 };
@@ -338,6 +351,10 @@ struct ConcolicBudgetSpec {
 struct ConcolicIndirectSpec {
   /// Run fast static clone + `FiniteDomain` indirect-target expansion rounds after the worklist drains.
   bool finite_domain = true;
+  /// When true (default), `BlockEvaluator` creates `ValueGraph::kImageLoad` nodes for bounded
+  /// constant-overlay loads during walking; set false to skip in-walk LUT/table forking while
+  /// keeping LLVM refinement rounds active.
+  bool image_loads_in_walk = true;
   /// Maximum internal indirect-target resolution rounds per `explore()` / `resume()` call (0 disables).
   uint32_t max_rounds = 128;
   /// Explicit opt-in for SMT indirect-target enumeration (`SmtEngine::enumerate_indirect_targets`)
@@ -345,14 +362,27 @@ struct ConcolicIndirectSpec {
   bool use_smt = false;
   uint32_t smt_timeout_ms = 1500;
   uint32_t smt_max_blocks = 128;
+  /// Maximum post-coalesced CFG block count eligible for fast cloned optimization during indirect
+  /// refinement and resume state recovery (`0` disables the cap).
+  uint32_t max_refine_blocks = 16384;
   /// Probe pending indirect sites with unknown `RSP` via a fast cloned optimization pass during `resume()`.
   bool recover_rsp_on_resume = true;
+  /// Opt-in: recover proven constant symbolic GPRs (via `"karyo.regs"` operand bundles) alongside
+  /// `RSP` during indirect refinement and `resume()` (filtered by key-aware ancestor compatibility
+  /// on cycle-closing sites).
+  bool recover_regs = false;
+  /// Opt-in: when true, indirect refinement and resume state recovery run pre-GVN + post-GVN
+  /// `passes::fold_luts` on a fresh coalesced clone from `raw_mod` when fast clone optimization
+  /// leaves open sites unresolved or unprobed.
+  bool refine_fold_luts = false;
 };
 
 /// Configures post-exploration IR lowering, arena attachment, and LLVM optimization passes.
 struct ConcolicPostOptSpec {
-  /// Optimization level: `Full` (default), `RegsOnly` (lightweight `sroa,simplifycfg` on direct-SSA
-  /// IR without algebraic/O3 passes), or `None` (raw lifted IR).
+  /// Optimization level: `Full` (default, 3-round SROA/GVN/MBA/O3), `Minimal` (fast arena promotion,
+  /// lightweight register SROA, stack localization, and single-pass cleanup or custom `pipeline`),
+  /// `RegsOnly` (lightweight `sroa,simplifycfg` on direct-SSA IR without algebraic/O3 passes), or
+  /// `None` (raw lifted IR).
   ConcolicOptLevel level = ConcolicOptLevel::Full;
   /// Optional custom Round-3 pass pipeline (empty = default
   /// `cleanup_split_phis,default<O3>,mba_simplify,flag_compare_fold,branch_cond_prop,finite_set_prop,adce`).
@@ -369,6 +399,11 @@ struct ConcolicPostOptSpec {
   /// Anchor arena allocas across Round-1 SROA and re-home dynamic arena-derived `addrspace(1)`
   /// accesses (e.g. `rep stosb` or indexed stack buffers) onto their arena allocas.
   bool attach_dynamic_arena_accesses = true;
+  /// When true, retain internal `"karyo.ret"` / `"karyo.rsp"` / `"karyo.regs"` operand bundles on
+  /// open indirect transfer sites in the returned IR so caller-side optimization passes can simplify
+  /// predicates before passing the module back to `resume(resume_ir=...)`. Strip them before final
+  /// emission with `passes::strip_site_bundles` (`"strip_site_bundles"`).
+  bool keep_site_bundles = false;
 };
 
 struct ConcolicOptions {
@@ -439,6 +474,12 @@ struct ConcolicResumeOptions {
   std::unordered_map<std::string, std::vector<VA>> site_targets_by_name;
   std::unordered_set<uint64_t> prune_dead_sites;
   std::optional<ConcolicOptions> updated_options;
+  /// When true (default), probe `resume_module` and a fast clone of `last_raw_lift_` to recover
+  /// constant `RSP`, opt-in symbolic GPRs (`recover_regs`), and local-stack key slots before
+  /// injecting planned targets. Set false (e.g. on cycle-closing rounds) to skip all IR state
+  /// recovery probing while still honoring `site_targets`, `prune_dead_sites`, and `resume_module`
+  /// target harvesting.
+  bool probe_resume_ir_state = true;
 };
 
 struct ConcolicNodeInfo {
@@ -493,6 +534,44 @@ struct UnknownApiDiagnostic {
   std::string message;
 };
 
+/// Per-VA hot-spot summary collected from the concolic walk graph.
+struct WalkHotVa {
+  VA va = 0;
+  uint32_t node_count = 0;
+  uint32_t total_revisits = 0;
+  uint32_t max_splits = 0;
+  bool is_loop_header = false;
+};
+
+/// Loop-header widening telemetry collected from the concolic walk graph.
+struct WalkLoopHeaderInfo {
+  VA va = 0;
+  uint32_t revisit_count = 0;
+  std::vector<std::string> widened_regs;
+  uint32_t widened_stack_slots = 0;
+};
+
+/// Summary of external callees reached during concolic exploration.
+struct WalkExternalCallSummary {
+  VA target_va = 0;
+  std::string symbol_name;
+  uint32_t call_count = 0;
+  bool abi_known = true;
+  bool preserves_const_overlay = false;
+};
+
+/// Read-only walk hot-spot, loop-header, budget, and external-call profile attached to `ConcolicReport`.
+struct ConcolicWalkProfile {
+  /// "" | "max_nodes" | "max_node_revisits" | "max_node_splits" | "max_refine_blocks"
+  std::string budget_hit;
+  VA budget_hit_va = 0;
+  uint32_t total_live_nodes = 0;
+  uint32_t loop_header_count = 0;
+  std::vector<WalkHotVa> hot_vas;
+  std::vector<WalkLoopHeaderInfo> loop_headers;
+  std::vector<WalkExternalCallSummary> external_calls;
+};
+
 struct ConcolicReport {
   std::unique_ptr<LiftedModule> module;
   uint32_t nodes_emitted = 0;
@@ -516,6 +595,10 @@ struct ConcolicReport {
   std::vector<ConcolicRetSite> ret_sites;
   std::vector<UnknownApiDiagnostic> unknown_apis;
   std::unordered_map<VA, std::vector<VA>> resolved_indirect;
+  ConcolicWalkProfile walk_profile;
+  /// Sorted, deduplicated LLVM basic block names present in `module` that were created,
+  /// re-evaluated, or structurally affected during this `explore()` / `resume()` round.
+  std::vector<std::string> dirty_blocks;
   std::shared_ptr<ConcolicSession> session;
 };
 

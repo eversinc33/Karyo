@@ -53,6 +53,13 @@ class IRMetrics:
     def __hash__(self) -> int: ...
 
 
+class PassPluginInfo:
+    path: Final[str]
+    name: Final[str]
+    version: Final[str]
+    def to_dict(self) -> Dict[str, str]: ...
+
+
 class ExperimentDiff:
     from_commit: Final[str]
     to_commit: Final[str]
@@ -99,6 +106,15 @@ class MemWriteEvent:
     regs: Final[Dict[str, int]]
 
 
+class MemReadEvent:
+    step: Final[int]
+    pc: Final[int]
+    addr: Final[int]
+    size: Final[int]
+    value: Final[int]
+    regs: Final[Dict[str, int]]
+
+
 class BreakpointHit:
     step: Final[int]
     pc: Final[int]
@@ -115,6 +131,7 @@ class EmulationResult:
     observed_indirect_edges: Final[Dict[int, List[int]]]
     snapshots: Final[Dict[int, bytes]]
     mem_writes: Final[List[MemWriteEvent]]
+    mem_reads: Final[List[MemReadEvent]]
     bp_hits: Final[List[BreakpointHit]]
     error: Final[str]
     def apply_snapshots(self, overlay: Any, const: bool = True, label: str = "emu_snap") -> None: ...
@@ -225,12 +242,14 @@ class Win32ApiSig:
     is_fastcall: Final[bool]
     is_noreturn: Final[bool]
     is_variadic: Final[bool]
+    is_x64_only: Final[bool]
     stack_bytes: Final[int]
     x86_stdcall_pop_bytes: Final[int]
 
 
 class ConcolicStateProxy:
     pc: Final[int]
+    from_va: Final[int]
     def reg(self, name: str) -> Optional[int]: ...
     def mem(self, va: int, size: int = 8) -> Optional[int]: ...
 
@@ -240,7 +259,15 @@ class MemoryArena:
     base_va: int
     size: int
     thread_private: bool
-    def __init__(self, name: str, base_va: int, size: int, thread_private: bool = False) -> None: ...
+    assume_isolated: bool
+    def __init__(
+        self,
+        name: str,
+        base_va: int,
+        size: int,
+        thread_private: bool = False,
+        assume_isolated: bool = False,
+    ) -> None: ...
 
 
 class StateExpr:
@@ -286,6 +313,7 @@ class CallEffect:
     is_noreturn: bool
     is_variadic: bool
     clobber_writable_image: bool
+    clobber_constant_memory: bool
     clobber_ranges: List[Tuple[int, int]]
     preserved_regs: List[str]
     def __init__(
@@ -300,6 +328,7 @@ class CallEffect:
         clobber_ranges: Sequence[Tuple[int, int]] = (),
         preserved_regs: Sequence[str] = (),
         is_variadic: bool = False,
+        clobber_constant_memory: bool = False,
     ) -> None: ...
     def to_dict(self) -> Dict[str, Any]: ...
 
@@ -416,7 +445,136 @@ class NativeConcolicReport:
     ret_sites: Final[Tuple[ConcolicRetSite, ...]]
     unknown_apis: Final[Tuple[UnknownApiDiagnostic, ...]]
     resolved_indirect: Final[Dict[int, List[int]]]
+    walk_profile: Final[ConcolicWalkProfile]
+    dirty_blocks: Final[Tuple[str, ...]]
     session: Final[Optional[NativeSession]]
+
+
+class IndirectSiteBlocker:
+    site_id: Final[int]
+    block_name: Final[str]
+    insn_va: Final[int]
+    xfer_kind: Final[str]
+    target_ssa_name: Final[str]
+    reason: Final[str]
+    detail: Final[str]
+    suggestion: Final[str]
+    blocking_sources: Final[List[str]]
+    blocking_vas: Final[List[int]]
+    candidate_targets: Final[List[int]]
+    cone_depth: Final[int]
+    cone_nodes: Final[int]
+
+
+class GlobalMemoryCluster:
+    base_va: Final[int]
+    end_va: Final[int]
+    size_bytes: Final[int]
+    region_name: Final[str]
+    mutability: Final[str]
+    classification: Final[str]
+    load_count: Final[int]
+    store_count: Final[int]
+    atomic_count: Final[int]
+    distinct_offsets: Final[int]
+    has_dynamic_offset: Final[bool]
+    escapes_to_call: Final[bool]
+    written_before_read: Final[bool]
+    restored_or_zeroed_on_exit: Final[bool]
+    suggestion: Final[str]
+
+
+class ResidualLoadExample:
+    block_name: Final[str]
+    ssa_name: Final[str]
+    insn_va: Final[int]
+    load_bits: Final[int]
+    const_va: Final[Optional[int]]
+    detail: Final[str]
+
+
+class ResidualLoadGroup:
+    reason: Final[str]
+    count: Final[int]
+    suggestion: Final[str]
+    blockers: Final[List[str]]
+    examples: Final[List[ResidualLoadExample]]
+
+
+class ResidualLoadReport:
+    total_target_loads: Final[int]
+    groups: Final[List[ResidualLoadGroup]]
+
+
+class WalkHotVa:
+    va: Final[int]
+    node_count: Final[int]
+    total_revisits: Final[int]
+    max_splits: Final[int]
+    is_loop_header: Final[bool]
+
+
+class WalkLoopHeaderInfo:
+    va: Final[int]
+    revisit_count: Final[int]
+    widened_regs: Final[List[str]]
+    widened_stack_slots: Final[int]
+
+
+class WalkExternalCallSummary:
+    target_va: Final[int]
+    symbol_name: Final[str]
+    call_count: Final[int]
+    abi_known: Final[bool]
+    preserves_const_overlay: Final[bool]
+
+
+class ConcolicWalkProfile:
+    budget_hit: Final[str]
+    budget_hit_va: Final[int]
+    total_live_nodes: Final[int]
+    loop_header_count: Final[int]
+    hot_vas: Final[Tuple[WalkHotVa, ...]]
+    loop_headers: Final[Tuple[WalkLoopHeaderInfo, ...]]
+    external_calls: Final[Tuple[WalkExternalCallSummary, ...]]
+
+
+class PDataCalleeInfo:
+    begin_va: Final[int]
+    end_va: Final[int]
+    size: Final[int]
+    name: Final[str]
+    section_name: Final[str]
+    is_entry_function: Final[bool]
+    has_direct_call_from_range: Final[bool]
+
+
+class CallGraphEdge:
+    from_va: Final[int]
+    call_site_va: Final[int]
+    to_va: Final[int]
+    kind: Final[str]
+    target_name: Final[str]
+    target_section: Final[str]
+
+
+class CallGraphNode:
+    va: Final[int]
+    end_va: Final[int]
+    name: Final[str]
+    section_name: Final[str]
+    is_iat: Final[bool]
+    is_vm_section: Final[bool]
+    depth: Final[int]
+    in_degree: Final[int]
+    out_degree: Final[int]
+
+
+class StaticCallGraph:
+    root_va: Final[int]
+    nodes: Final[Tuple[CallGraphNode, ...]]
+    edges: Final[Tuple[CallGraphEdge, ...]]
+    bottom_up_order: Final[List[int]]
 
 
 class NativeIndirectResolveReport:
@@ -462,12 +620,14 @@ class LiftedModule:
     def from_ir_like(orig: LiftedModule, ir_text: str) -> LiftedModule: ...
     def ir_string(self) -> str: ...
     def bitcode(self) -> bytes: ...
+    def clone(self) -> LiftedModule: ...
+    def link(self, other: LiftedModule, internalize: bool = False, always_inline: bool = False) -> None: ...
     def image_bounds(self) -> Tuple[int, int]: ...
     def external_call_targets(self) -> List[int]: ...
     def metrics(self) -> IRMetrics: ...
     def extern_symbols(self) -> Dict[str, int]: ...
     def verify(self) -> Tuple[bool, str]: ...
-    def emit_coff(self) -> bytes: ...
+    def emit_coff(self, allow_preview: bool = False) -> bytes: ...
     def inspect_blocks(self, ir_version: Optional[int] = None) -> List[IRBasicBlock]: ...
     def fold_load_const(self, bb_index: int, inst_index: int, value: int) -> bool: ...
     def fold_table_load(
@@ -504,11 +664,22 @@ class LiftedModule:
     def prune_covered_switches(self) -> int: ...
     def canonicalize_constant_calls(self, va_ranges: Optional[Sequence[Tuple[int, int]]] = None) -> int: ...
     def split_overlapping_allocas(self) -> int: ...
-    def fold_overlay(self, overlay: OverlayMap) -> int: ...
-    def fold_luts(self, overlay: Optional[OverlayMap] = None, max_combos: int = 65536) -> int: ...
+    def fold_overlay(self, overlay: OverlayMap, trust_const: bool = False) -> int: ...
+    def fold_luts(
+        self, overlay: Optional[OverlayMap] = None, max_combos: int = 65536, trust_const: bool = False
+    ) -> int: ...
     def promote_stack(self) -> int: ...
     def cleanup_partial_regs(self) -> int: ...
     def find_dispatchers(self) -> List[DispatcherInfo]: ...
+    def diagnose_indirect_sites(
+        self, overlay: Optional[OverlayMap] = None, site_id: int = 0
+    ) -> List[IndirectSiteBlocker]: ...
+    def inspect_global_memory(
+        self, overlay: Optional[OverlayMap] = None, cluster_gap_bytes: int = 64
+    ) -> List[GlobalMemoryCluster]: ...
+    def diagnose_residual_loads(
+        self, overlay: Optional[OverlayMap] = None, max_examples: int = 8
+    ) -> ResidualLoadReport: ...
     def specialize_paths(
         self,
         target_blocks: Optional[Sequence[str]] = None,
@@ -522,6 +693,7 @@ class LiftedModule:
     def propagate_finite_sets(self) -> int: ...
     def fold_flag_compares(self) -> int: ...
     def localize_stack_frame(self) -> int: ...
+    def compact_stack_frame(self) -> int: ...
     def simplify_mba_cobra(
         self,
         verify_smt: bool = True,
@@ -548,6 +720,21 @@ class LiftedModule:
     ) -> int: ...
     def cleanup_split_phis(self) -> int: ...
     def strip_dead_timing(self) -> int: ...
+    def strip_site_bundles(self) -> int: ...
+    def stub_open_sites_for_preview(self, zero_clobber_regs: bool = False) -> int: ...
+    def extract_region(
+        self,
+        block_names: Sequence[str],
+        entry_block: str = "",
+        capture_live_outs: bool = True,
+    ) -> LiftedModule: ...
+    def prove_loop_invariants(
+        self,
+        pipeline: str = "",
+        overlay: Optional[OverlayMap] = None,
+        max_loop_blocks: int = 16,
+        max_iters: int = 8,
+    ) -> int: ...
     def run_passes(self, pipeline: str, overlay: Optional[OverlayMap] = None) -> IRMetrics: ...
 
 
@@ -636,6 +823,10 @@ class Project:
         capture_write_regs: bool = False,
         input_case: Any = None,
         cpuid: Optional[Dict[Union[int, Tuple[int, int]], Sequence[int]]] = None,
+        protect_ranges: Optional[Sequence[Tuple[int, int, str]]] = None,
+        watch_read_ranges: Optional[Sequence[Tuple[int, int]]] = None,
+        max_read_events: int = 4096,
+        capture_read_regs: bool = False,
     ) -> EmulationResult: ...
     def explore_concolic(
         self, config: Any, overlay: Optional[OverlayMap] = None
@@ -648,6 +839,7 @@ class Project:
         site_targets: Optional[Dict[Any, Sequence[int]]] = None,
         prune_dead_sites: Optional[Iterable[int]] = None,
         overlay: Optional[OverlayMap] = None,
+        probe_resume_ir_state: bool = True,
     ) -> NativeConcolicReport: ...
     def iat_callee_effects(
         self,
@@ -659,6 +851,22 @@ class Project:
     def explore_concolic_batch(
         self, configs: Sequence[Any], overlay: Optional[OverlayMap] = None
     ) -> List[NativeConcolicReport]: ...
+    def pdata_callees_in_range(
+        self,
+        entry_va: int,
+        ranges: Sequence[Tuple[int, int]],
+        overlay: Optional[OverlayMap] = None,
+    ) -> List[PDataCalleeInfo]: ...
+    def external_ranges_from_pdata(
+        self, entry_va: int, ranges: Sequence[Tuple[int, int]]
+    ) -> List[Tuple[int, int]]: ...
+    def call_graph(
+        self,
+        root_va: int,
+        max_depth: int = 6,
+        max_nodes: int = 256,
+        overlay: Optional[OverlayMap] = None,
+    ) -> StaticCallGraph: ...
     def differential_test_patched(
         self, va: int, patched_path: str, num_vectors: int = 24
     ) -> DifferentialTestResult: ...
@@ -720,3 +928,5 @@ def lookup_win32_api(name: str) -> Optional[Win32ApiSig]: ...
 def win32_abi_db_size() -> int: ...
 def classify_win32_api_abi(arch: str, name: str) -> str: ...
 def is_call_effect_abi_resolved(arch: str, effect: CallEffect) -> bool: ...
+def load_pass_plugin(path: str) -> PassPluginInfo: ...
+def loaded_pass_plugins() -> List[PassPluginInfo]: ...

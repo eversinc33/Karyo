@@ -21,7 +21,9 @@ from .types import (
     ExperimentDiff,
     InputCase,
     PatchReport,
+    PDataCalleeInfo,
     PDataEntry,
+    StaticCallGraph,
     TriageEntry,
 )
 
@@ -308,6 +310,10 @@ class Project:
         capture_write_regs: bool = False,
         input_case: Optional[InputCase] = None,
         cpuid: Optional[Dict[Union[int, tuple[int, int]], Sequence[int]]] = None,
+        protect_ranges: Optional[Sequence[tuple[int, int, str]]] = None,
+        watch_read_ranges: Optional[Sequence[tuple[int, int]]] = None,
+        max_read_events: int = 4096,
+        capture_read_regs: bool = False,
     ) -> EmulationResult:
         va = self._resolve_va(va_or_fn)
         ov_handle = overlay._handle if overlay is not None else None
@@ -332,6 +338,10 @@ class Project:
             bool(capture_write_regs),
             input_case,
             cpuid,
+            protect_ranges,
+            list(watch_read_ranges) if watch_read_ranges is not None else None,
+            max_read_events,
+            bool(capture_read_regs),
         )
 
     def _build_concolic_result(
@@ -375,6 +385,8 @@ class Project:
             ret_sites=rep.ret_sites,
             unknown_apis=rep.unknown_apis,
             resolved_indirect=rep.resolved_indirect,
+            walk_profile=rep.walk_profile,
+            dirty_blocks=rep.dirty_blocks,
             session=session,
         )
 
@@ -399,6 +411,7 @@ class Project:
         site_targets: Optional[Dict[Any, Sequence[int]]] = None,
         prune_dead_sites: Optional[Iterable[int]] = None,
         overlay: Optional[OverlayMap] = None,
+        probe_resume_ir_state: bool = True,
     ) -> ConcolicResult:
         ov_handle = overlay._handle if overlay is not None else None
         eff_cfg = config if config is not None else default_config
@@ -409,6 +422,7 @@ class Project:
             {k: [int(x) for x in v] for k, v in site_targets.items()} if site_targets is not None else None,
             {int(x) for x in prune_dead_sites} if prune_dead_sites is not None else None,
             ov_handle,
+            bool(probe_resume_ir_state),
         )
         return self._build_concolic_result(rep, config=eff_cfg, va=va)
 
@@ -488,6 +502,40 @@ class Project:
         ov_handle = overlay._handle if overlay is not None else None
         reps = self._handle.explore_concolic_batch(configs, ov_handle)
         return [self._build_concolic_result(rep, config=c, va=c.entry_va) for c, rep in zip(configs, reps)]
+
+    def pdata_callees_in_range(
+        self,
+        entry: Union[int, str, Function],
+        ranges: Sequence[tuple[int, int]],
+        *,
+        overlay: Optional[OverlayMap] = None,
+    ) -> List[PDataCalleeInfo]:
+        """List all `.pdata` functions intersecting `ranges`, tagging the entry function and direct callees."""
+        entry_va = self._resolve_va(entry)
+        ov_handle = overlay._handle if overlay is not None else None
+        return list(self._handle.pdata_callees_in_range(entry_va, [(int(lo), int(hi)) for lo, hi in ranges], ov_handle))
+
+    def external_ranges_from_pdata(
+        self,
+        entry: Union[int, str, Function],
+        ranges: Sequence[tuple[int, int]],
+    ) -> List[tuple[int, int]]:
+        """Return `[(begin_va, end_va), ...]` for sibling `.pdata` functions in `ranges` excluding `entry`."""
+        entry_va = self._resolve_va(entry)
+        return list(self._handle.external_ranges_from_pdata(entry_va, [(int(lo), int(hi)) for lo, hi in ranges]))
+
+    def call_graph(
+        self,
+        root: Union[int, str, Function],
+        *,
+        max_depth: int = 6,
+        max_nodes: int = 256,
+        overlay: Optional[OverlayMap] = None,
+    ) -> StaticCallGraph:
+        """Build a bounded static call/tail-jump/VM-entry/IAT graph with deterministic leaf-first order."""
+        root_va = self._resolve_va(root)
+        ov_handle = overlay._handle if overlay is not None else None
+        return self._handle.call_graph(root_va, int(max_depth), int(max_nodes), ov_handle)
 
     def patch_binary(
         self,

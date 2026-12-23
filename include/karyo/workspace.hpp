@@ -14,10 +14,8 @@ namespace karyo {
 /// Supports Git-style transactional experiments (checkpoint, commit, rollback, branch, diff).
 class Workspace {
  public:
-  static std::unique_ptr<Workspace> create(const std::string& workspace_dir,
-                                           const std::string& binary_path,
-                                           Arch arch, VA image_base, VA entry_point,
-                                           const std::string& sha256);
+  static std::unique_ptr<Workspace> create(const std::string& workspace_dir, const std::string& binary_path, Arch arch,
+                                           VA image_base, VA entry_point, const std::string& sha256);
   static std::unique_ptr<Workspace> open(const std::string& workspace_dir);
   ~Workspace();
 
@@ -34,6 +32,10 @@ class Workspace {
   // Content-addressed zstd blob store
   std::string put_blob(const std::vector<uint8_t>& raw);
   std::optional<std::vector<uint8_t>> get_blob(const std::string& hash) const;
+
+  // Raw-code project image persistence (used when binary_path() == "<raw>")
+  void set_raw_code(const std::vector<uint8_t>& code);
+  std::optional<std::vector<uint8_t>> raw_code() const;
 
   // Function registry
   void upsert_function(const FunctionInfo& fn);
@@ -52,8 +54,7 @@ class Workspace {
 
   /// Commits staged function states (IR, overlays, metrics) to the current branch,
   /// optionally fast-forwarding parent branch if inside an experiment.
-  std::string commit_experiment(const std::string& message,
-                                const std::string& metrics_json = "{}");
+  std::string commit_experiment(const std::string& message, const std::string& metrics_json = "{}");
 
   /// Aborts/rolls back the active experiment back to its base branch & commit.
   void rollback_experiment();
@@ -63,17 +64,13 @@ class Workspace {
 
   // Per-function versioned artifacts (scoped to current commit / working state)
   void save_function_ir(VA va, const std::vector<uint8_t>& bitcode, const IRMetrics& metrics);
-  std::optional<std::vector<uint8_t>> load_function_ir(VA va,
-                                                       const std::string& commit_ref = "") const;
-  std::optional<IRMetrics> load_function_metrics(VA va,
-                                                 const std::string& commit_ref = "") const;
+  std::optional<std::vector<uint8_t>> load_function_ir(VA va, const std::string& commit_ref = "") const;
+  std::optional<IRMetrics> load_function_metrics(VA va, const std::string& commit_ref = "") const;
 
   void save_function_overlay(VA va, const OverlayMap& overlay);
-  std::optional<OverlayMap> load_function_overlay(VA va,
-                                                  const std::string& commit_ref = "") const;
+  std::optional<OverlayMap> load_function_overlay(VA va, const std::string& commit_ref = "") const;
 
-  ExperimentDiff diff_function(VA va, const std::string& from_ref,
-                               const std::string& to_ref = "") const;
+  ExperimentDiff diff_function(VA va, const std::string& from_ref, const std::string& to_ref = "") const;
 
  private:
   Workspace() = default;

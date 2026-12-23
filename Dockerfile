@@ -45,12 +45,13 @@ RUN cmake -B /opt/karyo/build -G Ninja \
     && cmake --build /opt/karyo/build -j"$(nproc)" \
     && ctest --test-dir /opt/karyo/build --output-on-failure
 
-# ---- Slim Runtime Stage ----
+# ---- Runtime Stage (includes g++ & llvm-19-dev for compiling native LLVM pass plugins) ----
 FROM ubuntu:24.04 AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    g++ \
     libgmp10 \
     libllvm19 \
     libmpfr6 \
@@ -58,6 +59,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libunicorn2t64 \
     libzstd1 \
     libzydis4.0t64 \
+    llvm-19-dev \
     python3 \
     python3-pytest \
     python3-setuptools \

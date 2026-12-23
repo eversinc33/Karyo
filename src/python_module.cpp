@@ -13,6 +13,7 @@
 #include <karyo/cobra_mba.hpp>
 #include <karyo/concolic_explorer.hpp>
 #include <karyo/intrinsics.hpp>
+#include <karyo/ir_diagnostics.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/project.hpp>
 #include <karyo/smt_engine.hpp>
@@ -22,6 +23,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -297,6 +299,72 @@ std::vector<uint64_t> parse_u64_mask_vec(nb::handle obj) {
   return out;
 }
 
+karyo::MemPerm parse_mem_perm_string(const std::string& s) {
+  if (s.find('\0') != std::string::npos) {
+    throw nb::value_error("Invalid memory permission string containing NUL: expected only 'r', 'w', 'x', or '-'");
+  }
+  karyo::MemPerm perm = karyo::MemPerm::None;
+  for (char c : s) {
+    if (c == '-') continue;
+    karyo::MemPerm flag = karyo::MemPerm::None;
+    if (c == 'r' || c == 'R') {
+      flag = karyo::MemPerm::Read;
+    } else if (c == 'w' || c == 'W') {
+      flag = karyo::MemPerm::Write;
+    } else if (c == 'x' || c == 'X') {
+      flag = karyo::MemPerm::Exec;
+    } else {
+      throw nb::value_error(
+          ("Invalid memory permission string '" + s + "': expected only 'r', 'w', 'x', or '-'").c_str());
+    }
+    if (karyo::has_perm(perm, flag)) {
+      throw nb::value_error(("Duplicate permission flag in memory permission string '" + s + "'").c_str());
+    }
+    perm = perm | flag;
+  }
+  return perm;
+}
+
+std::vector<karyo::MemProtectRange> parse_protect_ranges(nb::handle obj) {
+  std::vector<karyo::MemProtectRange> out;
+  if (!obj || obj.is_none()) return out;
+  if (PyUnicode_Check(obj.ptr()) || PyBytes_Check(obj.ptr()) || PyByteArray_Check(obj.ptr())) {
+    throw nb::type_error("protect_ranges must be a sequence of (va, size, perm) tuples");
+  }
+  for (nb::handle item : nb::iter(obj)) {
+    if (PyUnicode_Check(item.ptr()) || PyBytes_Check(item.ptr()) || PyByteArray_Check(item.ptr()) ||
+        !nb::isinstance<nb::sequence>(item)) {
+      throw nb::type_error("protect_ranges entries must be (va, size, perm) 3-element sequences");
+    }
+    nb::sequence seq = nb::cast<nb::sequence>(item);
+    if (nb::len(seq) != 3) {
+      throw nb::value_error("protect_ranges entries must be (va, size, perm) 3-tuples");
+    }
+    nb::object va_obj = seq[0];
+    nb::object sz_obj = seq[1];
+    nb::object perm_obj = seq[2];
+    if (PyBool_Check(va_obj.ptr())) {
+      throw nb::type_error("protect_ranges va must be uint64 int, not bool");
+    }
+    if (PyBool_Check(sz_obj.ptr())) {
+      throw nb::type_error("protect_ranges size must be uint64 int, not bool");
+    }
+    if (!PyUnicode_Check(perm_obj.ptr())) {
+      throw nb::type_error("protect_ranges perm must be str");
+    }
+    uint64_t pr_va = cast_or_type_error<uint64_t>(va_obj, "protect_ranges va must be non-negative uint64");
+    uint64_t pr_sz = cast_or_type_error<uint64_t>(sz_obj, "protect_ranges size must be non-negative uint64");
+    if constexpr (sizeof(size_t) < sizeof(uint64_t)) {
+      if (pr_sz > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        throw nb::value_error("protect_ranges size exceeds size_t maximum");
+      }
+    }
+    std::string pr_perm = nb::cast<std::string>(perm_obj);
+    out.push_back(karyo::MemProtectRange{pr_va, static_cast<size_t>(pr_sz), parse_mem_perm_string(pr_perm)});
+  }
+  return out;
+}
+
 nb::dict instruction_to_dict(const karyo::InstructionInfo& ii) {
   nb::list ops;
   for (const auto& op : ii.operands) {
@@ -342,6 +410,7 @@ nb::dict call_effect_to_dict(const karyo::CallEffect& ce) {
   d["is_noreturn"] = ce.is_noreturn;
   d["is_variadic"] = ce.is_variadic;
   d["clobber_writable_image"] = ce.clobber_writable_image;
+  d["clobber_constant_memory"] = ce.clobber_constant_memory;
   d["clobber_ranges"] = ce.clobber_ranges;
   d["preserved_regs"] = ce.preserved_regs;
   return d;
@@ -380,6 +449,8 @@ karyo::CallEffect parse_call_effect_py(nb::handle obj) {
     if (d.contains("is_variadic") && !d["is_variadic"].is_none()) ce.is_variadic = py_to_bool(d["is_variadic"]);
     if (d.contains("clobber_writable_image") && !d["clobber_writable_image"].is_none())
       ce.clobber_writable_image = py_to_bool(d["clobber_writable_image"]);
+    if (d.contains("clobber_constant_memory") && !d["clobber_constant_memory"].is_none())
+      ce.clobber_constant_memory = py_to_bool(d["clobber_constant_memory"]);
     if (d.contains("clobber_ranges") && !d["clobber_ranges"].is_none())
       ce.clobber_ranges =
           parse_u64_pair_iter(d["clobber_ranges"], "CallEffect.clobber_ranges items must be (int, int)");
@@ -545,11 +616,15 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
   // ConcolicIndirectSpec
   nb::object ind = cfg.attr("indirect");
   opts.indirect.finite_domain = py_to_bool(ind.attr("finite_domain"));
+  opts.indirect.image_loads_in_walk = py_to_bool(ind.attr("image_loads_in_walk"));
   opts.indirect.max_rounds = nb::cast<uint32_t>(ind.attr("max_rounds"));
   opts.indirect.use_smt = py_to_bool(ind.attr("use_smt"));
   opts.indirect.smt_timeout_ms = nb::cast<uint32_t>(ind.attr("smt_timeout_ms"));
   opts.indirect.smt_max_blocks = nb::cast<uint32_t>(ind.attr("smt_max_blocks"));
+  opts.indirect.max_refine_blocks = nb::cast<uint32_t>(ind.attr("max_refine_blocks"));
   opts.indirect.recover_rsp_on_resume = py_to_bool(ind.attr("recover_rsp_on_resume"));
+  opts.indirect.recover_regs = py_to_bool(ind.attr("recover_regs"));
+  opts.indirect.refine_fold_luts = py_to_bool(ind.attr("refine_fold_luts"));
 
   // ConcolicPostOptSpec
   nb::object po = cfg.attr("post_opt");
@@ -557,19 +632,22 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
     std::string lv = nb::cast<std::string>(po.attr("level"));
     if (lv == "full") {
       opts.post_opt.level = karyo::ConcolicOptLevel::Full;
+    } else if (lv == "minimal") {
+      opts.post_opt.level = karyo::ConcolicOptLevel::Minimal;
     } else if (lv == "regs_only") {
       opts.post_opt.level = karyo::ConcolicOptLevel::RegsOnly;
     } else if (lv == "none") {
       opts.post_opt.level = karyo::ConcolicOptLevel::None;
     } else {
       throw nb::value_error(
-          ("ConcolicPostOptSpec.level must be 'full', 'regs_only', or 'none', got '" + lv + "'").c_str());
+          ("ConcolicPostOptSpec.level must be 'full', 'minimal', 'regs_only', or 'none', got '" + lv + "'").c_str());
     }
   }
   opts.post_opt.pipeline = nb::cast<std::string>(po.attr("pipeline"));
   opts.post_opt.run_cobra_mba = py_to_bool(po.attr("run_cobra_mba"));
   opts.post_opt.fold_luts_before_gvn = py_to_bool(po.attr("fold_luts_before_gvn"));
   opts.post_opt.attach_dynamic_arena_accesses = py_to_bool(po.attr("attach_dynamic_arena_accesses"));
+  opts.post_opt.keep_site_bundles = py_to_bool(po.attr("keep_site_bundles"));
 
   // NodeKeySpec
   nb::object nk = cfg.attr("node_key");
@@ -647,6 +725,22 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
   opts.call_boundary.stack_out_param_sync_bytes = nb::cast<uint64_t>(cb.attr("stack_out_param_sync_bytes"));
   opts.call_boundary.auto_noop_security_cookie = py_to_bool(cb.attr("auto_noop_security_cookie"));
   opts.call_boundary.speculative_indirect_tail_calls = py_to_bool(cb.attr("speculative_indirect_tail_calls"));
+  {
+    nb::object mica = cb.attr("max_inferred_call_arity");
+    if (PyBool_Check(mica.ptr()) || !PyLong_Check(mica.ptr())) {
+      throw nb::type_error("CallBoundarySpec.max_inferred_call_arity must be an int");
+    }
+    int overflow = 0;
+    const long long val = PyLong_AsLongLongAndOverflow(mica.ptr(), &overflow);
+    if (val == -1 && PyErr_Occurred()) throw nb::python_error();
+    if (overflow < 0 || (overflow == 0 && val < 0)) {
+      throw nb::value_error("CallBoundarySpec.max_inferred_call_arity must be >= 0");
+    }
+    if (overflow > 0 || static_cast<unsigned long long>(val) > std::numeric_limits<uint32_t>::max()) {
+      throw nb::value_error("CallBoundarySpec.max_inferred_call_arity exceeds uint32 range");
+    }
+    opts.call_boundary.max_inferred_call_arity = static_cast<uint32_t>(val);
+  }
   if (nb::object cc = cb.attr("custom_call_fn"); !cc.is_none()) {
     if (!PyCallable_Check(cc.ptr())) throw nb::type_error("CallBoundarySpec.custom_call_fn must be callable");
     auto slot = std::make_shared<PyCallbackSlot>(std::move(cc));
@@ -665,8 +759,8 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
         if (res.is_none()) return std::nullopt;
         karyo::CallEffect ce = parse_call_effect_py(res);
         if (!ce.symbol_name.empty() || ce.calling_conv != karyo::X86CallingConv::Auto || ce.stdcall_pop_bytes > 0 ||
-            ce.ret_bits > 0 || ce.is_noreturn || ce.clobber_writable_image || !ce.clobber_ranges.empty() ||
-            !ce.preserved_regs.empty()) {
+            ce.ret_bits > 0 || ce.is_noreturn || ce.clobber_writable_image || ce.clobber_constant_memory ||
+            !ce.clobber_ranges.empty() || !ce.preserved_regs.empty()) {
           return ce;
         }
         return std::nullopt;
@@ -709,6 +803,8 @@ struct NativeConcolicReport {
   std::vector<karyo::ConcolicRetSite> ret_sites;
   std::vector<karyo::UnknownApiDiagnostic> unknown_apis;
   std::unordered_map<karyo::VA, std::vector<karyo::VA>> resolved_indirect;
+  karyo::ConcolicWalkProfile walk_profile;
+  std::vector<std::string> dirty_blocks;
   std::optional<NativeSession> session;
 
   static NativeConcolicReport from(karyo::ConcolicReport&& rep) {
@@ -734,6 +830,8 @@ struct NativeConcolicReport {
     out.ret_sites = std::move(rep.ret_sites);
     out.unknown_apis = std::move(rep.unknown_apis);
     out.resolved_indirect = std::move(rep.resolved_indirect);
+    out.walk_profile = std::move(rep.walk_profile);
+    out.dirty_blocks = std::move(rep.dirty_blocks);
     if (rep.session) out.session = NativeSession{std::move(rep.session)};
     return out;
   }
@@ -861,6 +959,23 @@ NB_MODULE(_karyo_native, m) {
                                        a.intrinsic_count, a.indirect_br_count));
       });
 
+  nb::class_<karyo::PassPluginInfo>(m, "PassPluginInfo")
+      .def_prop_ro("path", [](const karyo::PassPluginInfo& info) { return py_str_lossy(info.path); })
+      .def_prop_ro("name", [](const karyo::PassPluginInfo& info) { return py_str_lossy(info.name); })
+      .def_prop_ro("version", [](const karyo::PassPluginInfo& info) { return py_str_lossy(info.version); })
+      .def("to_dict",
+           [](const karyo::PassPluginInfo& info) {
+             nb::dict d;
+             d["path"] = py_str_lossy(info.path);
+             d["name"] = py_str_lossy(info.name);
+             d["version"] = py_str_lossy(info.version);
+             return d;
+           })
+      .def("__repr__", [](const karyo::PassPluginInfo& info) {
+        return py_str_lossy("PassPluginInfo(name='" + info.name + "', version='" + info.version + "', path='" +
+                            info.path + "')");
+      });
+
   nb::class_<karyo::ExperimentDiff>(m, "ExperimentDiff")
       .def_ro("from_commit", &karyo::ExperimentDiff::from_commit)
       .def_ro("to_commit", &karyo::ExperimentDiff::to_commit)
@@ -877,26 +992,20 @@ NB_MODULE(_karyo_native, m) {
       .def_ro("code_size", &karyo::PatchedFunctionRecord::code_size)
       .def_ro("relocations_applied", &karyo::PatchedFunctionRecord::relocations_applied);
 
+  static const auto va_map = [](const auto& map, bool hex) {
+    nb::dict d;
+    for (const auto& [k, v] : map)
+      d[py_str_lossy(k)] = hex ? nb::cast(hex_str(v)) : nb::cast(v);
+    return d;
+  };
   nb::class_<karyo::PatchReport>(m, "PatchReport")
       .def_prop_ro("output_path", [](const karyo::PatchReport& r) { return py_str_lossy(r.output_path); })
       .def_ro("karyo_section_va", &karyo::PatchReport::karyo_section_va)
       .def_ro("karyo_section_size", &karyo::PatchReport::karyo_section_size)
       .def_ro("base_relocations_added", &karyo::PatchReport::base_relocations_added)
       .def_ro("functions", &karyo::PatchReport::functions)
-      .def_prop_ro("import_iat_vas",
-                   [](const karyo::PatchReport& r) {
-                     nb::dict d;
-                     for (const auto& [k, v] : r.import_iat_vas)
-                       d[py_str_lossy(k)] = v;
-                     return d;
-                   })
-      .def_prop_ro("import_thunk_vas",
-                   [](const karyo::PatchReport& r) {
-                     nb::dict d;
-                     for (const auto& [k, v] : r.import_thunk_vas)
-                       d[py_str_lossy(k)] = v;
-                     return d;
-                   })
+      .def_prop_ro("import_iat_vas", [](const karyo::PatchReport& r) { return va_map(r.import_iat_vas, false); })
+      .def_prop_ro("import_thunk_vas", [](const karyo::PatchReport& r) { return va_map(r.import_thunk_vas, false); })
       .def_ro("raw_patches_applied", &karyo::PatchReport::raw_patches_applied)
       .def_ro("import_rewrites_applied", &karyo::PatchReport::import_rewrites_applied)
       .def("to_dict", [](const karyo::PatchReport& r) {
@@ -910,37 +1019,33 @@ NB_MODULE(_karyo_native, m) {
           fd["relocations_applied"] = f.relocations_applied;
           funcs.append(std::move(fd));
         }
-        nb::dict iat, thk;
-        for (const auto& [k, v] : r.import_iat_vas)
-          iat[py_str_lossy(k)] = hex_str(v);
-        for (const auto& [k, v] : r.import_thunk_vas)
-          thk[py_str_lossy(k)] = hex_str(v);
         nb::dict d;
         d["output_path"] = py_str_lossy(r.output_path);
         d["karyo_section_va"] = hex_str(r.karyo_section_va);
         d["karyo_section_size"] = r.karyo_section_size;
         d["base_relocations_added"] = r.base_relocations_added;
         d["functions"] = std::move(funcs);
-        d["import_iat_vas"] = std::move(iat);
-        d["import_thunk_vas"] = std::move(thk);
+        d["import_iat_vas"] = va_map(r.import_iat_vas, true);
+        d["import_thunk_vas"] = va_map(r.import_thunk_vas, true);
         d["raw_patches_applied"] = r.raw_patches_applied;
         d["import_rewrites_applied"] = r.import_rewrites_applied;
         return d;
       });
-
   nb::class_<karyo::PDataEntry>(m, "PDataEntry")
       .def_ro("start_va", &karyo::PDataEntry::start_va)
       .def_ro("end_va", &karyo::PDataEntry::end_va)
       .def_ro("unwind_va", &karyo::PDataEntry::unwind_va);
-
-  nb::class_<karyo::MemWriteEvent>(m, "MemWriteEvent")
-      .def_ro("step", &karyo::MemWriteEvent::step)
-      .def_ro("pc", &karyo::MemWriteEvent::pc)
-      .def_ro("addr", &karyo::MemWriteEvent::addr)
-      .def_ro("size", &karyo::MemWriteEvent::size)
-      .def_ro("value", &karyo::MemWriteEvent::value)
-      .def_ro("regs", &karyo::MemWriteEvent::regs);
-
+  auto bind_mem_event = [&]<typename T>(const char* name) {
+    nb::class_<T>(m, name)
+        .def_ro("step", &T::step)
+        .def_ro("pc", &T::pc)
+        .def_ro("addr", &T::addr)
+        .def_ro("size", &T::size)
+        .def_ro("value", &T::value)
+        .def_ro("regs", &T::regs);
+  };
+  bind_mem_event.template operator()<karyo::MemWriteEvent>("MemWriteEvent");
+  bind_mem_event.template operator()<karyo::MemReadEvent>("MemReadEvent");
   nb::class_<karyo::BreakpointHit>(m, "BreakpointHit")
       .def_ro("step", &karyo::BreakpointHit::step)
       .def_ro("pc", &karyo::BreakpointHit::pc)
@@ -962,6 +1067,7 @@ NB_MODULE(_karyo_native, m) {
                      return d;
                    })
       .def_ro("mem_writes", &karyo::EmulationResult::mem_writes)
+      .def_ro("mem_reads", &karyo::EmulationResult::mem_reads)
       .def_ro("bp_hits", &karyo::EmulationResult::bp_hits)
       .def_ro("error", &karyo::EmulationResult::error)
       .def(
@@ -1129,20 +1235,22 @@ NB_MODULE(_karyo_native, m) {
       .def_ro("is_fastcall", &karyo::Win32ApiSig::is_fastcall)
       .def_ro("is_noreturn", &karyo::Win32ApiSig::is_noreturn)
       .def_ro("is_variadic", &karyo::Win32ApiSig::is_variadic)
+      .def_ro("is_x64_only", &karyo::Win32ApiSig::is_x64_only)
       .def_ro("stack_bytes", &karyo::Win32ApiSig::stack_bytes)
       .def_prop_ro("x86_stdcall_pop_bytes", &karyo::Win32ApiSig::x86_stdcall_pop_bytes)
       .def("__repr__", [](const karyo::Win32ApiSig& s) {
+        auto tf = [](bool b) { return b ? "True" : "False"; };
         std::ostringstream ss;
-        ss << "Win32ApiSig(num_args=" << static_cast<unsigned>(s.num_args)
-           << ", is_stdcall=" << (s.is_stdcall ? "True" : "False")
-           << ", is_fastcall=" << (s.is_fastcall ? "True" : "False")
-           << ", is_noreturn=" << (s.is_noreturn ? "True" : "False")
-           << ", is_variadic=" << (s.is_variadic ? "True" : "False") << ", stack_bytes=" << s.stack_bytes << ")";
+        ss << "Win32ApiSig(num_args=" << static_cast<unsigned>(s.num_args) << ", is_stdcall=" << tf(s.is_stdcall)
+           << ", is_fastcall=" << tf(s.is_fastcall) << ", is_noreturn=" << tf(s.is_noreturn)
+           << ", is_variadic=" << tf(s.is_variadic) << ", is_x64_only=" << tf(s.is_x64_only)
+           << ", stack_bytes=" << s.stack_bytes << ")";
         return ss.str();
       });
 
   nb::class_<StateViewHandle>(m, "ConcolicStateProxy")
       .def_prop_ro("pc", [](const StateViewHandle& h) { return h.require_live().pc(); })
+      .def_prop_ro("from_va", [](const StateViewHandle& h) { return h.require_live().from_va(); })
       .def(
           "reg", [](const StateViewHandle& h, const std::string& name) { return h.require_live().read_reg(name); },
           nb::arg("name"))
@@ -1152,12 +1260,13 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("va"), nb::arg("size") = 8);
 
   nb::class_<karyo::MemoryArenaSpec>(m, "MemoryArena")
-      .def(nb::init<std::string, karyo::VA, uint64_t, bool>(), nb::arg("name"), nb::arg("base_va"), nb::arg("size"),
-           nb::arg("thread_private") = false)
+      .def(nb::init<std::string, karyo::VA, uint64_t, bool, bool>(), nb::arg("name"), nb::arg("base_va"),
+           nb::arg("size"), nb::arg("thread_private") = false, nb::arg("assume_isolated") = false)
       .def_rw("name", &karyo::MemoryArenaSpec::name)
       .def_rw("base_va", &karyo::MemoryArenaSpec::base_va)
       .def_rw("size", &karyo::MemoryArenaSpec::size)
-      .def_rw("thread_private", &karyo::MemoryArenaSpec::thread_private);
+      .def_rw("thread_private", &karyo::MemoryArenaSpec::thread_private)
+      .def_rw("assume_isolated", &karyo::MemoryArenaSpec::assume_isolated);
 
   auto make_bin = [](karyo::StateExprKind k) {
     return [k](std::shared_ptr<karyo::StateExpr> self, nb::handle other) -> std::shared_ptr<karyo::StateExpr> {
@@ -1231,7 +1340,7 @@ NB_MODULE(_karyo_native, m) {
           [](karyo::CallEffect* self, std::string symbol_name, int arity, uint32_t stdcall_pop_bytes,
              std::string calling_conv, uint32_t ret_bits, bool is_noreturn, bool clobber_writable_image,
              std::vector<std::pair<karyo::VA, uint64_t>> clobber_ranges, std::vector<std::string> preserved_regs,
-             bool is_variadic) {
+             bool is_variadic, bool clobber_constant_memory) {
             new (self) karyo::CallEffect{
                 std::move(symbol_name),
                 arity,
@@ -1241,6 +1350,7 @@ NB_MODULE(_karyo_native, m) {
                 is_noreturn,
                 is_variadic,
                 clobber_writable_image,
+                clobber_constant_memory,
                 std::move(clobber_ranges),
                 std::move(preserved_regs),
             };
@@ -1249,7 +1359,8 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("calling_conv") = "auto", nb::arg("ret_bits") = 0, nb::arg("is_noreturn") = false,
           nb::arg("clobber_writable_image") = false,
           nb::arg("clobber_ranges") = std::vector<std::pair<karyo::VA, uint64_t>>{},
-          nb::arg("preserved_regs") = std::vector<std::string>{}, nb::arg("is_variadic") = false)
+          nb::arg("preserved_regs") = std::vector<std::string>{}, nb::arg("is_variadic") = false,
+          nb::arg("clobber_constant_memory") = false)
       .def_rw("symbol_name", &karyo::CallEffect::symbol_name)
       .def_rw("arity", &karyo::CallEffect::arity)
       .def_rw("stdcall_pop_bytes", &karyo::CallEffect::stdcall_pop_bytes)
@@ -1260,6 +1371,7 @@ NB_MODULE(_karyo_native, m) {
       .def_rw("is_noreturn", &karyo::CallEffect::is_noreturn)
       .def_rw("is_variadic", &karyo::CallEffect::is_variadic)
       .def_rw("clobber_writable_image", &karyo::CallEffect::clobber_writable_image)
+      .def_rw("clobber_constant_memory", &karyo::CallEffect::clobber_constant_memory)
       .def_rw("clobber_ranges", &karyo::CallEffect::clobber_ranges)
       .def_rw("preserved_regs", &karyo::CallEffect::preserved_regs)
       .def("to_dict", &call_effect_to_dict);
@@ -1462,6 +1574,125 @@ NB_MODULE(_karyo_native, m) {
           },
           nb::arg("bb_index"), nb::arg("inst_index"));
 
+  nb::class_<karyo::ir::IndirectSiteBlocker>(m, "IndirectSiteBlocker")
+      .def_ro("site_id", &karyo::ir::IndirectSiteBlocker::site_id)
+      .def_prop_ro("block_name", [](const karyo::ir::IndirectSiteBlocker& b) { return py_str_lossy(b.block_name); })
+      .def_ro("insn_va", &karyo::ir::IndirectSiteBlocker::insn_va)
+      .def_prop_ro("xfer_kind", [](const karyo::ir::IndirectSiteBlocker& b) { return py_str_lossy(b.xfer_kind); })
+      .def_prop_ro("target_ssa_name",
+                   [](const karyo::ir::IndirectSiteBlocker& b) { return py_str_lossy(b.target_ssa_name); })
+      .def_prop_ro("reason", [](const karyo::ir::IndirectSiteBlocker& b) { return py_str_lossy(b.reason); })
+      .def_prop_ro("detail", [](const karyo::ir::IndirectSiteBlocker& b) { return py_str_lossy(b.detail); })
+      .def_prop_ro("suggestion", [](const karyo::ir::IndirectSiteBlocker& b) { return py_str_lossy(b.suggestion); })
+      .def_prop_ro("blocking_sources",
+                   [](const karyo::ir::IndirectSiteBlocker& b) { return vec_str_lossy_to_list(b.blocking_sources); })
+      .def_ro("blocking_vas", &karyo::ir::IndirectSiteBlocker::blocking_vas)
+      .def_ro("candidate_targets", &karyo::ir::IndirectSiteBlocker::candidate_targets)
+      .def_ro("cone_depth", &karyo::ir::IndirectSiteBlocker::cone_depth)
+      .def_ro("cone_nodes", &karyo::ir::IndirectSiteBlocker::cone_nodes);
+
+  nb::class_<karyo::ir::GlobalMemoryCluster>(m, "GlobalMemoryCluster")
+      .def_ro("base_va", &karyo::ir::GlobalMemoryCluster::base_va)
+      .def_ro("end_va", &karyo::ir::GlobalMemoryCluster::end_va)
+      .def_ro("size_bytes", &karyo::ir::GlobalMemoryCluster::size_bytes)
+      .def_prop_ro("region_name", [](const karyo::ir::GlobalMemoryCluster& c) { return py_str_lossy(c.region_name); })
+      .def_prop_ro("mutability", [](const karyo::ir::GlobalMemoryCluster& c) { return py_str_lossy(c.mutability); })
+      .def_prop_ro("classification",
+                   [](const karyo::ir::GlobalMemoryCluster& c) { return py_str_lossy(c.classification); })
+      .def_ro("load_count", &karyo::ir::GlobalMemoryCluster::load_count)
+      .def_ro("store_count", &karyo::ir::GlobalMemoryCluster::store_count)
+      .def_ro("atomic_count", &karyo::ir::GlobalMemoryCluster::atomic_count)
+      .def_ro("distinct_offsets", &karyo::ir::GlobalMemoryCluster::distinct_offsets)
+      .def_ro("has_dynamic_offset", &karyo::ir::GlobalMemoryCluster::has_dynamic_offset)
+      .def_ro("escapes_to_call", &karyo::ir::GlobalMemoryCluster::escapes_to_call)
+      .def_ro("written_before_read", &karyo::ir::GlobalMemoryCluster::written_before_read)
+      .def_ro("restored_or_zeroed_on_exit", &karyo::ir::GlobalMemoryCluster::restored_or_zeroed_on_exit)
+      .def_prop_ro("suggestion", [](const karyo::ir::GlobalMemoryCluster& c) { return py_str_lossy(c.suggestion); });
+
+  nb::class_<karyo::ir::ResidualLoadExample>(m, "ResidualLoadExample")
+      .def_prop_ro("block_name", [](const karyo::ir::ResidualLoadExample& e) { return py_str_lossy(e.block_name); })
+      .def_prop_ro("ssa_name", [](const karyo::ir::ResidualLoadExample& e) { return py_str_lossy(e.ssa_name); })
+      .def_ro("insn_va", &karyo::ir::ResidualLoadExample::insn_va)
+      .def_ro("load_bits", &karyo::ir::ResidualLoadExample::load_bits)
+      .def_ro("const_va", &karyo::ir::ResidualLoadExample::const_va)
+      .def_prop_ro("detail", [](const karyo::ir::ResidualLoadExample& e) { return py_str_lossy(e.detail); });
+
+  nb::class_<karyo::ir::ResidualLoadGroup>(m, "ResidualLoadGroup")
+      .def_prop_ro("reason", [](const karyo::ir::ResidualLoadGroup& g) { return py_str_lossy(g.reason); })
+      .def_ro("count", &karyo::ir::ResidualLoadGroup::count)
+      .def_prop_ro("suggestion", [](const karyo::ir::ResidualLoadGroup& g) { return py_str_lossy(g.suggestion); })
+      .def_prop_ro("blockers", [](const karyo::ir::ResidualLoadGroup& g) { return vec_str_lossy_to_list(g.blockers); })
+      .def_ro("examples", &karyo::ir::ResidualLoadGroup::examples);
+
+  nb::class_<karyo::ir::ResidualLoadReport>(m, "ResidualLoadReport")
+      .def_ro("total_target_loads", &karyo::ir::ResidualLoadReport::total_target_loads)
+      .def_ro("groups", &karyo::ir::ResidualLoadReport::groups);
+
+  nb::class_<karyo::WalkHotVa>(m, "WalkHotVa")
+      .def_ro("va", &karyo::WalkHotVa::va)
+      .def_ro("node_count", &karyo::WalkHotVa::node_count)
+      .def_ro("total_revisits", &karyo::WalkHotVa::total_revisits)
+      .def_ro("max_splits", &karyo::WalkHotVa::max_splits)
+      .def_ro("is_loop_header", &karyo::WalkHotVa::is_loop_header);
+
+  nb::class_<karyo::WalkLoopHeaderInfo>(m, "WalkLoopHeaderInfo")
+      .def_ro("va", &karyo::WalkLoopHeaderInfo::va)
+      .def_ro("revisit_count", &karyo::WalkLoopHeaderInfo::revisit_count)
+      .def_prop_ro("widened_regs",
+                   [](const karyo::WalkLoopHeaderInfo& h) { return vec_str_lossy_to_list(h.widened_regs); })
+      .def_ro("widened_stack_slots", &karyo::WalkLoopHeaderInfo::widened_stack_slots);
+
+  nb::class_<karyo::WalkExternalCallSummary>(m, "WalkExternalCallSummary")
+      .def_ro("target_va", &karyo::WalkExternalCallSummary::target_va)
+      .def_prop_ro("symbol_name", [](const karyo::WalkExternalCallSummary& c) { return py_str_lossy(c.symbol_name); })
+      .def_ro("call_count", &karyo::WalkExternalCallSummary::call_count)
+      .def_ro("abi_known", &karyo::WalkExternalCallSummary::abi_known)
+      .def_ro("preserves_const_overlay", &karyo::WalkExternalCallSummary::preserves_const_overlay);
+
+  nb::class_<karyo::ConcolicWalkProfile>(m, "ConcolicWalkProfile")
+      .def_prop_ro("budget_hit", [](const karyo::ConcolicWalkProfile& p) { return py_str_lossy(p.budget_hit); })
+      .def_ro("budget_hit_va", &karyo::ConcolicWalkProfile::budget_hit_va)
+      .def_ro("total_live_nodes", &karyo::ConcolicWalkProfile::total_live_nodes)
+      .def_ro("loop_header_count", &karyo::ConcolicWalkProfile::loop_header_count)
+      .def_prop_ro("hot_vas", [](const karyo::ConcolicWalkProfile& p) { return vec_to_tuple(p.hot_vas); })
+      .def_prop_ro("loop_headers", [](const karyo::ConcolicWalkProfile& p) { return vec_to_tuple(p.loop_headers); })
+      .def_prop_ro("external_calls",
+                   [](const karyo::ConcolicWalkProfile& p) { return vec_to_tuple(p.external_calls); });
+
+  nb::class_<karyo::PDataCalleeInfo>(m, "PDataCalleeInfo")
+      .def_ro("begin_va", &karyo::PDataCalleeInfo::begin_va)
+      .def_ro("end_va", &karyo::PDataCalleeInfo::end_va)
+      .def_ro("size", &karyo::PDataCalleeInfo::size)
+      .def_prop_ro("name", [](const karyo::PDataCalleeInfo& c) { return py_str_lossy(c.name); })
+      .def_prop_ro("section_name", [](const karyo::PDataCalleeInfo& c) { return py_str_lossy(c.section_name); })
+      .def_ro("is_entry_function", &karyo::PDataCalleeInfo::is_entry_function)
+      .def_ro("has_direct_call_from_range", &karyo::PDataCalleeInfo::has_direct_call_from_range);
+
+  nb::class_<karyo::CallGraphEdge>(m, "CallGraphEdge")
+      .def_ro("from_va", &karyo::CallGraphEdge::from_va)
+      .def_ro("call_site_va", &karyo::CallGraphEdge::call_site_va)
+      .def_ro("to_va", &karyo::CallGraphEdge::to_va)
+      .def_prop_ro("kind", [](const karyo::CallGraphEdge& e) { return py_str_lossy(e.kind); })
+      .def_prop_ro("target_name", [](const karyo::CallGraphEdge& e) { return py_str_lossy(e.target_name); })
+      .def_prop_ro("target_section", [](const karyo::CallGraphEdge& e) { return py_str_lossy(e.target_section); });
+
+  nb::class_<karyo::CallGraphNode>(m, "CallGraphNode")
+      .def_ro("va", &karyo::CallGraphNode::va)
+      .def_ro("end_va", &karyo::CallGraphNode::end_va)
+      .def_prop_ro("name", [](const karyo::CallGraphNode& n) { return py_str_lossy(n.name); })
+      .def_prop_ro("section_name", [](const karyo::CallGraphNode& n) { return py_str_lossy(n.section_name); })
+      .def_ro("is_iat", &karyo::CallGraphNode::is_iat)
+      .def_ro("is_vm_section", &karyo::CallGraphNode::is_vm_section)
+      .def_ro("depth", &karyo::CallGraphNode::depth)
+      .def_ro("in_degree", &karyo::CallGraphNode::in_degree)
+      .def_ro("out_degree", &karyo::CallGraphNode::out_degree);
+
+  nb::class_<karyo::StaticCallGraph>(m, "StaticCallGraph")
+      .def_ro("root_va", &karyo::StaticCallGraph::root_va)
+      .def_prop_ro("nodes", [](const karyo::StaticCallGraph& g) { return vec_to_tuple(g.nodes); })
+      .def_prop_ro("edges", [](const karyo::StaticCallGraph& g) { return vec_to_tuple(g.edges); })
+      .def_ro("bottom_up_order", &karyo::StaticCallGraph::bottom_up_order);
+
   nb::class_<NativeSession>(m, "NativeSession");
 
   nb::class_<NativeConcolicReport>(m, "NativeConcolicReport")
@@ -1487,6 +1718,8 @@ NB_MODULE(_karyo_native, m) {
       .def_prop_ro("ret_sites", [](const NativeConcolicReport& r) { return vec_to_tuple(r.ret_sites); })
       .def_prop_ro("unknown_apis", [](const NativeConcolicReport& r) { return vec_to_tuple(r.unknown_apis); })
       .def_ro("resolved_indirect", &NativeConcolicReport::resolved_indirect)
+      .def_ro("walk_profile", &NativeConcolicReport::walk_profile)
+      .def_prop_ro("dirty_blocks", [](const NativeConcolicReport& r) { return vec_to_tuple(r.dirty_blocks); })
       .def_ro("session", &NativeConcolicReport::session);
 
   nb::class_<NativeIndirectResolveReport>(m, "NativeIndirectResolveReport")
@@ -1553,15 +1786,14 @@ NB_MODULE(_karyo_native, m) {
       .def_static(
           "from_ir_like",
           [](const karyo::LiftedModule& orig, const std::string& ir_text) {
-            auto mod = karyo::LiftedModule::from_ir(ir_text, orig.arch(), orig.entry_va());
-            if (mod->image_end() <= mod->image_base() && orig.image_end() > orig.image_base()) {
-              mod->set_image_bounds(orig.image_base(), orig.image_end());
-            }
-            return std::shared_ptr<karyo::LiftedModule>(std::move(mod));
+            return std::shared_ptr<karyo::LiftedModule>(karyo::LiftedModule::from_ir_like(orig, ir_text));
           },
           nb::arg("orig"), nb::arg("ir_text"))
       .def("ir_string", [](const karyo::LiftedModule& mod) { return py_str_lossy(mod.to_ir_string()); })
       .def("bitcode", [](const karyo::LiftedModule& mod) { return to_py_bytes(mod.to_bitcode()); })
+      .def("clone", [](const karyo::LiftedModule& m) { return std::shared_ptr<karyo::LiftedModule>(m.clone()); })
+      .def("link", &karyo::LiftedModule::link, nb::arg("other"), nb::arg("internalize") = false,
+           nb::arg("always_inline") = false)
       .def("image_bounds",
            [](const karyo::LiftedModule& mod) { return std::make_pair(mod.image_base(), mod.image_end()); })
       .def("external_call_targets", &karyo::LiftedModule::external_call_targets)
@@ -1579,7 +1811,12 @@ NB_MODULE(_karyo_native, m) {
              bool ok = mod.verify(&err);
              return nb::make_tuple(ok, py_str_lossy(err));
            })
-      .def("emit_coff", [](const karyo::LiftedModule& mod) { return to_py_bytes(mod.emit_coff_object()); })
+      .def(
+          "emit_coff",
+          [](const karyo::LiftedModule& mod, bool allow_preview) {
+            return to_py_bytes(mod.emit_coff_object(allow_preview));
+          },
+          nb::arg("allow_preview") = false)
       .def(
           "inspect_blocks",
           [](const karyo::LiftedModule& mod, std::optional<uint64_t> ir_version) {
@@ -1642,22 +1879,40 @@ NB_MODULE(_karyo_native, m) {
       .def("split_overlapping_allocas", &karyo::LiftedModule::split_overlapping_allocas)
       .def(
           "fold_overlay",
-          [](karyo::LiftedModule& mod, const karyo::OverlayMap& ov) {
-            return karyo::passes::fold_overlay_constants(mod.module(), mod.arch(), ov);
+          [](karyo::LiftedModule& mod, const karyo::OverlayMap& ov, bool trust_const) {
+            return karyo::passes::fold_overlay_constants(mod.module(), mod.arch(), ov, trust_const);
           },
-          nb::arg("overlay"))
+          nb::arg("overlay"), nb::arg("trust_const") = false)
       .def(
           "fold_luts",
-          [](karyo::LiftedModule& mod, const karyo::OverlayMap* ov, uint32_t max_combos) {
-            return karyo::passes::fold_luts(mod.module(), mod.arch(), ov, max_combos);
+          [](karyo::LiftedModule& mod, const karyo::OverlayMap* ov, uint32_t max_combos, bool trust_const) {
+            return karyo::passes::fold_luts(mod.module(), mod.arch(), ov, max_combos, nullptr, trust_const);
           },
-          nb::arg("overlay").none() = nullptr, nb::arg("max_combos") = 65536)
+          nb::arg("overlay").none() = nullptr, nb::arg("max_combos") = 65536, nb::arg("trust_const") = false)
       .def("promote_stack",
            [](karyo::LiftedModule& mod) { return karyo::passes::promote_stack(mod.module(), mod.arch()); })
       .def("cleanup_partial_regs",
            [](karyo::LiftedModule& mod) { return karyo::passes::cleanup_partial_regs(mod.module()); })
       .def("find_dispatchers",
            [](const karyo::LiftedModule& mod) { return karyo::passes::find_dispatchers(mod.module()); })
+      .def(
+          "diagnose_indirect_sites",
+          [](const karyo::LiftedModule& mod, const karyo::OverlayMap* ov, uint64_t site_id) {
+            return karyo::ir::diagnose_indirect_sites(mod.module(), mod.arch(), ov, site_id);
+          },
+          nb::arg("overlay").none() = nullptr, nb::arg("site_id") = 0)
+      .def(
+          "inspect_global_memory",
+          [](const karyo::LiftedModule& mod, const karyo::OverlayMap* ov, uint64_t cluster_gap_bytes) {
+            return karyo::ir::inspect_global_memory(mod.module(), mod.arch(), ov, cluster_gap_bytes);
+          },
+          nb::arg("overlay").none() = nullptr, nb::arg("cluster_gap_bytes") = 64)
+      .def(
+          "diagnose_residual_loads",
+          [](const karyo::LiftedModule& mod, const karyo::OverlayMap* ov, size_t max_examples) {
+            return karyo::ir::diagnose_residual_loads(mod.module(), mod.arch(), ov, max_examples);
+          },
+          nb::arg("overlay").none() = nullptr, nb::arg("max_examples") = 8)
       .def(
           "specialize_paths",
           [](karyo::LiftedModule& mod, std::optional<std::vector<std::string>> target_blocks,
@@ -1681,6 +1936,7 @@ NB_MODULE(_karyo_native, m) {
            [](karyo::LiftedModule& mod) { return karyo::passes::fold_flag_compares(mod.module()); })
       .def("localize_stack_frame",
            [](karyo::LiftedModule& mod) { return karyo::passes::localize_stack_frame(mod.module(), mod.arch()); })
+      .def("compact_stack_frame", &karyo::LiftedModule::compact_stack_frame)
       .def(
           "simplify_mba_cobra",
           [](karyo::LiftedModule& mod, bool verify_smt, uint32_t max_vars, uint32_t min_ast_size,
@@ -1744,6 +2000,31 @@ NB_MODULE(_karyo_native, m) {
       .def("cleanup_split_phis",
            [](karyo::LiftedModule& mod) { return karyo::passes::cleanup_split_phis(mod.module()); })
       .def("strip_dead_timing", [](karyo::LiftedModule& mod) { return karyo::passes::strip_dead_timing(mod.module()); })
+      .def("strip_site_bundles",
+           [](karyo::LiftedModule& mod) { return karyo::passes::strip_site_bundles(mod.module()); })
+      .def("stub_open_sites_for_preview", &karyo::LiftedModule::stub_open_sites_for_preview,
+           nb::arg("zero_clobber_regs") = false)
+      .def(
+          "extract_region",
+          [](const karyo::LiftedModule& mod, const std::vector<std::string>& block_names,
+             const std::string& entry_block, bool capture_live_outs) {
+            std::unique_ptr<karyo::LiftedModule> sliced;
+            {
+              nb::gil_scoped_release rel;
+              sliced = mod.extract_region(block_names, entry_block, capture_live_outs);
+            }
+            return std::shared_ptr<karyo::LiftedModule>(std::move(sliced));
+          },
+          nb::arg("block_names"), nb::arg("entry_block") = "", nb::arg("capture_live_outs") = true)
+      .def(
+          "prove_loop_invariants",
+          [](karyo::LiftedModule& mod, const std::string& pipeline, const karyo::OverlayMap* ov,
+             uint32_t max_loop_blocks, uint32_t max_iters) {
+            nb::gil_scoped_release rel;
+            return mod.prove_loop_invariants(pipeline, ov, max_loop_blocks, max_iters);
+          },
+          nb::arg("pipeline") = "", nb::arg("overlay").none() = nullptr, nb::arg("max_loop_blocks") = 16,
+          nb::arg("max_iters") = 8)
       .def(
           "run_passes",
           [](karyo::LiftedModule& mod, const std::string& pipe, const karyo::OverlayMap* ov) {
@@ -1936,7 +2217,9 @@ NB_MODULE(_karyo_native, m) {
              std::optional<std::vector<std::pair<karyo::VA, size_t>>> watch_ranges, size_t max_write_events,
              uint32_t stop_after_indirect_jumps, std::optional<std::vector<karyo::VA>> break_pcs,
              std::optional<std::vector<karyo::VA>> watch_pcs, size_t max_bp_hits, bool capture_write_regs,
-             nb::object input_case_obj, nb::object cpuid) {
+             nb::object input_case_obj, nb::object cpuid, nb::object protect_ranges,
+             std::optional<std::vector<std::pair<karyo::VA, size_t>>> watch_read_ranges, size_t max_read_events,
+             bool capture_read_regs) {
             karyo::EmulationOptions opts;
             opts.initial_regs = parse_reg_map(regs);
             opts.stop_va = stop_va;
@@ -1949,12 +2232,16 @@ NB_MODULE(_karyo_native, m) {
             opts.stack_base_override = stack_base;
             if (watch_ranges) opts.watch_write_ranges = std::move(*watch_ranges);
             opts.max_write_events = max_write_events;
+            if (watch_read_ranges) opts.watch_read_ranges = std::move(*watch_read_ranges);
+            opts.max_read_events = max_read_events;
             opts.stop_after_indirect_jumps = stop_after_indirect_jumps;
             if (break_pcs) opts.break_on_pcs = std::move(*break_pcs);
             if (watch_pcs) opts.watch_pcs = std::move(*watch_pcs);
             opts.max_bp_hits = max_bp_hits;
             opts.capture_write_regs = capture_write_regs;
+            opts.capture_read_regs = capture_read_regs;
             opts.cpuid = parse_cpuid_map(cpuid, "cpuid");
+            opts.protect_ranges = parse_protect_ranges(protect_ranges);
             std::optional<karyo::EmulationInputCase> ic;
             if (!input_case_obj.is_none()) ic = parse_input_case_py(input_case_obj);
             nb::gil_scoped_release rel;
@@ -1967,7 +2254,9 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("watch_write_ranges") = std::nullopt, nb::arg("max_write_events") = 4096,
           nb::arg("stop_after_indirect_jumps") = 0, nb::arg("break_on_pcs") = std::nullopt,
           nb::arg("watch_pcs") = std::nullopt, nb::arg("max_bp_hits") = 256, nb::arg("capture_write_regs") = false,
-          nb::arg("input_case") = nb::none(), nb::arg("cpuid") = nb::none())
+          nb::arg("input_case") = nb::none(), nb::arg("cpuid") = nb::none(), nb::arg("protect_ranges") = nb::none(),
+          nb::arg("watch_read_ranges") = std::nullopt, nb::arg("max_read_events") = 4096,
+          nb::arg("capture_read_regs") = false)
       .def(
           "explore_concolic",
           [](karyo::Project& p, nb::handle cfg, const karyo::OverlayMap* ov) {
@@ -1985,11 +2274,13 @@ NB_MODULE(_karyo_native, m) {
           "resume_concolic",
           [](karyo::Project& p, const NativeSession& sess, nb::object cfg,
              std::shared_ptr<karyo::LiftedModule> resume_module, nb::object site_targets_obj,
-             std::optional<std::unordered_set<uint64_t>> prune_dead_sites, const karyo::OverlayMap* ov) {
+             std::optional<std::unordered_set<uint64_t>> prune_dead_sites, const karyo::OverlayMap* ov,
+             bool probe_resume_ir_state) {
             if (!sess.ptr) throw std::runtime_error("Invalid or null ConcolicSession");
             PyCallbackSlotGuard slot_guard;
             karyo::ConcolicResumeOptions ropts;
             ropts.resume_module = std::move(resume_module);
+            ropts.probe_resume_ir_state = probe_resume_ir_state;
             if (!site_targets_obj.is_none()) {
               for (auto [k, v] : nb::cast<nb::dict>(site_targets_obj)) {
                 std::vector<karyo::VA> tgts;
@@ -2020,7 +2311,7 @@ NB_MODULE(_karyo_native, m) {
           },
           nb::arg("session"), nb::arg("config") = nb::none(), nb::arg("resume_module").none() = nullptr,
           nb::arg("site_targets") = nb::none(), nb::arg("prune_dead_sites") = std::nullopt,
-          nb::arg("overlay").none() = nullptr)
+          nb::arg("overlay").none() = nullptr, nb::arg("probe_resume_ir_state") = true)
       .def(
           "iat_callee_effects",
           [](const karyo::Project& p, nb::object arities_obj, nb::object scan_thunk_ranges_obj, bool scan_thunks,
@@ -2064,6 +2355,29 @@ NB_MODULE(_karyo_native, m) {
             return p.differential_test_patched(va, patched_path, num_vectors);
           },
           nb::arg("va"), nb::arg("patched_path"), nb::arg("num_vectors") = 24)
+      .def(
+          "pdata_callees_in_range",
+          [](const karyo::Project& p, karyo::VA entry_va, const std::vector<std::pair<karyo::VA, karyo::VA>>& ranges,
+             const karyo::OverlayMap* ov) {
+            nb::gil_scoped_release rel;
+            return p.pdata_callees_in_range(entry_va, ranges, ov);
+          },
+          nb::arg("entry_va"), nb::arg("ranges"), nb::arg("overlay").none() = nullptr)
+      .def(
+          "external_ranges_from_pdata",
+          [](const karyo::Project& p, karyo::VA entry_va, const std::vector<std::pair<karyo::VA, karyo::VA>>& ranges) {
+            return p.external_ranges_from_pdata(entry_va, ranges);
+          },
+          nb::arg("entry_va"), nb::arg("ranges"))
+      .def(
+          "call_graph",
+          [](const karyo::Project& p, karyo::VA root_va, uint32_t max_depth, size_t max_nodes,
+             const karyo::OverlayMap* ov) {
+            nb::gil_scoped_release rel;
+            return p.call_graph(root_va, max_depth, max_nodes, ov);
+          },
+          nb::arg("root_va"), nb::arg("max_depth") = 6, nb::arg("max_nodes") = 256,
+          nb::arg("overlay").none() = nullptr)
       .def(
           "verify_by_emulation",
           [](karyo::Project& p, karyo::VA va, nb::object cases_obj, const karyo::LiftedModule* cand_mod,
@@ -2226,4 +2540,16 @@ NB_MODULE(_karyo_native, m) {
         return karyo::is_call_effect_abi_resolved(parse_arch(arch), eff);
       },
       nb::arg("arch"), nb::arg("effect"));
+
+  m.def(
+      "load_pass_plugin",
+      [](const std::string& path) {
+        if (path.empty() || path.find('\0') != std::string::npos) {
+          throw nb::value_error("Pass plugin path must be non-empty and contain no NUL bytes");
+        }
+        nb::gil_scoped_release rel;
+        return karyo::load_pass_plugin(path);
+      },
+      nb::arg("path"));
+  m.def("loaded_pass_plugins", []() { return karyo::loaded_pass_plugins(); });
 }

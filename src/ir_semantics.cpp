@@ -2,6 +2,7 @@
 #include <karyo/ir_semantics.hpp>
 #include <karyo/x86_semantics.hpp>
 
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
@@ -19,7 +20,7 @@
 #include <algorithm>
 #include <climits>
 #include <functional>
-#include <queue>
+#include <limits>
 
 namespace karyo::ir {
 
@@ -104,10 +105,14 @@ std::optional<llvm::APInt> eval_cast_op_impl(unsigned opc, const llvm::APInt& sr
   }
 }
 
-bool flag_bool_is_poison_enabled(const llvm::IntrinsicInst& intr, unsigned arg_idx) {
-  if (intr.arg_size() <= arg_idx) return false;
+bool flag_bool_is_poison_enabled(const llvm::IntrinsicInst& intr, unsigned arg_idx,
+                                 bool* out_definitely_true = nullptr) {
+  if (out_definitely_true) *out_definitely_true = false;
+  if (intr.arg_size() <= arg_idx) return true;
   if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(intr.getArgOperand(arg_idx))) {
-    return ci->isOne();
+    const bool is_one = ci->isOne();
+    if (out_definitely_true) *out_definitely_true = is_one;
+    return is_one;
   }
   return true;
 }
@@ -456,6 +461,20 @@ std::optional<bool> eval_icmp_known_bits(llvm::CmpInst::Predicate pred, const ll
   }
 }
 
+bool is_overflow_intrinsic(const llvm::IntrinsicInst* ii) {
+  return ii && is_overflow_intrinsic(ii->getIntrinsicID());
+}
+
+unsigned scalar_intrinsic_value_arity(const llvm::IntrinsicInst* ii) {
+  if (!ii || !ii->getType()->isIntegerTy()) return 0;
+  const auto id = ii->getIntrinsicID();
+  const unsigned data_args = scalar_intrinsic_data_args(id);
+  if (data_args == 0) return 0;
+  const unsigned expected_args =
+      (id == llvm::Intrinsic::ctlz || id == llvm::Intrinsic::cttz || id == llvm::Intrinsic::abs) ? 2u : data_args;
+  return ii->arg_size() == expected_args ? data_args : 0u;
+}
+
 std::optional<llvm::APInt> eval_overflow_extract(const llvm::ExtractValueInst& ev, const llvm::APInt& a,
                                                  const llvm::APInt& b) {
   if (ev.getNumIndices() != 1 || a.getBitWidth() != b.getBitWidth() || a.getBitWidth() == 0) {
@@ -494,18 +513,30 @@ std::optional<llvm::APInt> eval_overflow_extract(const llvm::ExtractValueInst& e
 }
 
 std::optional<llvm::APInt> eval_scalar_intrinsic(const llvm::IntrinsicInst& intr, const llvm::APInt& a,
-                                                 const llvm::APInt* b, const llvm::APInt* c) {
+                                                 const llvm::APInt* b, const llvm::APInt* c,
+                                                 bool* out_poison_flag_violated) {
+  if (out_poison_flag_violated) *out_poison_flag_violated = false;
   const unsigned bw = a.getBitWidth();
   if (bw == 0) return std::nullopt;
   switch (intr.getIntrinsicID()) {
     case llvm::Intrinsic::ctpop:
       return llvm::APInt(bw, a.popcount());
-    case llvm::Intrinsic::ctlz:
-      if (a.isZero() && flag_bool_is_poison_enabled(intr, 1)) return std::nullopt;
+    case llvm::Intrinsic::ctlz: {
+      bool definite_poison = false;
+      if (a.isZero() && flag_bool_is_poison_enabled(intr, 1, &definite_poison)) {
+        if (out_poison_flag_violated) *out_poison_flag_violated = definite_poison;
+        return std::nullopt;
+      }
       return llvm::APInt(bw, a.countl_zero());
-    case llvm::Intrinsic::cttz:
-      if (a.isZero() && flag_bool_is_poison_enabled(intr, 1)) return std::nullopt;
+    }
+    case llvm::Intrinsic::cttz: {
+      bool definite_poison = false;
+      if (a.isZero() && flag_bool_is_poison_enabled(intr, 1, &definite_poison)) {
+        if (out_poison_flag_violated) *out_poison_flag_violated = definite_poison;
+        return std::nullopt;
+      }
       return llvm::APInt(bw, a.countr_zero());
+    }
     case llvm::Intrinsic::bswap:
       if (bw % 16 != 0) return std::nullopt;
       return a.byteSwap();
@@ -523,9 +554,14 @@ std::optional<llvm::APInt> eval_scalar_intrinsic(const llvm::IntrinsicInst& intr
     case llvm::Intrinsic::umax:
       if (!b || b->getBitWidth() != bw) return std::nullopt;
       return a.ugt(*b) ? a : *b;
-    case llvm::Intrinsic::abs:
-      if (a.isMinSignedValue() && flag_bool_is_poison_enabled(intr, 1)) return std::nullopt;
+    case llvm::Intrinsic::abs: {
+      bool definite_poison = false;
+      if (a.isMinSignedValue() && flag_bool_is_poison_enabled(intr, 1, &definite_poison)) {
+        if (out_poison_flag_violated) *out_poison_flag_violated = definite_poison;
+        return std::nullopt;
+      }
       return a.isNegative() ? -a : a;
+    }
     case llvm::Intrinsic::fshl:
     case llvm::Intrinsic::fshr: {
       if (!b || !c || b->getBitWidth() != bw || c->getBitWidth() != bw) return std::nullopt;
@@ -625,9 +661,6 @@ std::optional<VA> extract_const_target_va_impl(const llvm::Value* ptr_val, const
   if (const auto* bc = llvm::dyn_cast<llvm::BitCastOperator>(ptr_val)) {
     return extract_const_target_va_impl(bc->getOperand(0), dl, arch, depth + 1);
   }
-  if (const auto* fi = llvm::dyn_cast<llvm::FreezeInst>(ptr_val)) {
-    return extract_const_target_va_impl(fi->getOperand(0), dl, arch, depth + 1);
-  }
   if (const llvm::Value* iv = unwrap_inttoptr_operand(ptr_val)) {
     if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(iv); ci && ci->getValue().getActiveBits() <= 64) {
       return mask_va(ci->getZExtValue(), arch);
@@ -653,13 +686,23 @@ std::optional<VA> extract_const_target_va(const llvm::Value* ptr_val, const llvm
 
 llvm::Value* unwrap_target_int_offset(llvm::Value* ptr_op, const llvm::DataLayout& dl, int64_t& extra_const) {
   extra_const = 0;
+  std::optional<llvm::APInt> acc;
   while (auto* gep = llvm::dyn_cast_or_null<llvm::GEPOperator>(ptr_op)) {
-    llvm::APInt ap = gep_offset_apint(dl, gep);
-    if (!gep->accumulateConstantOffset(dl, ap) || !ap.isSignedIntN(64)) return nullptr;
-    int64_t next_const = 0;
-    if (__builtin_add_overflow(extra_const, ap.getSExtValue(), &next_const)) return nullptr;
-    extra_const = next_const;
+    const unsigned idx_bits = dl.getIndexTypeSizeInBits(gep->getType());
+    if (idx_bits == 0 || idx_bits > 64) return nullptr;
+    llvm::APInt ap(idx_bits, 0);
+    if (!gep->accumulateConstantOffset(dl, ap)) return nullptr;
+    if (!acc) {
+      acc = ap;
+    } else if (acc->getBitWidth() != idx_bits) {
+      return nullptr;
+    } else {
+      *acc += ap;
+    }
     ptr_op = gep->getPointerOperand();
+  }
+  if (acc) {
+    extra_const = acc->getSExtValue();
   }
   return unwrap_inttoptr_operand(ptr_op);
 }
@@ -708,10 +751,11 @@ bool CfgReachabilityCache::can_reach_inst(const llvm::Instruction* src, const ll
 namespace {
 
 void refine_range_from_edge(const llvm::Value* v, const llvm::BasicBlock* pred, const llvm::BasicBlock* succ,
-                            llvm::ConstantRange& r) {
+                            llvm::ConstantRange& r, bool strict_noundef = false) {
   if (!v || !pred || !succ || r.isEmptySet() || llvm::isa<llvm::UndefValue>(v)) return;
   const auto* br = llvm::dyn_cast<llvm::BranchInst>(pred->getTerminator());
   if (!br || !br->isConditional()) return;
+  if (strict_noundef && !llvm::isGuaranteedNotToBeUndef(v, /*AC=*/nullptr, br)) return;
   const llvm::BasicBlock* tbb = br->getSuccessor(0);
   const llvm::BasicBlock* fbb = br->getSuccessor(1);
   if (tbb == fbb) return;
@@ -738,7 +782,8 @@ void refine_range_from_edge(const llvm::Value* v, const llvm::BasicBlock* pred, 
   }
 }
 
-void refine_range_from_single_pred_chain(const llvm::Value* v, const llvm::BasicBlock* ctx_bb, llvm::ConstantRange& r) {
+void refine_range_from_single_pred_chain(const llvm::Value* v, const llvm::BasicBlock* ctx_bb, llvm::ConstantRange& r,
+                                         bool strict_noundef = false) {
   if (!ctx_bb || r.isEmptySet()) return;
   const llvm::BasicBlock* cur = ctx_bb;
   llvm::SmallPtrSet<const llvm::BasicBlock*, 8> seen;
@@ -746,7 +791,7 @@ void refine_range_from_single_pred_chain(const llvm::Value* v, const llvm::Basic
   for (unsigned hop = 0; hop < 6; ++hop) {
     const llvm::BasicBlock* pred = cur->getSinglePredecessor();
     if (!pred || !seen.insert(pred).second) break;
-    refine_range_from_edge(v, pred, cur, r);
+    refine_range_from_edge(v, pred, cur, r, strict_noundef);
     cur = pred;
   }
 }
@@ -827,7 +872,8 @@ bool match_countdown_step(const llvm::Value* next_v, const llvm::PHINode*& out_k
 
 std::optional<llvm::ConstantRange> try_bound_single_latch_affine_phi(const llvm::PHINode* phi,
                                                                      const llvm::DataLayout& dl, unsigned depth,
-                                                                     llvm::DenseSet<const llvm::Value*>* visiting) {
+                                                                     llvm::DenseSet<const llvm::Value*>* visiting,
+                                                                     bool strict_noundef) {
   if (depth == 0 || phi->getNumIncomingValues() != 2) return std::nullopt;
   const llvm::BasicBlock* L = phi->getParent();
   if (!L) return std::nullopt;
@@ -888,9 +934,16 @@ std::optional<llvm::ConstantRange> try_bound_single_latch_affine_phi(const llvm:
     else if (kphi->getIncomingBlock(i) == P) k_init = kphi->getIncomingValue(i);
   }
   if (!k_init || k_back != cmp_lhs) return std::nullopt;
+  if (strict_noundef) {
+    const llvm::Instruction* p_term = P->getTerminator();
+    if (!p_term || !llvm::isGuaranteedNotToBeUndef(k_init, /*AC=*/nullptr, p_term) ||
+        !llvm::isGuaranteedNotToBeUndef(cmp_lhs, /*AC=*/nullptr, br)) {
+      return std::nullopt;
+    }
+  }
 
-  llvm::ConstantRange r_k = compute_value_range_native(k_init, dl, depth - 1, visiting, P);
-  refine_range_from_edge(k_init, P, L, r_k);
+  llvm::ConstantRange r_k = compute_value_range_native(k_init, dl, depth - 1, visiting, P, strict_noundef);
+  refine_range_from_edge(k_init, P, L, r_k, strict_noundef);
   if (r_k.getBitWidth() > kbits) {
     r_k = r_k.truncate(kbits);
   }
@@ -900,8 +953,8 @@ std::optional<llvm::ConstantRange> try_bound_single_latch_affine_phi(const llvm:
   const uint64_t k_max = r_k.getUnsignedMax().getZExtValue();
   const uint64_t max_backedges = k_max - 1ULL;
 
-  llvm::ConstantRange r_init = compute_value_range_native(init_v, dl, depth - 1, visiting, P);
-  refine_range_from_edge(init_v, P, L, r_init);
+  llvm::ConstantRange r_init = compute_value_range_native(init_v, dl, depth - 1, visiting, P, strict_noundef);
+  refine_range_from_edge(init_v, P, L, r_init, strict_noundef);
   if (r_init.isEmptySet() || r_init.isFullSet() || r_init.isWrappedSet()) return std::nullopt;
 
   const uint64_t init_lo = r_init.getUnsignedMin().getZExtValue();
@@ -932,7 +985,7 @@ std::optional<llvm::ConstantRange> try_bound_single_latch_affine_phi(const llvm:
 
 llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataLayout& dl, unsigned depth,
                                                llvm::DenseSet<const llvm::Value*>* visiting,
-                                               const llvm::BasicBlock* ctx_bb) {
+                                               const llvm::BasicBlock* ctx_bb, bool strict_noundef) {
   if (!v || !v->getType()->isIntegerTy()) return llvm::ConstantRange::getFull(64);
   unsigned bw = v->getType()->getIntegerBitWidth();
   if (bw == 0) return llvm::ConstantRange::getFull(64);
@@ -955,55 +1008,71 @@ llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataL
     ~VisitGuard() { set->erase(val); }
   } guard{visiting, v};
 
-  llvm::KnownBits kb = llvm::computeKnownBits(v, dl);
-  llvm::ConstantRange base_r = llvm::ConstantRange::fromKnownBits(kb, /*isSigned=*/false);
-  if (base_r.isEmptySet()) base_r = llvm::ConstantRange::getFull(bw);
+  llvm::ConstantRange base_r = llvm::ConstantRange::getFull(bw);
+  if (!strict_noundef || llvm::isGuaranteedNotToBeUndef(v)) {
+    llvm::KnownBits kb = llvm::computeKnownBits(v, dl);
+    base_r = llvm::ConstantRange::fromKnownBits(kb, /*isSigned=*/false);
+    if (base_r.isEmptySet()) base_r = llvm::ConstantRange::getFull(bw);
+  }
   if (depth == 0) {
-    refine_range_from_single_pred_chain(v, ctx_bb, base_r);
+    refine_range_from_single_pred_chain(v, ctx_bb, base_r, strict_noundef);
     return base_r;
   }
 
   llvm::ConstantRange rec_r = llvm::ConstantRange::getFull(bw);
   if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
-    if (auto bounded = try_bound_single_latch_affine_phi(phi, dl, depth, visiting)) {
-      rec_r = *bounded;
-    } else if (phi->getNumIncomingValues() > 0) {
+    if (ctx_bb != nullptr) {
+      if (auto bounded = try_bound_single_latch_affine_phi(phi, dl, depth, visiting, strict_noundef)) {
+        rec_r = *bounded;
+      }
+    }
+    if (rec_r.isFullSet() && phi->getNumIncomingValues() > 0) {
       llvm::ConstantRange acc = llvm::ConstantRange::getEmpty(bw);
       for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
         const llvm::BasicBlock* pred = phi->getIncomingBlock(i);
         llvm::Value* in_v = phi->getIncomingValue(i);
-        llvm::ConstantRange in_r = compute_value_range_native(in_v, dl, depth - 1, visiting, pred);
-        refine_range_from_edge(in_v, pred, phi->getParent(), in_r);
+        const llvm::BasicBlock* in_ctx = ctx_bb ? pred : nullptr;
+        llvm::ConstantRange in_r = compute_value_range_native(in_v, dl, depth - 1, visiting, in_ctx, strict_noundef);
+        if (ctx_bb != nullptr) {
+          refine_range_from_edge(in_v, pred, phi->getParent(), in_r, strict_noundef);
+        }
         acc = acc.unionWith(in_r);
         if (acc.isFullSet()) break;
       }
       if (!acc.isEmptySet()) rec_r = acc;
     }
   } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
-    llvm::ConstantRange rt = compute_value_range_native(sel->getTrueValue(), dl, depth - 1, visiting, ctx_bb);
-    llvm::ConstantRange rf = compute_value_range_native(sel->getFalseValue(), dl, depth - 1, visiting, ctx_bb);
+    llvm::ConstantRange rt =
+        compute_value_range_native(sel->getTrueValue(), dl, depth - 1, visiting, ctx_bb, strict_noundef);
+    llvm::ConstantRange rf =
+        compute_value_range_native(sel->getFalseValue(), dl, depth - 1, visiting, ctx_bb, strict_noundef);
     if (!rt.isEmptySet() && !rf.isEmptySet()) {
       rec_r = rt.unionWith(rf);
     }
   } else if (auto* zext = llvm::dyn_cast<llvm::ZExtInst>(v)) {
     if (zext->getSrcTy()->isIntegerTy() && zext->getSrcTy()->getIntegerBitWidth() < bw) {
-      llvm::ConstantRange rs = compute_value_range_native(zext->getOperand(0), dl, depth - 1, visiting, ctx_bb);
+      llvm::ConstantRange rs =
+          compute_value_range_native(zext->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
       if (!rs.isEmptySet()) rec_r = rs.zeroExtend(bw);
     }
   } else if (auto* sext = llvm::dyn_cast<llvm::SExtInst>(v)) {
     if (sext->getSrcTy()->isIntegerTy() && sext->getSrcTy()->getIntegerBitWidth() < bw) {
-      llvm::ConstantRange rs = compute_value_range_native(sext->getOperand(0), dl, depth - 1, visiting, ctx_bb);
+      llvm::ConstantRange rs =
+          compute_value_range_native(sext->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
       if (!rs.isEmptySet()) rec_r = rs.signExtend(bw);
     }
   } else if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(v)) {
     if (tr->getSrcTy()->isIntegerTy() && tr->getSrcTy()->getIntegerBitWidth() > bw) {
-      llvm::ConstantRange rs = compute_value_range_native(tr->getOperand(0), dl, depth - 1, visiting, ctx_bb);
+      llvm::ConstantRange rs =
+          compute_value_range_native(tr->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
       if (!rs.isEmptySet()) rec_r = rs.truncate(bw);
     }
   } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
     if (bo->getOpcode() == llvm::Instruction::And) {
-      llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
-      llvm::ConstantRange r1 = compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb);
+      llvm::ConstantRange r0 =
+          compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
+      llvm::ConstantRange r1 =
+          compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb, strict_noundef);
       if (!r0.isEmptySet() && !r1.isEmptySet()) {
         llvm::APInt amax = r0.getUnsignedMax();
         llvm::APInt bmax = r1.getUnsignedMax();
@@ -1035,8 +1104,10 @@ llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataL
         try_tight_low_mask(r1, r0);
       }
     } else if (bo->getOpcode() == llvm::Instruction::Or) {
-      llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
-      llvm::ConstantRange r1 = compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb);
+      llvm::ConstantRange r0 =
+          compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
+      llvm::ConstantRange r1 =
+          compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb, strict_noundef);
       if (!r0.isEmptySet() && !r1.isEmptySet()) {
         llvm::APInt amin = r0.getUnsignedMin();
         llvm::APInt bmin = r1.getUnsignedMin();
@@ -1052,37 +1123,60 @@ llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataL
         rec_r = llvm::ConstantRange(llvm::APInt(bw, 0), divisor->getValue());
       }
     } else if (bo->getOpcode() == llvm::Instruction::Add) {
-      llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
-      llvm::ConstantRange r1 = compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb);
+      llvm::ConstantRange r0 =
+          compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
+      llvm::ConstantRange r1 =
+          compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb, strict_noundef);
       if (!r0.isEmptySet() && !r1.isEmptySet()) {
         rec_r = r0.add(r1);
       }
     } else if (bo->getOpcode() == llvm::Instruction::Sub) {
-      llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
-      llvm::ConstantRange r1 = compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb);
+      llvm::ConstantRange r0 =
+          compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
+      llvm::ConstantRange r1 =
+          compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb, strict_noundef);
       if (!r0.isEmptySet() && !r1.isEmptySet()) {
         rec_r = r0.sub(r1);
       }
     } else if (bo->getOpcode() == llvm::Instruction::Mul) {
-      llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
-      llvm::ConstantRange r1 = compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb);
+      llvm::ConstantRange r0 =
+          compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
+      llvm::ConstantRange r1 =
+          compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb, strict_noundef);
       if (!r0.isEmptySet() && !r1.isEmptySet()) {
         rec_r = r0.multiply(r1);
       }
     } else if (bo->getOpcode() == llvm::Instruction::Shl) {
       if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
           sh && sh->getBitWidth() == bw && sh->getValue().ult(bw)) {
-        llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
+        llvm::ConstantRange r0 =
+            compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
         if (!r0.isEmptySet()) {
           rec_r = r0.shl(llvm::ConstantRange(sh->getValue()));
+          llvm::APInt factor = llvm::APInt::getOneBitSet(bw, static_cast<unsigned>(sh->getZExtValue()));
+          llvm::ConstantRange mul_r = r0.multiply(llvm::ConstantRange(factor));
+          if (!mul_r.isEmptySet()) {
+            llvm::ConstantRange inter = rec_r.intersectWith(mul_r);
+            if (!inter.isEmptySet()) rec_r = inter;
+          }
         }
       }
     } else if (bo->getOpcode() == llvm::Instruction::LShr) {
       if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
           sh && sh->getBitWidth() == bw && sh->getValue().ult(bw)) {
-        llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
+        llvm::ConstantRange r0 =
+            compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
         if (!r0.isEmptySet()) {
           rec_r = r0.lshr(llvm::ConstantRange(sh->getValue()));
+        }
+      }
+    } else if (bo->getOpcode() == llvm::Instruction::AShr) {
+      if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+          sh && sh->getBitWidth() == bw && sh->getValue().ult(bw)) {
+        llvm::ConstantRange r0 =
+            compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
+        if (!r0.isEmptySet()) {
+          rec_r = r0.ashr(llvm::ConstantRange(sh->getValue()));
         }
       }
     }
@@ -1090,7 +1184,7 @@ llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataL
   if (rec_r.isEmptySet()) rec_r = llvm::ConstantRange::getFull(bw);
   llvm::ConstantRange merged = base_r.intersectWith(rec_r);
   if (merged.isEmptySet()) merged = llvm::ConstantRange::getFull(bw);
-  refine_range_from_single_pred_chain(v, ctx_bb, merged);
+  refine_range_from_single_pred_chain(v, ctx_bb, merged, strict_noundef);
   return merged;
 }
 
@@ -1118,6 +1212,42 @@ llvm::ConstantRange compute_value_range64(llvm::Value* v, const llvm::DataLayout
   return r;
 }
 
+void TargetWriteSummary::UnknownWriteReach::record(const llvm::Instruction* inst) {
+  if (!inst) return;
+  if (const llvm::BasicBlock* bb = inst->getParent()) {
+    first_write_in_bb.try_emplace(bb, inst);
+  }
+}
+
+void TargetWriteSummary::UnknownWriteReach::finalize() {
+  if (first_write_in_bb.empty()) return;
+  llvm::SmallVector<const llvm::BasicBlock*, 32> work;
+  for (const auto& [w_bb, _] : first_write_in_bb) {
+    for (const llvm::BasicBlock* succ : llvm::successors(w_bb)) {
+      if (succ && strict_pred_has_write.insert(succ).second) {
+        work.push_back(succ);
+      }
+    }
+  }
+  while (!work.empty()) {
+    const llvm::BasicBlock* cur = work.pop_back_val();
+    for (const llvm::BasicBlock* succ : llvm::successors(cur)) {
+      if (succ && strict_pred_has_write.insert(succ).second) {
+        work.push_back(succ);
+      }
+    }
+  }
+}
+
+bool TargetWriteSummary::UnknownWriteReach::has_preceding_write(const llvm::Instruction* inst) const {
+  if (first_write_in_bb.empty() || !inst) return false;
+  const llvm::BasicBlock* bb = inst->getParent();
+  if (!bb) return false;
+  if (strict_pred_has_write.contains(bb)) return true;
+  auto it = first_write_in_bb.find(bb);
+  return it != first_write_in_bb.end() && it->second->comesBefore(inst);
+}
+
 TargetWriteSummary TargetWriteSummary::collect(const llvm::Function& F, Arch arch) {
   TargetWriteSummary summary;
   summary.arch = arch;
@@ -1127,7 +1257,19 @@ TargetWriteSummary TargetWriteSummary::collect(const llvm::Function& F, Arch arc
   std::unordered_set<const llvm::Value*> casted_target_ptrs;
   std::vector<const llvm::Value*> cast_work;
   auto seed_cast = [&](const llvm::Value* v) {
-    if (casted_target_ptrs.insert(v).second) cast_work.push_back(v);
+    if (v && casted_target_ptrs.insert(v).second) cast_work.push_back(v);
+  };
+  auto seed_cast_source = [&](const llvm::Value* src) {
+    if (!src) return;
+    seed_cast(src);
+    const llvm::Value* base = src->stripPointerCastsAndAliases();
+    unsigned steps = 0;
+    while (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
+      if (++steps > 64) break;
+      seed_cast(base);
+      base = gep->getPointerOperand()->stripPointerCastsAndAliases();
+    }
+    seed_cast(base);
   };
   std::unordered_set<const llvm::ConstantExpr*> visited_ces;
   auto scan_constant_expr = [&](const llvm::ConstantExpr* root) {
@@ -1144,6 +1286,9 @@ TargetWriteSummary TargetWriteSummary::collect(const llvm::Function& F, Arch arc
             (dst_pty && dst_pty->getAddressSpace() == kTargetAS)) {
           has_target_addrspace_cast = true;
           seed_cast(ce);
+          if (dst_pty && dst_pty->getAddressSpace() == kTargetAS) {
+            seed_cast_source(ce->getOperand(0));
+          }
         }
       } else if (ce->getOpcode() == llvm::Instruction::PtrToInt) {
         if (auto* src_pty = llvm::dyn_cast<llvm::PointerType>(ce->getOperand(0)->getType());
@@ -1164,6 +1309,9 @@ TargetWriteSummary TargetWriteSummary::collect(const llvm::Function& F, Arch arc
         if (asc->getSrcAddressSpace() == kTargetAS || asc->getDestAddressSpace() == kTargetAS) {
           has_target_addrspace_cast = true;
           seed_cast(asc);
+          if (asc->getDestAddressSpace() == kTargetAS) {
+            seed_cast_source(asc->getOperand(0));
+          }
         }
       } else if (const auto* pti = llvm::dyn_cast<llvm::PtrToIntInst>(&I)) {
         if (pti->getPointerAddressSpace() == kTargetAS) {
@@ -1181,8 +1329,9 @@ TargetWriteSummary TargetWriteSummary::collect(const llvm::Function& F, Arch arc
     const llvm::Value* cur = cast_work.back();
     cast_work.pop_back();
     for (const llvm::User* u : cur->users()) {
-      if (llvm::isa<llvm::GetElementPtrInst>(u) || llvm::isa<llvm::BitCastInst>(u) ||
-          llvm::isa<llvm::AddrSpaceCastInst>(u) || llvm::isa<llvm::PHINode>(u) || llvm::isa<llvm::SelectInst>(u)) {
+      if (llvm::isa<llvm::GEPOperator>(u) || llvm::isa<llvm::BitCastOperator>(u) ||
+          llvm::isa<llvm::AddrSpaceCastOperator>(u) || llvm::isa<llvm::FreezeInst>(u) || llvm::isa<llvm::PHINode>(u) ||
+          llvm::isa<llvm::SelectInst>(u)) {
         seed_cast(u);
       }
     }
@@ -1191,71 +1340,171 @@ TargetWriteSummary TargetWriteSummary::collect(const llvm::Function& F, Arch arc
     if (!ptr || !has_target_addrspace_cast) return false;
     if (casted_target_ptrs.contains(ptr)) return true;
     const llvm::Value* base = ptr->stripPointerCastsAndAliases();
+    unsigned steps = 0;
     while (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
+      if (++steps > 64) return true;
       base = gep->getPointerOperand()->stripPointerCastsAndAliases();
     }
     if (casted_target_ptrs.contains(base)) return true;
     return !llvm::isa<llvm::AllocaInst>(base);
   };
+  auto is_pure_local_alloca_ptr = [&](const llvm::Value* arg) -> bool {
+    if (!arg) return false;
+    const auto* pty = llvm::dyn_cast<llvm::PointerType>(arg->getType());
+    if (!pty || pty->getAddressSpace() == kTargetAS) return false;
+    if (may_originate_from_target_as(arg)) return false;
+    const llvm::Value* base = arg->stripPointerCastsAndAliases();
+    unsigned steps = 0;
+    while (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
+      if (++steps > 64 || gep->getPointerAddressSpace() == kTargetAS) return false;
+      base = gep->getPointerOperand()->stripPointerCastsAndAliases();
+    }
+    if (casted_target_ptrs.contains(base)) return false;
+    const auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
+    return ai && ai->getAddressSpace() != kTargetAS;
+  };
+  auto type_contains_pointer = [](auto&& self, const llvm::Type* ty, unsigned depth) -> bool {
+    if (!ty || depth > 8) return true;
+    if (ty->isPtrOrPtrVectorTy()) return true;
+    if (const auto* arr = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+      return self(self, arr->getElementType(), depth + 1);
+    }
+    if (const auto* st = llvm::dyn_cast<llvm::StructType>(ty)) {
+      if (st->isOpaque()) return true;
+      for (const llvm::Type* ety : st->elements()) {
+        if (self(self, ety, depth + 1)) return true;
+      }
+      return false;
+    }
+    return false;
+  };
+  auto record_unknown_write = [&](const llvm::Instruction* inst, bool affects_const_overlay) {
+    summary.unknown_writes.push_back(inst);
+    summary.unknown_reach.record(inst);
+    if (affects_const_overlay) {
+      summary.const_overlay_unknown_writes.push_back(inst);
+      summary.const_overlay_unknown_reach.record(inst);
+    }
+  };
+
+  auto record_typed_target_write = [&](const llvm::Instruction* inst, const llvm::Value* ptr, unsigned ptr_as,
+                                       llvm::Type* val_ty) {
+    if (ptr_as != kTargetAS) {
+      if (may_originate_from_target_as(ptr)) {
+        record_unknown_write(inst, /*affects_const_overlay=*/true);
+      }
+      return;
+    }
+    if (auto w_va = extract_const_target_va(ptr, dl, arch)) {
+      const llvm::TypeSize w_ts = dl.getTypeStoreSize(val_ty);
+      if (w_ts.isScalable() || w_ts.getFixedValue() == 0) {
+        record_unknown_write(inst, /*affects_const_overlay=*/true);
+      } else {
+        summary.const_writes.push_back({inst, *w_va, w_ts.getFixedValue()});
+        summary.const_write_reach.record(inst);
+      }
+    } else {
+      record_unknown_write(inst, /*affects_const_overlay=*/true);
+    }
+  };
 
   for (const auto& BB : F) {
     for (const auto& I : BB) {
       if (const auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
-        if (si->getPointerAddressSpace() != kTargetAS) {
-          if (may_originate_from_target_as(si->getPointerOperand())) {
-            summary.unknown_writes.push_back(&I);
-          }
-          continue;
-        }
-        if (auto s_va = extract_const_target_va(si->getPointerOperand(), dl, arch)) {
-          uint64_t s_bytes = dl.getTypeStoreSize(si->getValueOperand()->getType());
-          if (s_bytes == 0) {
-            summary.unknown_writes.push_back(&I);
-          } else {
-            summary.const_writes.push_back({&I, *s_va, s_bytes});
-          }
-        } else {
-          summary.unknown_writes.push_back(&I);
-        }
+        record_typed_target_write(&I, si->getPointerOperand(), si->getPointerAddressSpace(),
+                                  si->getValueOperand()->getType());
         continue;
       }
       if (const auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
-        if (rmw->getPointerAddressSpace() == kTargetAS || may_originate_from_target_as(rmw->getPointerOperand())) {
-          summary.unknown_writes.push_back(&I);
-        }
+        record_typed_target_write(&I, rmw->getPointerOperand(), rmw->getPointerAddressSpace(),
+                                  rmw->getValOperand()->getType());
         continue;
       }
       if (const auto* cmpx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
-        if (cmpx->getPointerAddressSpace() == kTargetAS || may_originate_from_target_as(cmpx->getPointerOperand())) {
-          summary.unknown_writes.push_back(&I);
-        }
+        record_typed_target_write(&I, cmpx->getPointerOperand(), cmpx->getPointerAddressSpace(),
+                                  cmpx->getNewValOperand()->getType());
         continue;
       }
       if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
         if (cb->doesNotAccessMemory() || cb->onlyReadsMemory() || cb->onlyAccessesInaccessibleMemory()) continue;
-        if (const auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(cb)) {
-          if (mi->getDestAddressSpace() != kTargetAS && !may_originate_from_target_as(mi->getRawDest())) continue;
-          summary.unknown_writes.push_back(&I);
+        if (const auto* mi = llvm::dyn_cast<llvm::AnyMemIntrinsic>(cb)) {
+          if (mi->getDestAddressSpace() != kTargetAS) {
+            if (may_originate_from_target_as(mi->getRawDest())) {
+              record_unknown_write(&I, /*affects_const_overlay=*/true);
+            }
+            continue;
+          }
+          if (const auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(mi->getLength());
+              len_ci && len_ci->getValue().getActiveBits() <= 64) {
+            const uint64_t len = len_ci->getZExtValue();
+            if (len == 0) continue;
+            if (auto w_va = extract_const_target_va(mi->getRawDest(), dl, arch)) {
+              summary.const_writes.push_back({&I, *w_va, len});
+              summary.const_write_reach.record(&I);
+              continue;
+            }
+          }
+          record_unknown_write(&I, /*affects_const_overlay=*/true);
           continue;
         }
         if (const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb)) {
           if (ii->isLifetimeStartOrEnd()) continue;
         }
         if (const auto* callee = cb->getCalledFunction()) {
-          if (callee->getName() == intrinsics::kJumpIndirect) continue;
-          if (callee->getName() == intrinsics::kSymKeepArena && cb->arg_size() == 1) {
-            const llvm::Value* arg = cb->getArgOperand(0);
-            const auto* ai = llvm::dyn_cast<llvm::AllocaInst>(arg->stripPointerCastsAndAliases());
-            if (auto* pty = llvm::dyn_cast<llvm::PointerType>(arg->getType());
-                pty && pty->getAddressSpace() != kTargetAS && ai && ai->getAddressSpace() != kTargetAS &&
-                !may_originate_from_target_as(arg)) {
-              continue;
-            }
+          const llvm::StringRef name = callee->getName();
+          if (name == intrinsics::kJumpIndirect) continue;
+          if ((name == intrinsics::kSymKeepArena || name == intrinsics::kSymKeepCloneArena) && cb->arg_size() == 1 &&
+              is_pure_local_alloca_ptr(cb->getArgOperand(0))) {
+            continue;
+          }
+          if (name == intrinsics::kClobberRange && cb->arg_size() >= 1 &&
+              is_pure_local_alloca_ptr(cb->getArgOperand(0))) {
+            continue;
           }
         }
-        summary.unknown_writes.push_back(&I);
+        if (!cb->isInlineAsm() && cb->onlyAccessesArgMemory()) {
+          bool all_local_allocas = true;
+          for (const llvm::Value* arg : cb->args()) {
+            if (arg->getType()->isPointerTy()) {
+              if (!is_pure_local_alloca_ptr(arg)) {
+                all_local_allocas = false;
+                break;
+              }
+            } else if (type_contains_pointer(type_contains_pointer, arg->getType(), 0)) {
+              all_local_allocas = false;
+              break;
+            }
+          }
+          if (all_local_allocas) continue;
+        }
+        const bool preserves_const_overlay =
+            !cb->isInlineAsm() && cb->hasFnAttr(intrinsics::kAttrPreservesConstOverlay);
+        record_unknown_write(&I, /*affects_const_overlay=*/!preserves_const_overlay);
       }
     }
+  }
+
+  summary.unknown_reach.finalize();
+  summary.const_overlay_unknown_reach.finalize();
+  summary.const_write_reach.finalize();
+
+  constexpr size_t kMaxPrecomputedConstWriteBBs = 256;
+  for (const ConstWrite& cw : summary.const_writes) {
+    const llvm::BasicBlock* w_bb = cw.inst->getParent();
+    if (!w_bb || summary.const_write_succ_bbs.contains(w_bb)) continue;
+    if (summary.const_write_succ_bbs.size() >= kMaxPrecomputedConstWriteBBs) break;
+    llvm::DenseSet<const llvm::BasicBlock*> reach;
+    llvm::SmallVector<const llvm::BasicBlock*, 32> work;
+    for (const llvm::BasicBlock* succ : llvm::successors(w_bb)) {
+      if (succ && reach.insert(succ).second) work.push_back(succ);
+    }
+    while (!work.empty()) {
+      const llvm::BasicBlock* cur = work.pop_back_val();
+      for (const llvm::BasicBlock* succ : llvm::successors(cur)) {
+        if (succ && reach.insert(succ).second) work.push_back(succ);
+      }
+    }
+    summary.const_write_succ_bbs.emplace(w_bb, std::move(reach));
   }
   return summary;
 }
@@ -1268,31 +1517,39 @@ bool TargetWriteSummary::may_alias_any(VA load_va, uint64_t load_bytes) const {
   return false;
 }
 
-const std::unordered_set<const llvm::BasicBlock*>& TargetWriteSummary::strict_predecessors(
-    const llvm::BasicBlock* bb) const {
-  auto it = pred_cache.find(bb);
-  if (it != pred_cache.end()) return it->second;
-  auto& reach = pred_cache[bb];
-  std::queue<const llvm::BasicBlock*> q;
-  for (const llvm::BasicBlock* p : llvm::predecessors(bb)) {
-    if (reach.insert(p).second) q.push(p);
-  }
-  while (!q.empty()) {
-    const llvm::BasicBlock* cur = q.front();
-    q.pop();
-    for (const llvm::BasicBlock* p : llvm::predecessors(cur)) {
-      if (reach.insert(p).second) q.push(p);
-    }
-  }
-  return reach;
+bool TargetWriteSummary::has_preceding_unknown_write(const llvm::Instruction* load_inst, bool for_const_overlay) const {
+  return for_const_overlay ? const_overlay_unknown_reach.has_preceding_write(load_inst)
+                           : unknown_reach.has_preceding_write(load_inst);
+}
+
+bool TargetWriteSummary::has_preceding_const_write(const llvm::Instruction* load_inst) const {
+  return const_write_reach.has_preceding_write(load_inst);
 }
 
 bool TargetWriteSummary::write_may_precede(const llvm::Instruction* write_inst,
                                            const llvm::Instruction* load_inst) const {
+  if (!write_inst || !load_inst) return false;
   const llvm::BasicBlock* w_bb = write_inst->getParent();
   const llvm::BasicBlock* l_bb = load_inst->getParent();
+  if (!w_bb || !l_bb) return false;
   if (w_bb == l_bb && write_inst->comesBefore(load_inst)) return true;
-  return strict_predecessors(l_bb).count(w_bb) > 0;
+  if (auto it = const_write_succ_bbs.find(w_bb); it != const_write_succ_bbs.end()) {
+    return it->second.contains(l_bb);
+  }
+  llvm::DenseSet<const llvm::BasicBlock*> seen;
+  llvm::SmallVector<const llvm::BasicBlock*, 32> work;
+  for (const llvm::BasicBlock* succ : llvm::successors(w_bb)) {
+    if (succ == l_bb) return true;
+    if (succ && seen.insert(succ).second) work.push_back(succ);
+  }
+  while (!work.empty()) {
+    const llvm::BasicBlock* cur = work.pop_back_val();
+    for (const llvm::BasicBlock* succ : llvm::successors(cur)) {
+      if (succ == l_bb) return true;
+      if (succ && seen.insert(succ).second) work.push_back(succ);
+    }
+  }
+  return false;
 }
 
 bool TargetWriteSummary::ranges_overlap(VA a_va, uint64_t a_bytes, VA b_va, uint64_t b_bytes) const {
@@ -1328,11 +1585,22 @@ bool TargetWriteSummary::ranges_overlap(VA a_va, uint64_t a_bytes, VA b_va, uint
 }
 
 bool TargetWriteSummary::may_alias(const llvm::Instruction* load_inst, VA load_va, uint64_t load_bytes) const {
-  if (unknown_writes.empty() && const_writes.empty()) return false;
   if (load_bytes == 0) return false;
-  for (const llvm::Instruction* w : unknown_writes) {
-    if (write_may_precede(w, load_inst)) return true;
+  if (has_preceding_unknown_write(load_inst, /*for_const_overlay=*/false)) return true;
+  if (!has_preceding_const_write(load_inst)) return false;
+  for (const auto& cw : const_writes) {
+    if (ranges_overlap(load_va, load_bytes, cw.va, cw.bytes) && write_may_precede(cw.inst, load_inst)) {
+      return true;
+    }
   }
+  return false;
+}
+
+bool TargetWriteSummary::may_alias_const_overlay(const llvm::Instruction* load_inst, VA load_va, uint64_t load_bytes,
+                                                 bool trust_const) const {
+  if (load_bytes == 0) return false;
+  if (!trust_const && has_preceding_unknown_write(load_inst, /*for_const_overlay=*/true)) return true;
+  if (!has_preceding_const_write(load_inst)) return false;
   for (const auto& cw : const_writes) {
     if (ranges_overlap(load_va, load_bytes, cw.va, cw.bytes) && write_may_precede(cw.inst, load_inst)) {
       return true;
@@ -1462,8 +1730,10 @@ AllocaProvenancePlan analyze_alloca_provenance(const llvm::Value* val, const llv
             }
           }
           push_state(gep, /*is_ptr=*/true, next_ok, next_off);
-        } else if (llvm::isa<llvm::BitCastOperator>(u) || llvm::isa<llvm::FreezeInst>(u)) {
+        } else if (llvm::isa<llvm::BitCastOperator>(u)) {
           push_state(u, /*is_ptr=*/true, cur.const_ok, cur.off);
+        } else if (llvm::isa<llvm::FreezeInst>(u)) {
+          push_state(u, /*is_ptr=*/true, false, 0);
         } else if (const auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastOperator>(u)) {
           const bool ptr_ok = cur.const_ok && asc->getType()->isPointerTy() &&
                               dl.getPointerSizeInBits(asc->getType()->getPointerAddressSpace()) == alloca_ptr_bits;
@@ -1569,11 +1839,22 @@ AllocaProvenancePlan analyze_alloca_provenance(const llvm::Value* val, const llv
         found = true;
         break;
       }
+      if (llvm::isa<llvm::ConstantInt>(cur)) {
+        continue;
+      }
       if (opts.max_bounded_offset > 0 && cur->getType()->isIntegerTy() && cur->getType()->getIntegerBitWidth() <= 64) {
+        const unsigned bw = cur->getType()->getIntegerBitWidth();
         llvm::ConstantRange r = compute_value_range_native(const_cast<llvm::Value*>(cur), dl, 6);
-        if (!r.isEmptySet() && !r.isFullSet() && !r.isWrappedSet() && !r.getSignedMin().isNegative() &&
-            r.getUnsignedMax().ule(opts.max_bounded_offset)) {
-          continue;
+        if (!r.isEmptySet() && !r.isFullSet()) {
+          const bool unsigned_ok =
+              !r.isWrappedSet() && !r.getSignedMin().isNegative() && r.getUnsignedMax().ule(opts.max_bounded_offset);
+          const uint64_t bound = std::min<uint64_t>(opts.max_bounded_offset, uint64_t{1} << 24);
+          const int64_t sbound = static_cast<int64_t>(bound);
+          const bool signed_ok = bw >= 32 && !r.isSignWrappedSet() && r.getSignedMin().getSExtValue() >= -sbound &&
+                                 r.getSignedMax().getSExtValue() <= sbound;
+          if (unsigned_ok || signed_ok) {
+            continue;
+          }
         }
       }
       if (const auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(cur)) {
@@ -1702,10 +1983,19 @@ AllocaProvenancePlan analyze_alloca_provenance(const llvm::Value* val, const llv
       if (gep_indices_valid(gep)) {
         res = check(gep->getPointerOperand(), depth + 1, sub_min_cycle_depth);
       }
+    } else if (const auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
+      if (itp->getType()->isPointerTy() && itp->getOperand(0)->getType()->isIntegerTy(alloca_ptr_bits) &&
+          dl.getPointerSizeInBits(itp->getType()->getPointerAddressSpace()) == alloca_ptr_bits) {
+        res = check(itp->getOperand(0), depth + 1, sub_min_cycle_depth);
+      }
+    } else if (const auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastOperator>(cur)) {
+      if (asc->getType()->isPointerTy() && asc->getOperand(0)->getType()->isPointerTy() &&
+          dl.getPointerSizeInBits(asc->getSrcAddressSpace()) == alloca_ptr_bits &&
+          dl.getPointerSizeInBits(asc->getDestAddressSpace()) == alloca_ptr_bits) {
+        res = check(asc->getOperand(0), depth + 1, sub_min_cycle_depth);
+      }
     } else if (const auto* bc = llvm::dyn_cast<llvm::BitCastOperator>(cur)) {
       res = check(bc->getOperand(0), depth + 1, sub_min_cycle_depth);
-    } else if (const auto* fr = llvm::dyn_cast<llvm::FreezeInst>(cur)) {
-      res = check(fr->getOperand(0), depth + 1, sub_min_cycle_depth);
     } else if (const auto* ci = llvm::dyn_cast<llvm::CastInst>(cur)) {
       auto opc = ci->getOpcode();
       if ((opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt) &&
@@ -1821,6 +2111,19 @@ AllocaProvenancePlan analyze_alloca_provenance(const llvm::Value* val, const llv
 bool must_derive_from_alloca(const llvm::Value* val, const llvm::AllocaInst* base_alloca, const llvm::Value* base_int,
                              const llvm::DataLayout& dl, const AllocaProvenanceOptions& opts) {
   return analyze_alloca_provenance(val, base_alloca, base_int, dl, opts).derived;
+}
+
+std::optional<std::pair<VA, VA>> read_image_bounds(const llvm::Module& mod) {
+  const auto* nmd = mod.getNamedMetadata(intrinsics::kMdImageBounds);
+  if (!nmd || nmd->getNumOperands() == 0) return std::nullopt;
+  const auto* node = nmd->getOperand(0);
+  if (!node || node->getNumOperands() < 2) return std::nullopt;
+  const auto* c0 = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(node->getOperand(0));
+  const auto* c1 = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(node->getOperand(1));
+  if (c0 && c1 && c1->getZExtValue() > c0->getZExtValue()) {
+    return std::make_pair(c0->getZExtValue(), c1->getZExtValue());
+  }
+  return std::nullopt;
 }
 
 }  // namespace karyo::ir

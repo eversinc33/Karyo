@@ -1,6 +1,6 @@
 """Self-contained Tencent VM (.tvm0) DriverEntry devirtualization regression test.
 
-Exercises the exact `examples/vm-tvm/devirtualize.py` pipeline configuration
+Exercises the exact `examples/vm_c/devirtualize.py` pipeline configuration
 (stack-anchored VIP at `[rbp+0x60]`, `ForkPolicy(fork_on_setcc=True)`, CoBRA MBA simplification,
 and LLVM optimization) strictly in-memory via `karyo.from_raw_code` + `OverlayMap`
 using minimal compressed slices extracted from a real `.tvm0`-protected x64 driver's
@@ -658,7 +658,7 @@ def test_vm_tvm_driverentry_devirtualization(tmp_path: Path) -> None:
     assert raw_str == expected_utf16
     assert raw_str.decode("utf-16le").rstrip("\x00") == "\\Device\\ACE-GAME"
 
-    # Configure Karyo's concolic explorer with the exact `examples/vm-tvm` TVM settings.
+    # Configure Karyo's concolic explorer with the exact `examples/vm_c` settings.
     cfg = karyo.ConcolicConfig(
         entry_va=DRIVER_ENTRY_VA,
         func_name="DriverEntry",

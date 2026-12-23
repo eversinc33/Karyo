@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(karyo VERSION 0.5.0 LANGUAGES CXX C)
+project(karyo VERSION 0.2.1 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -56,7 +56,7 @@ if(TARGET LLVM)
   set(KARYO_LLVM_LIBS LLVM)
 else()
   llvm_map_components_to_libnames(KARYO_LLVM_LIBS
-    Core Passes Support IRReader BitWriter BitReader Target TargetParser
+    Core Passes Support IRReader BitWriter BitReader Linker Target TargetParser
     X86CodeGen X86AsmParser X86Desc X86Info Analysis TransformUtils ScalarOpts
     InstCombine IPO MC
   )
@@ -112,9 +112,13 @@ karyo_configure_lib(karyo_base)
 
 add_library(karyo_ir_analysis STATIC
   src/ir_semantics.cpp
+  src/alloca_analysis.cpp
   src/finite_domain.cpp
   src/iat_binding.cpp
   src/lut_synth.cpp
+  src/ir_diag_sites.cpp
+  src/ir_diag_memory.cpp
+  src/ir_diag_loads.cpp
 )
 target_link_libraries(karyo_ir_analysis
   PUBLIC
@@ -147,14 +151,23 @@ add_library(karyo_passes STATIC
   src/lifter/coff_codegen.cpp
   src/lifter/llvm_lifter.cpp
   src/llvm_passes.cpp
-  src/passes/memory_passes.cpp
+  src/passes/overlay_fold.cpp
+  src/passes/stack_arena_promote.cpp
+  src/passes/forward_alloca_loads.cpp
+  src/passes/dead_alloca_stores.cpp
   src/passes/fold_luts.cpp
+  src/passes/fold_luts_analysis.cpp
   src/passes/fold_luts_fusion.cpp
   src/passes/localize_stack_frame.cpp
+  src/passes/attach_provenance_allocas.cpp
+  src/passes/compact_stack_frame.cpp
   src/passes/reg_phi_passes.cpp
   src/passes/path_specialize.cpp
   src/passes/mba_simplify.cpp
+  src/passes/mba_split_limbs_and_ivs.cpp
   src/passes/branch_cond_prop.cpp
+  src/passes/branch_cond_prop_cones.cpp
+  src/passes/branch_cond_prop_cfg.cpp
   src/passes/dead_alloca.cpp
   src/passes/finite_set_prop.cpp
   src/passes/cone_eval.cpp
@@ -165,6 +178,8 @@ add_library(karyo_passes STATIC
   src/passes/opaque_predicate_pass.cpp
   src/passes/branch_comparison_pass.cpp
   src/passes/cfg_rewrite.cpp
+  src/passes/region_slice.cpp
+  src/passes/loop_invariants.cpp
   src/ir_verbs.cpp
   src/cobra_mba.cpp
 )
@@ -217,12 +232,14 @@ add_library(karyo_concolic STATIC
   src/concolic/value_facts.cpp
   src/concolic/eval_walk_env.cpp
   src/concolic/block_eval.cpp
+  src/concolic/block_eval_mem.cpp
   src/concolic/eval_walk.cpp
   src/concolic/eval_walk_join.cpp
   src/concolic/eval_walk_calls.cpp
   src/concolic/eval_lift.cpp
   src/concolic/state.cpp
   src/concolic/post_opt.cpp
+  src/concolic/site_probe.cpp
   src/concolic/explorer.cpp
 )
 target_link_libraries(karyo_concolic
@@ -305,6 +322,19 @@ if(KARYO_BUILD_TESTS)
   enable_testing()
   find_package(GTest REQUIRED)
 
+  add_library(karyo_test_pass_plugin MODULE
+    tests/cpp/test_pass_plugin.cpp
+  )
+  target_include_directories(karyo_test_pass_plugin PRIVATE ${LLVM_INCLUDE_DIRS})
+  if(TARGET LLVM)
+    target_link_libraries(karyo_test_pass_plugin PRIVATE LLVM)
+  endif()
+  target_compile_options(karyo_test_pass_plugin PRIVATE
+    -Wall -Wextra -Wno-unused-parameter
+    ${KARYO_SANITIZER_COMPILE_FLAGS}
+  )
+  target_link_options(karyo_test_pass_plugin PRIVATE ${KARYO_SANITIZER_LINK_FLAGS})
+
   add_executable(karyo_tests
     tests/cpp/test_pe_and_overlay.cpp
     tests/cpp/test_disasm_and_cfg.cpp
@@ -316,6 +346,16 @@ if(KARYO_BUILD_TESTS)
     tests/cpp/test_pcode_eval_primitives.cpp
     tests/cpp/test_eval_walk.cpp
     tests/cpp/test_phase5_cobra_mba.cpp
+    tests/cpp/test_ir_diag_sites.cpp
+    tests/cpp/test_ir_diag_memory.cpp
+    tests/cpp/test_ir_diag_loads.cpp
+    tests/cpp/test_project_discovery.cpp
+    tests/cpp/test_region_slice_and_loop_invariants.cpp
+    tests/cpp/test_general_pass_upgrades.cpp
+  )
+  add_dependencies(karyo_tests karyo_test_pass_plugin)
+  target_compile_definitions(karyo_tests PRIVATE
+    KARYO_TEST_PASS_PLUGIN_PATH="$<TARGET_FILE:karyo_test_pass_plugin>"
   )
   target_compile_options(karyo_tests PRIVATE ${KARYO_SANITIZER_COMPILE_FLAGS})
   target_link_libraries(karyo_tests PRIVATE karyo_core GTest::gtest_main)
