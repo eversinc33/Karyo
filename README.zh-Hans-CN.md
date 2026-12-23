@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/eversinc33/Karyo/actions"><img src="https://github.com/eversinc33/Karyo/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/version-0.2.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.2.1-blue" alt="Version">
   <a href="https://github.com/eversinc33/Karyo/blob/main/LICENSE"><img src="https://img.shields.io/github/license/eversinc33/Karyo?style=flat&colorA=222222&colorB=58A6FF" alt="License"></a>
   <img src="https://img.shields.io/badge/core-c++-blue" alt="C++">
   <img src="https://img.shields.io/badge/API-python-blue" alt="Python">
@@ -23,7 +23,7 @@ Karyo 将反混淆建模为一条可编程、可迭代的流水线（**x86/x64 -
 - **事务性工作区（`state.sqlite` + 内容寻址对象存储）：** 每次变换都在显式的 `experiment()` 分支内执行，自动记录 IR 指标变化、快照，支持 `commit` 与 `rollback`，专为“尝试—验证—迭代”的智能体工作流而设计。
 - **纯 P-Code 混合符号执行器与 Direct-SSA 提升器：** 直接在 SLEIGH P-Code 层探索混淆函数及自研/商业虚拟机（VMP、TVM、AuraStealer 等）——基于哈希去重表达式 DAG（`ValueGraph`）、写时复制字节粒度状态（`EvalState`）、有限域/`KnownBits` 推理器（`ValueFacts`）与分阶段拓扑菱形/循环合并——随后单遍生成干净的 SSA LLVM IR，彻底消除寄存器 alloca 噪声。支持可配置 `NodeKey`/VPC 追踪、可编程调用边界、批量探索（`explore_concolic_batch`）以及用于交互式间接跳转解析的增量续跑（`ConcolicSession.resume()`）。
 - **结构化 IR 图与原子化事务编辑：** 通过带缓存的 SSA/CFG/支配树/强连通分量视图（`ir.graph()`）检查提升后的 LLVM IR，使用 `ir.eval_boolean_cone` 求解布尔锥，并在带验证与回滚保护的 `with ir.edit() as tx:` 事务中执行多指令重写——告别脆弱的 IR 文本正则解析与替换。
-- **可组合反混淆 Pass 库（23 个 LLVM NewPM Pass）与 CoBRA MBA：** 将标准 LLVM 19 Pass 与 Karyo 原生反混淆 Pass 自由组合，涵盖基数无关的查表合成与多数字融合（`fold_luts`）、`SF xor OF` 有符号比较还原（`flag_compare_fold`）、覆盖层常量/选择加载折叠（`overlay_fold`）、相关分支与有限集传播（`branch_cond_prop`、`finite_set_prop`）、CFF 分发器特化（`path_specialize`）、代数 MBA 化简（`mba_simplify`）、基于 Bitwuzla 的不透明谓词/分支比较/间接跳转恢复（`smt_opaque_pred`、`smt_branch_cmp`、`smt_indirect_br`）以及 Trail of Bits 的 **CoBRA** MBA 引擎（`cobra_mba`）。
+- **可组合反混淆 Pass 库（27 个 LLVM NewPM Pass）、原生 LLVM Pass 插件与 CoBRA MBA：** 将标准 LLVM 19 Pass、用户编译的原生 C++ LLVM 19 Pass 插件（`karyo.load_pass_plugin("my_pass.so")`）、原生 IR 区域切片（`ir.extract_region`）以及 Karyo 原生反混淆 Pass 自由组合，涵盖基数无关的查表合成与多数字融合（`fold_luts`）、最大不动点 Hoare 循环不变量证明（`prove_loop_invariants`）、`SF xor OF` 有符号比较还原（`flag_compare_fold`）、覆盖层常量/选择加载折叠（`overlay_fold`）、相关分支与有限集传播（`branch_cond_prop`、`finite_set_prop`）、CFF 分发器特化（`path_specialize`）、代数 MBA 化简（`mba_simplify`）、基于 Bitwuzla 的不透明谓词/分支比较/间接跳转恢复（`smt_opaque_pred`、`smt_branch_cmp`、`smt_indirect_br`）以及 Trail of Bits 的 **CoBRA** MBA 引擎（`cobra_mba`）。
 - **分层 `OverlayMap` 与快速路径 Unicorn 微模拟：** 以显式的 `Constant`/`Mutable`/`Volatile` 内存策略在原始 PE 镜像之上叠加运行时快照（解密后的字节码、脱壳后的 `.data`、已解析的 Handler 表），并配合快速路径 Unicorn 断点/观察点、TEB/PEB 初始化与通配符特征扫描（`find_pattern`）。
 - **形式化（`Bitwuzla`）与差分（`Unicorn`）验证：** 只读 Bitwuzla SMT 引擎提供对循环免疫的影响锥（Cone-of-Influence）切片与按输出等价性证明（`smt.verify_equiv`），辅以重定位 PE 上的 Unicorn 并行差分测试（`verify_by_emulation`），支持自动封送 `InputCase` 缓冲区及 ABI 检查。
 - **ASLR 安全的 bin2bin COFF 代码生成与 PE 修补：** 将化简后的 LLVM IR 直接编译为带原生重定位的 Windows COFF（`.obj`），支持 Win64/x86 ABI 适配桩、非破坏性导入表扩展（`add_imports` / `import_rewrites`）、`.pdata`/`.reloc` 更新以及原地（`wipe_ranges`）或 `.karyo` 节区跳转修补。
@@ -32,7 +32,7 @@ Karyo 将反混淆建模为一条可编程、可迭代的流水线（**x86/x64 -
 
 #### 1. 构建 Docker 镜像
 
-Karyo 将 LLVM 19、LIEF、Zydis、Unicorn、Bitwuzla、SLEIGH 和 CoBRA 全部打包进单一 Docker 镜像中，避免宿主机环境依赖问题：
+Karyo 将 LLVM 19（包含用于编译自定义原生 LLVM Pass 插件的 `g++` 与 `llvm-19-dev`）、LIEF、Zydis、Unicorn、Bitwuzla、SLEIGH 和 CoBRA 全部打包进单一 Docker 镜像中，避免宿主机环境依赖问题：
 
 ```bash
 git clone https://github.com/eversinc33/Karyo.git
@@ -62,9 +62,17 @@ Skill 文档包含了供智能体使用 **Karyo** 的完整说明（包括如何
 
 ![](./docs/tvm.jpeg)
 
+带全局变量的 VMP Ultimate 3.12 switch-case 效果展示：
+
+![](./docs/vmp.jpeg)
+
 ### 免责声明
 
-**Karyo** 目前为实验性软件，与任何软件一样难免存在缺陷。欢迎通过 [GitHub Issues](https://github.com/eversinc33/Karyo/issues) 反馈 Bug 或提出功能建议，提交时请尽量附上最小复现用例（或样本）及相关日志。
+**Karyo** 目前为实验性软件，与任何软件一样难免存在缺陷。欢迎通过 [GitHub Issues](https://github.com/eversinc33/Karyo/issues) 反馈 Bug 或提出功能建议，提交时请尽量附上最小复现用例（或样本），并让你的智能体生成一份问题摘要。
+
+使用 Karyo 仍然需要一点动手能力和可用的 AI 订阅。作者仅支持恶意软件分析用途——其他用途（DRM、反作弊、其他商业加壳/保护软件）相关请求将被忽略。
+
+另外，如果你在意安全性，请在虚拟机中运行 Karyo。作为一个约 50k LoC、由 LLM 生成的项目，请默认存在内存破坏类漏洞，理论上可能在提升器中触发代码执行。
 
 ### 许可证与致谢
 
