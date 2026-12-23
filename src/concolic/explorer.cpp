@@ -829,28 +829,6 @@ std::optional<VA> resolve_probed_ptr_val(const llvm::Value* ptr, ArmEvalCtx& ctx
   return std::nullopt;
 }
 
-unsigned scalar_intrinsic_data_args(llvm::Intrinsic::ID id) {
-  switch (id) {
-    case llvm::Intrinsic::ctpop:
-    case llvm::Intrinsic::bswap:
-    case llvm::Intrinsic::bitreverse:
-    case llvm::Intrinsic::ctlz:
-    case llvm::Intrinsic::cttz:
-    case llvm::Intrinsic::abs:
-      return 1;
-    case llvm::Intrinsic::smin:
-    case llvm::Intrinsic::smax:
-    case llvm::Intrinsic::umin:
-    case llvm::Intrinsic::umax:
-      return 2;
-    case llvm::Intrinsic::fshl:
-    case llvm::Intrinsic::fshr:
-      return 3;
-    default:
-      return 0;
-  }
-}
-
 std::optional<EvalArmVal> eval_expr_under_arm(const llvm::Value* v, ArmEvalCtx& ctx, int depth, bool under_freeze) {
   if (!v || llvm::isa<llvm::UndefValue>(v)) return std::nullopt;
   if (depth > 32) {
@@ -971,11 +949,10 @@ std::optional<EvalArmVal> eval_expr_under_arm(const llvm::Value* v, ArmEvalCtx& 
   }
 
   if (const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(v)) {
-    if (!ii->getType()->isIntegerTy()) return finish(std::nullopt);
+    const unsigned data_args = ir::scalar_intrinsic_value_arity(ii);
+    if (data_args == 0) return finish(std::nullopt);
     const unsigned dst_bw = ii->getType()->getIntegerBitWidth();
     if (dst_bw < 1 || dst_bw > ir::kMaxFiniteEvalBits) return finish(std::nullopt);
-    const unsigned data_args = scalar_intrinsic_data_args(ii->getIntrinsicID());
-    if (data_args == 0 || ii->arg_size() < data_args) return finish(std::nullopt);
     auto a0 = eval_expr_under_arm(ii->getArgOperand(0), ctx, depth + 1, under_freeze);
     if (!a0 || a0->is_stack_ptr) return finish(std::nullopt);
     std::optional<EvalArmVal> a1, a2;
@@ -1169,8 +1146,8 @@ bool decompose_target_expr(const llvm::Value* target_expr, const llvm::DataLayou
     }
 
     if (const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(v)) {
-      const unsigned data_args = scalar_intrinsic_data_args(ii->getIntrinsicID());
-      if (data_args == 0 || ii->arg_size() < data_args) {
+      const unsigned data_args = ir::scalar_intrinsic_value_arity(ii);
+      if (data_args == 0) {
         return commit(is_bool_candidate && try_add_cond(v));
       }
       return commit(try_descend_or_atom([&]() {

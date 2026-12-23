@@ -9,6 +9,7 @@
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/Support/Casting.h>
 #include <llvm/Support/KnownBits.h>
@@ -319,14 +320,63 @@ std::optional<llvm::KnownBits> eval_cast_known_bits(const llvm::CastInst& ci, co
 std::optional<bool> eval_icmp_known_bits(llvm::CmpInst::Predicate pred, const llvm::KnownBits& lhs,
                                          const llvm::KnownBits& rhs);
 
+/// Returns true iff `id` is one of the 6 `{u,s}{add,sub,mul}.with.overflow` intrinsics.
+inline bool is_overflow_intrinsic(llvm::Intrinsic::ID id) {
+  switch (id) {
+    case llvm::Intrinsic::uadd_with_overflow:
+    case llvm::Intrinsic::sadd_with_overflow:
+    case llvm::Intrinsic::usub_with_overflow:
+    case llvm::Intrinsic::ssub_with_overflow:
+    case llvm::Intrinsic::umul_with_overflow:
+    case llvm::Intrinsic::smul_with_overflow:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool is_overflow_intrinsic(const llvm::IntrinsicInst* ii);
+
+/// Returns the number of scalar integer data arguments (`1`..`3`) for intrinsics supported by
+/// `eval_scalar_intrinsic`, or `0` for unsupported intrinsics.
+inline unsigned scalar_intrinsic_data_args(llvm::Intrinsic::ID id) {
+  switch (id) {
+    case llvm::Intrinsic::ctpop:
+    case llvm::Intrinsic::bswap:
+    case llvm::Intrinsic::bitreverse:
+    case llvm::Intrinsic::ctlz:
+    case llvm::Intrinsic::cttz:
+    case llvm::Intrinsic::abs:
+      return 1;
+    case llvm::Intrinsic::smin:
+    case llvm::Intrinsic::smax:
+    case llvm::Intrinsic::umin:
+    case llvm::Intrinsic::umax:
+      return 2;
+    case llvm::Intrinsic::fshl:
+    case llvm::Intrinsic::fshr:
+      return 3;
+    default:
+      return 0;
+  }
+}
+
+/// Validates integer result type and full argument count (including `immarg` poison flags on
+/// `ctlz`/`cttz`/`abs`) and returns the number of evaluated data arguments (`1`..`3`), or `0`.
+unsigned scalar_intrinsic_value_arity(const llvm::IntrinsicInst* ii);
+
 /// Evaluates `ExtractValueInst` over `{u,s}{add,sub,mul}.with.overflow` intrinsics.
 std::optional<llvm::APInt> eval_overflow_extract(const llvm::ExtractValueInst& ev, const llvm::APInt& a,
                                                  const llvm::APInt& b);
 
 /// Evaluates scalar bit/integer LLVM intrinsics (`ctpop`, `ctlz`, `cttz`, `bswap`, `bitreverse`,
 /// `smin`, `smax`, `umin`, `umax`, `abs`, `fshl`, `fshr`), honoring poison-flag arguments.
+/// When `out_poison_flag_violated` is non-null, sets it to `true` iff `std::nullopt` was returned
+/// because an explicit constant `i1 true` poison flag triggered (`ctlz(0, true)`, `cttz(0, true)`,
+/// or `abs(INT_MIN, true)`).
 std::optional<llvm::APInt> eval_scalar_intrinsic(const llvm::IntrinsicInst& intr, const llvm::APInt& a,
-                                                 const llvm::APInt* b = nullptr, const llvm::APInt* c = nullptr);
+                                                 const llvm::APInt* b = nullptr, const llvm::APInt* c = nullptr,
+                                                 bool* out_poison_flag_violated = nullptr);
 
 /// Collects all values in `F` that reach any `FreezeInst` operand via backward dataflow.
 llvm::DenseSet<const llvm::Value*> collect_freeze_cone(const llvm::Function& F);

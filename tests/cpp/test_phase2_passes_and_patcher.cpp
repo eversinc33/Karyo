@@ -16,6 +16,7 @@
 #include <karyo/project.hpp>
 #include <karyo/smt_engine.hpp>
 #include "../../src/passes/alloca_analysis.hpp"
+#include "../../src/passes/cone_eval.hpp"
 
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/CallingConv.h>
@@ -16029,5 +16030,1515 @@ def:
     EXPECT_EQ(karyo::passes::prune_covered_switches(sw_lm->module()), 0u) << sw_lm->to_ir_string();
     std::string err;
     ASSERT_TRUE(sw_lm->verify(&err)) << err;
+  }
+}
+
+TEST(Phase2PassesTest, ConeEvalScalarIntrinsicsAndPoisonSemantics) {
+  auto find_val = [](llvm::Function& F, llvm::StringRef name) -> llvm::Value* {
+    for (auto& arg : F.args()) {
+      if (arg.getName() == name) return &arg;
+    }
+    for (auto& BB : F) {
+      for (auto& I : BB) {
+        if (I.getName() == name) return &I;
+      }
+    }
+    return nullptr;
+  };
+
+  // 1. Direct unit tests on `try_eval_under_env` for all scalar integer intrinsics + poison flags.
+  {
+    const std::string ir = R"(
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+declare i32 @llvm.fshr.i32(i32, i32, i32)
+declare i32 @llvm.bswap.i32(i32)
+declare i8 @llvm.bitreverse.i8(i8)
+declare i32 @llvm.ctlz.i32(i32, i1 immarg)
+declare i32 @llvm.cttz.i32(i32, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+declare i32 @llvm.abs.i32(i32, i1 immarg)
+declare i32 @llvm.smin.i32(i32, i32)
+declare i32 @llvm.smax.i32(i32, i32)
+declare i32 @llvm.umin.i32(i32, i32)
+declare i32 @llvm.umax.i32(i32, i32)
+declare i32 @llvm.uadd.sat.i32(i32, i32)
+
+define i32 @intrinsics_eval(i32 %x, i32 %y, i8 %b, i32 %unk) {
+entry:
+  %v_fshl = call i32 @llvm.fshl.i32(i32 %x, i32 %y, i32 8)
+  %v_fshr = call i32 @llvm.fshr.i32(i32 %x, i32 %y, i32 8)
+  %v_bswap = call i32 @llvm.bswap.i32(i32 %x)
+  %v_bitrev = call i8 @llvm.bitreverse.i8(i8 %b)
+  %v_ctlz_ok = call i32 @llvm.ctlz.i32(i32 %x, i1 true)
+  %v_ctlz_zero_def = call i32 @llvm.ctlz.i32(i32 %y, i1 false)
+  %v_ctlz_zero_p = call i32 @llvm.ctlz.i32(i32 %y, i1 true)
+  %v_cttz_zero_def = call i32 @llvm.cttz.i32(i32 %y, i1 false)
+  %v_cttz_zero_p = call i32 @llvm.cttz.i32(i32 %y, i1 true)
+  %v_ctpop = call i32 @llvm.ctpop.i32(i32 %x)
+  %v_abs_neg = call i32 @llvm.abs.i32(i32 %x, i1 true)
+  %v_abs_min_def = call i32 @llvm.abs.i32(i32 -2147483648, i1 false)
+  %v_abs_min_p = call i32 @llvm.abs.i32(i32 -2147483648, i1 true)
+  %v_smin = call i32 @llvm.smin.i32(i32 %x, i32 %y)
+  %v_smax = call i32 @llvm.smax.i32(i32 %x, i32 %y)
+  %v_umin = call i32 @llvm.umin.i32(i32 %x, i32 %y)
+  %v_umax = call i32 @llvm.umax.i32(i32 %x, i32 %y)
+  %v_poison_prop = call i32 @llvm.smin.i32(i32 %unk, i32 poison)
+  %v_ovf = add nsw i32 %x, 2147483647
+  %v_bswap_ovf = call i32 @llvm.bswap.i32(i32 %v_ovf)
+  %v_unsup = call i32 @llvm.uadd.sat.i32(i32 %x, i32 %y)
+  %z = zext i8 %v_bitrev to i32
+  %s0 = add i32 %v_fshl, %v_fshr
+  %s1 = add i32 %s0, %v_bswap
+  %s2 = add i32 %s1, %z
+  %s3 = add i32 %s2, %v_ctlz_ok
+  %s4 = add i32 %s3, %v_ctlz_zero_def
+  %s5 = add i32 %s4, %v_ctlz_zero_p
+  %s6 = add i32 %s5, %v_cttz_zero_def
+  %s7 = add i32 %s6, %v_cttz_zero_p
+  %s8 = add i32 %s7, %v_ctpop
+  %s9 = add i32 %s8, %v_abs_neg
+  %s10 = add i32 %s9, %v_abs_min_def
+  %s11 = add i32 %s10, %v_abs_min_p
+  %s12 = add i32 %s11, %v_smin
+  %s13 = add i32 %s12, %v_smax
+  %s14 = add i32 %s13, %v_umin
+  %s15 = add i32 %s14, %v_umax
+  %s16 = add i32 %s15, %v_poison_prop
+  %s17 = add i32 %s16, %v_bswap_ovf
+  %s18 = add i32 %s17, %v_unsup
+  ret i32 %s18
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    llvm::Function* F = lm->module().getFunction("intrinsics_eval");
+    ASSERT_NE(F, nullptr);
+
+    llvm::DenseMap<llvm::Value*, llvm::APInt> env;
+    env.try_emplace(find_val(*F, "x"), llvm::APInt(32, 0x11223344u));
+    env.try_emplace(find_val(*F, "y"), llvm::APInt(32, 0u));
+    env.try_emplace(find_val(*F, "b"), llvm::APInt(8, 0xB0u));
+
+    auto check_val = [&](llvm::StringRef name, uint64_t expected) {
+      bool may_p = true;
+      bool is_p = true;
+      auto r = karyo::passes::try_eval_under_env(find_val(*F, name), env, &may_p, &is_p);
+      ASSERT_TRUE(r.has_value()) << name.str();
+      EXPECT_EQ(r->getZExtValue(), expected) << name.str();
+      EXPECT_FALSE(may_p) << name.str();
+      EXPECT_FALSE(is_p) << name.str();
+    };
+    auto check_poison = [&](llvm::StringRef name) {
+      bool may_p = false;
+      bool is_p = false;
+      auto r = karyo::passes::try_eval_under_env(find_val(*F, name), env, &may_p, &is_p);
+      EXPECT_FALSE(r.has_value()) << name.str();
+      EXPECT_TRUE(may_p) << name.str();
+      EXPECT_TRUE(is_p) << name.str();
+    };
+
+    check_val("v_fshl", 0x22334400u);
+    check_val("v_fshr", 0x44000000u);
+    check_val("v_bswap", 0x44332211u);
+    check_val("v_bitrev", 0x0Du);
+    check_val("v_ctlz_ok", 3u);
+    check_val("v_ctlz_zero_def", 32u);
+    check_poison("v_ctlz_zero_p");
+    check_val("v_cttz_zero_def", 32u);
+    check_poison("v_cttz_zero_p");
+    check_val("v_ctpop", 10u);
+    check_val("v_abs_min_def", 0x80000000u);
+    check_poison("v_abs_min_p");
+    check_val("v_smin", 0u);
+    check_val("v_smax", 0x11223344u);
+    check_val("v_umin", 0u);
+    check_val("v_umax", 0x11223344u);
+    check_poison("v_poison_prop");
+    check_poison("v_bswap_ovf");
+
+    // Unsupported intrinsic leaves result unknown (not certain poison).
+    {
+      bool may_p = false;
+      bool is_p = true;
+      auto r = karyo::passes::try_eval_under_env(find_val(*F, "v_unsup"), env, &may_p, &is_p);
+      EXPECT_FALSE(r.has_value());
+      EXPECT_TRUE(may_p);
+      EXPECT_FALSE(is_p);
+    }
+
+    // Negative `x = -5`: `abs(-5, true) == 5`, `smin(-5, 0) == -5`, `umin(-5, 0) == 0`.
+    env[find_val(*F, "x")] = llvm::APInt(32, static_cast<uint32_t>(-5));
+    check_val("v_abs_neg", 5u);
+    check_val("v_smin", static_cast<uint32_t>(-5));
+    check_val("v_smax", 0u);
+    check_val("v_umin", 0u);
+    check_val("v_umax", static_cast<uint32_t>(-5));
+  }
+
+  // 1b. Boundary integer bitwidths (`i1` and `i128`) in `cone_eval` scalar intrinsics.
+  {
+    const std::string ir_bw = R"(
+declare i1 @llvm.fshl.i1(i1, i1, i1)
+declare i1 @llvm.abs.i1(i1, i1 immarg)
+declare i128 @llvm.fshr.i128(i128, i128, i128)
+declare i128 @llvm.bswap.i128(i128)
+declare i128 @llvm.ctpop.i128(i128)
+
+define void @intrinsics_i1_i128(i1 %b, i128 %w) {
+entry:
+  %b_fshl = call i1 @llvm.fshl.i1(i1 %b, i1 false, i1 true)
+  %b_abs_def = call i1 @llvm.abs.i1(i1 %b, i1 false)
+  %b_abs_p = call i1 @llvm.abs.i1(i1 %b, i1 true)
+  %w_fshr = call i128 @llvm.fshr.i128(i128 %w, i128 0, i128 64)
+  %w_bswap = call i128 @llvm.bswap.i128(i128 %w)
+  %w_ctpop = call i128 @llvm.ctpop.i128(i128 %w)
+  ret void
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_bw, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    auto* F = lm->module().getFunction("intrinsics_i1_i128");
+    ASSERT_NE(F, nullptr);
+    llvm::DenseMap<llvm::Value*, llvm::APInt> env;
+    env[find_val(*F, "b")] = llvm::APInt(1, 1);
+    env[find_val(*F, "w")] = llvm::APInt(128, 0x01020304ULL);
+
+    bool may_p = false, is_p = false;
+    auto r_fshl = karyo::passes::try_eval_under_env(find_val(*F, "b_fshl"), env, &may_p, &is_p);
+    ASSERT_TRUE(r_fshl.has_value());
+    EXPECT_EQ(*r_fshl, llvm::APInt(1, 1));
+    EXPECT_FALSE(may_p || is_p);
+
+    auto r_abs_def = karyo::passes::try_eval_under_env(find_val(*F, "b_abs_def"), env, &may_p, &is_p);
+    ASSERT_TRUE(r_abs_def.has_value());
+    EXPECT_EQ(*r_abs_def, llvm::APInt(1, 1));
+    EXPECT_FALSE(may_p || is_p);
+
+    // For `i1`, `1` is `INT_MIN` (`-1`), so `abs(1, true)` is definite poison.
+    auto r_abs_p = karyo::passes::try_eval_under_env(find_val(*F, "b_abs_p"), env, &may_p, &is_p);
+    EXPECT_FALSE(r_abs_p.has_value());
+    EXPECT_TRUE(may_p && is_p);
+
+    auto r_fshr = karyo::passes::try_eval_under_env(find_val(*F, "w_fshr"), env, &may_p, &is_p);
+    ASSERT_TRUE(r_fshr.has_value());
+    EXPECT_EQ(*r_fshr, llvm::APInt(128, 0x01020304ULL).shl(64));
+    EXPECT_FALSE(may_p || is_p);
+
+    auto r_bswap = karyo::passes::try_eval_under_env(find_val(*F, "w_bswap"), env, &may_p, &is_p);
+    ASSERT_TRUE(r_bswap.has_value());
+    EXPECT_EQ(*r_bswap, llvm::APInt(128, 0x01020304ULL).byteSwap());
+    EXPECT_FALSE(may_p || is_p);
+
+    auto r_ctpop = karyo::passes::try_eval_under_env(find_val(*F, "w_ctpop"), env, &may_p, &is_p);
+    ASSERT_TRUE(r_ctpop.has_value());
+    EXPECT_EQ(*r_ctpop, llvm::APInt(128, 5));
+    EXPECT_FALSE(may_p || is_p);
+  }
+
+  // 2. End-to-end `propagate_branch_conditions`: defined `ctlz(0, false)` folds under `freeze`,
+  //    while poison-flagged `ctlz(0, true)` and `abs(INT_MIN, true)` MUST NOT fold into `freeze`.
+  {
+    const std::string ir = R"(
+declare i32 @llvm.ctlz.i32(i32, i1 immarg)
+declare i32 @llvm.abs.i32(i32, i1 immarg)
+declare i32 @llvm.bswap.i32(i32)
+
+define i32 @intrinsic_freeze_guard(i32 %x) {
+entry:
+  %is0 = icmp eq i32 %x, 0
+  br i1 %is0, label %zbb, label %nzbb
+zbb:
+  %c_def = call i32 @llvm.ctlz.i32(i32 %x, i1 false)
+  %fr_def = freeze i32 %c_def
+  %c_p = call i32 @llvm.ctlz.i32(i32 %x, i1 true)
+  %fr_p = freeze i32 %c_p
+  %r = add i32 %fr_def, %fr_p
+  ret i32 %r
+nzbb:
+  %is_min = icmp eq i32 %x, -2147483648
+  br i1 %is_min, label %mbb, label %obb
+mbb:
+  %a_p = call i32 @llvm.abs.i32(i32 %x, i1 true)
+  %fr_a = freeze i32 %a_p
+  %b_ok = call i32 @llvm.bswap.i32(i32 %x)
+  %rm = add i32 %fr_a, %b_ok
+  ret i32 %rm
+obb:
+  ret i32 0
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GT(karyo::passes::propagate_branch_conditions(lm->module()), 0u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("add i32 32, %fr_p"), std::string::npos) << out;
+    EXPECT_NE(out.find("freeze i32 %c_p"), std::string::npos) << out;
+    EXPECT_NE(out.find("freeze i32 %a_p"), std::string::npos) << out;
+    EXPECT_NE(out.find("add i32 %fr_a, 128"), std::string::npos) << out;
+  }
+}
+
+TEST(Phase2PassesTest, BranchCondPropCorrelatedBoolOpsLogicalSelectWidenedAndPartial) {
+  auto verify_equiv = [](const std::string& orig_ir, const karyo::LiftedModule& opt) {
+    auto orig = karyo::LiftedModule::from_ir(orig_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\nOPT:\n" << opt.to_ir_string();
+  };
+
+  // 1. Positive folds: logical select AND/OR (both sides), widened `zext i1` and/or,
+  //    compound implied equalities (`and`, `or`, `select`, `not`), scalar intrinsic in arm,
+  //    and partial `SelectInst` arm folding.
+  {
+    const std::string ir = R"(
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+
+define i64 @correlated_pos(i32 noundef %x, i32 noundef %y, i32 noundef %z) {
+entry:
+  ; Logical select AND: side 0 (`guard = a`) and side 1 (`guard = b`, `impliesPoison(b, a)`).
+  %eq5 = icmp eq i32 %x, 5
+  %lt10 = icmp ult i32 %x, 10
+  %eq6 = icmp eq i32 %x, 6
+  %la_s0_t = select i1 %eq5, i1 %lt10, i1 false
+  %la_s0_f = select i1 %eq5, i1 %eq6, i1 false
+  %la_s1_t = select i1 %lt10, i1 %eq5, i1 false
+  %la_s1_f = select i1 %eq6, i1 %eq5, i1 false
+
+  ; Logical select OR: side 0 and side 1.
+  %ne5 = icmp ne i32 %x, 5
+  %lo_s0_t = select i1 %ne5, i1 true, i1 %eq5
+  %lo_s0_f = select i1 %ne5, i1 true, i1 %eq6
+  %lo_s1_f = select i1 %eq6, i1 true, i1 %ne5
+  %lo_s1_t = select i1 %eq5, i1 true, i1 %ne5
+
+  ; Widened `and`/`or` on `zext i1 to i64`.
+  %z_eq5 = zext i1 %eq5 to i64
+  %z_lt10 = zext i1 %lt10 to i64
+  %z_eq6 = zext i1 %eq6 to i64
+  %z_ne5 = zext i1 %ne5 to i64
+  %wa_t = and i64 %z_eq5, %z_lt10
+  %wa_f = and i64 %z_eq5, %z_eq6
+  %wo_f = or i64 %z_ne5, %z_eq6
+  %wo_t = or i64 %z_ne5, %z_eq5
+
+  ; Compound implied equalities + scalar intrinsic + partial arm folding.
+  %yeq7 = icmp eq i32 %y, 7
+  %cand = and i1 %eq5, %yeq7
+  %xy_add = add i32 %x, %y
+  %s_cand = select i1 %cand, i32 %xy_add, i32 %z
+
+  %sc_and = select i1 %eq5, i1 %yeq7, i1 false
+  %xy_fshl = call i32 @llvm.fshl.i32(i32 %x, i32 %y, i32 8)
+  %s_sc_intr = select i1 %sc_and, i32 %xy_fshl, i32 %z
+
+  %yne7 = icmp ne i32 %y, 7
+  %cor = or i1 %ne5, %yne7
+  %s_cor_false = select i1 %cor, i32 %z, i32 %xy_add
+
+  %not_cor = xor i1 %cor, true
+  %s_not_cor = select i1 %not_cor, i32 %xy_add, i32 %z
+
+  ; Partial arm folding: `add %z, %x` under `x == 5` -> `add %z, 5`.
+  %zx = add i32 %z, %x
+  %s_part = select i1 %eq5, i32 %zx, i32 99
+
+  ; Combine all results so nothing is dead.
+  %b0 = zext i1 %la_s0_t to i64
+  %b1 = zext i1 %la_s0_f to i64
+  %b2 = zext i1 %la_s1_t to i64
+  %b3 = zext i1 %la_s1_f to i64
+  %b4 = zext i1 %lo_s0_t to i64
+  %b5 = zext i1 %lo_s0_f to i64
+  %b6 = zext i1 %lo_s1_f to i64
+  %b7 = zext i1 %lo_s1_t to i64
+  %r0 = add i64 %b0, %b1
+  %r1 = add i64 %r0, %b2
+  %r2 = add i64 %r1, %b3
+  %r3 = add i64 %r2, %b4
+  %r4 = add i64 %r3, %b5
+  %r5 = add i64 %r4, %b6
+  %r6 = add i64 %r5, %b7
+  %r7 = add i64 %r6, %wa_t
+  %r8 = add i64 %r7, %wa_f
+  %r9 = add i64 %r8, %wo_f
+  %r10 = add i64 %r9, %wo_t
+  %z0 = zext i32 %s_cand to i64
+  %z1 = zext i32 %s_sc_intr to i64
+  %z2 = zext i32 %s_cor_false to i64
+  %z3 = zext i32 %s_not_cor to i64
+  %z4 = zext i32 %s_part to i64
+  %r11 = add i64 %r10, %z0
+  %r12 = add i64 %r11, %z1
+  %r13 = add i64 %r12, %z2
+  %r14 = add i64 %r13, %z3
+  %r15 = add i64 %r14, %z4
+  ret i64 %r15
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GT(karyo::passes::propagate_branch_conditions(lm->module()), 0u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+
+    // Logical AND/OR selects and widened zext and/or must all have collapsed.
+    EXPECT_EQ(out.find("%la_s0_t = select"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%la_s0_f = select"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%la_s1_t = select"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%la_s1_f = select"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%lo_s0_t = select"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%lo_s0_f = select"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%lo_s1_f = select"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%lo_s1_t = select"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%wa_t = and"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%wa_f = and"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%wo_f = or"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%wo_t = or"), std::string::npos) << out;
+
+    // Compound selects folded to constants (5+7=12, fshl(5, 7, 8)=1280).
+    EXPECT_NE(out.find("select i1 %cand, i32 12, i32 %z"), std::string::npos) << out;
+    EXPECT_NE(out.find("select i1 %sc_and, i32 1280, i32 %z"), std::string::npos) << out;
+    EXPECT_NE(out.find("select i1 %cor, i32 %z, i32 12"), std::string::npos) << out;
+    EXPECT_NE(out.find("select i1 %not_cor, i32 12, i32 %z"), std::string::npos) << out;
+    // Partial arm fold produced `add i32 %z, 5`.
+    EXPECT_NE(out.find("add i32 %z, 5"), std::string::npos) << out;
+
+    // Idempotence: second pass makes zero changes.
+    EXPECT_EQ(karyo::passes::propagate_branch_conditions(lm->module()), 0u);
+    verify_equiv(ir, *lm);
+  }
+
+  // 2. Adversarial Alive2 soundness guards:
+  //    (a) Side 1 logical AND/OR poison introduction (`select %a, (and %a, %q), false` MUST NOT become `and %a, %q`),
+  //    (b) `FreezeInst` on condition MUST NOT be stripped,
+  //    (c) `freeze_cone` on logical select / widened `or disjoint` / `zext nneg` MUST NOT drop poison,
+  //    (d) Unfrozen non-`noundef` arg `%x` with externally observed intermediate `%h`/`%t` MUST NOT desynchronize,
+  //    (e) Literal `undef` condition/variable MUST NOT fold,
+  //    (f) Non-speculatable `sdiv` arm MUST NOT partially fold.
+  {
+    const std::string ir_neg = R"(
+declare void @obs_i1(i1)
+declare void @obs_i32(i32)
+
+define i1 @logical_and_side1_poison_guard(i8 %x, i1 %q) {
+entry:
+  %a = icmp ult i8 %x, 10
+  %eq5 = icmp eq i8 %x, 5
+  %b = and i1 %eq5, %q
+  %r = select i1 %a, i1 %b, i1 false
+  ret i1 %r
+}
+
+define i1 @logical_or_side1_poison_guard(i8 %x, i1 %q) {
+entry:
+  %a = icmp uge i8 %x, 10
+  %ne5 = icmp ne i8 %x, 5
+  %b = or i1 %ne5, %q
+  %r = select i1 %a, i1 true, i1 %b
+  ret i1 %r
+}
+
+define i32 @freeze_cond_and_freeze_cone_guards(i32 %x, i32 %y) {
+entry:
+  %c_raw = icmp eq i32 %x, 5
+  %c_frz = freeze i1 %c_raw
+  %x10 = add i32 %x, 10
+  %s_frz = select i1 %c_frz, i32 %x10, i32 99
+
+  %sub = sub i32 %x, 5
+  %mulz = mul i32 %sub, %y
+  %cmpz = icmp eq i32 %mulz, 0
+  %la = select i1 %c_raw, i1 %cmpz, i1 false
+  %fr_la = freeze i1 %la
+
+  %ne5 = icmp ne i32 %x, 5
+  %z1 = zext i1 %ne5 to i32
+  %z2 = zext i1 %c_raw to i32
+  %disj_or = or disjoint i32 %z1, %z2
+  %fr_disj = freeze i32 %disj_or
+
+  %d = sdiv i32 %y, %x
+  %s_sdiv = select i1 %c_raw, i32 %d, i32 7
+
+  %z_la = zext i1 %fr_la to i32
+  %r0 = add i32 %s_frz, %z_la
+  %r1 = add i32 %r0, %fr_disj
+  %r2 = add i32 %r1, %s_sdiv
+  ret i32 %r2
+}
+
+define i1 @and_undef_multi_use_guard(i8 %x) {
+entry:
+  %g = icmp eq i8 %x, 5
+  %h = icmp eq i8 %x, 6
+  call void @obs_i1(i1 %g)
+  call void @obs_i1(i1 %h)
+  %a = and i1 %g, %h
+  ret i1 %a
+}
+
+define i32 @sel_undef_multi_use_guard(i32 %x) {
+entry:
+  %c = icmp eq i32 %x, 5
+  %t = add i32 %x, 10
+  call void @obs_i32(i32 %t)
+  %s = select i1 %c, i32 %t, i32 99
+  ret i32 %s
+}
+
+define i32 @literal_undef_guard() {
+entry:
+  %c = icmp eq i32 undef, 5
+  %t = add i32 undef, 10
+  %s = select i1 %c, i32 %t, i32 99
+  ret i32 %s
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::propagate_branch_conditions(lm->module()), 0u) << lm->to_ir_string();
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+
+  // 3A: Logical `select` Side 0 MUST NOT replace `%s` with potentially-`undef` `%b` (folding
+  // `%a` -> `true` inside the arm while keeping `select i1 %b, i1 true, i1 false` is sound).
+  {
+    const std::string ir_3a = R"(
+define i1 @ce3a_logical_select_side0_undef(i1 %b) {
+entry:
+  %z = zext i1 %b to i64
+  %a = icmp eq i64 %z, 1
+  %s = select i1 %b, i1 %a, i1 false
+  %r = xor i1 %s, %s
+  ret i1 %r
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_3a, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::propagate_branch_conditions(lm->module());
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("xor i1 %s, %s"), std::string::npos) << out;
+    EXPECT_EQ(out.find("xor i1 %b, %b"), std::string::npos) << out;
+  }
+
+  // R2-1A / R2-1B: Multi-use branch condition `%c` MUST NOT be rewritten to `br i1 false` or
+  // `br i1 (and %a, %b)` (`propagate_dominating_bools` may still soundly fold dominated uses of `%c`
+  // to `true`/`false` under `br i1 %c`).
+  {
+    const std::string ir_r2_1 = R"(
+define i1 @r2_ce1a_br_cond_multi_use_undef(i1 %a) {
+entry:
+  %z1 = zext i1 %a to i32
+  %z2 = zext i1 %a to i32
+  %xr = xor i32 %z1, %z2
+  %c = icmp ne i32 %xr, 0
+  br i1 %c, label %tbb, label %fbb
+tbb:
+  ret i1 %c
+fbb:
+  %nc = xor i1 %c, true
+  ret i1 %nc
+}
+
+define i1 @r2_ce1b_br_minterm_cond_multi_use_undef(i1 %a, i1 noundef %b) {
+entry:
+  %z1 = zext i1 %a to i64
+  %z2 = zext i1 %a to i64
+  %zb = zext i1 %b to i64
+  %m1 = mul i64 %z1, %z2
+  %m2 = mul i64 %m1, %zb
+  %c = icmp ne i64 %m2, 0
+  br i1 %c, label %tbb, label %fbb
+tbb:
+  ret i1 %c
+fbb:
+  %nc = xor i1 %c, true
+  ret i1 %nc
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_r2_1, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::propagate_branch_conditions(lm->module());
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("br i1 false"), std::string::npos) << out;
+    EXPECT_EQ(out.find("and i1 %a, %b"), std::string::npos) << out;
+    // Both functions must keep `br i1 %c, label %tbb, label %fbb`.
+    const auto first_br = out.find("br i1 %c, label %tbb, label %fbb");
+    ASSERT_NE(first_br, std::string::npos) << out;
+    EXPECT_NE(out.find("br i1 %c, label %tbb, label %fbb", first_br + 1), std::string::npos) << out;
+  }
+
+  // R3-1B: Single `SelectInst` whose arm shares SSA value with condition (`select %nz, 1, %za`)
+  // MUST NOT rewrite `br i1 %c` to `br i1 %a` (`fold_correlated_bool_ops` may still lawfully
+  // fold the false arm `%za` -> `0`).
+  {
+    const std::string ir_r3_1b = R"(
+define i64 @r3_ce1b_single_select_shared_ssa_arm(i1 %a) {
+entry:
+  %za = zext i1 %a to i64
+  %nz = icmp ne i64 %za, 0
+  %s = select i1 %nz, i64 1, i64 %za
+  %c = icmp ne i64 %s, 0
+  br i1 %c, label %tbb, label %fbb
+tbb:
+  ret i64 1
+fbb:
+  ret i64 2
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_r3_1b, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::propagate_branch_conditions(lm->module());
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("br i1 %c, label %tbb, label %fbb"), std::string::npos) << out;
+    EXPECT_EQ(out.find("br i1 %a"), std::string::npos) << out;
+  }
+}
+
+TEST(Phase2PassesTest, BranchCondPropNonIntSelectAndTruthTableEntailment) {
+  auto verify_equiv = [](const std::string& orig_ir, const karyo::LiftedModule& opt) {
+    auto orig = karyo::LiftedModule::from_ir(orig_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\nOPT:\n" << opt.to_ir_string();
+  };
+
+  // 1. Non-integer `SelectInst` specialization (`ptr`, `double`, `<2 x i64>`).
+  {
+    const std::string ir = R"(
+define i64 @non_int_select_dom(i1 %c, ptr %p1, ptr %p2, double %d1, double %d2) {
+entry:
+  %psel = select i1 %c, ptr %p1, ptr %p2
+  %psel2 = select i1 %c, ptr %psel, ptr %p2
+  %dsel = select i1 %c, double %d1, double %d2
+  br i1 %c, label %t, label %f
+t:
+  %v1 = load i64, ptr %psel2, align 8
+  %di = bitcast double %dsel to i64
+  %rt = add i64 %v1, %di
+  ret i64 %rt
+f:
+  %v2 = load i64, ptr %psel, align 8
+  ret i64 %v2
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GT(karyo::passes::propagate_branch_conditions(lm->module()), 0u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("load i64, ptr %p1"), std::string::npos) << out;
+    EXPECT_NE(out.find("bitcast double %d1 to i64"), std::string::npos) << out;
+    EXPECT_NE(out.find("load i64, ptr %p2"), std::string::npos) << out;
+  }
+
+  // 2. Truth-table-restricted entailment on multi-row `br (or %a, %b)` and multi-case `switch`.
+  {
+    const std::string ir = R"(
+define i64 @tt_entail_br_and_switch(i1 noundef %a, i1 noundef %b) {
+entry:
+  %or_ab = or i1 %a, %b
+  br i1 %or_ab, label %or_true, label %or_false
+or_true:
+  %za = zext i1 %a to i32
+  %zb = zext i1 %b to i32
+  %sum = add i32 %za, %zb
+  %ne0 = icmp ne i32 %sum, 0
+  %r_br = select i1 %ne0, i64 10, i64 20
+  %key = add i32 %za, %za
+  %sw_val = add i32 %key, %zb
+  switch i32 %sw_val, label %sw_other [
+    i32 1, label %sw_xor
+    i32 2, label %sw_xor
+  ]
+sw_xor:
+  %xor_cmp = icmp ne i1 %a, %b
+  %tr_sum = trunc i32 %sum to i1
+  %and_z = and i32 %za, %zb
+  %and_cmp = icmp eq i32 %and_z, 1
+  %s1 = select i1 %xor_cmp, i64 100, i64 200
+  %s2 = select i1 %and_cmp, i64 50, i64 5
+  %s3 = select i1 %tr_sum, i64 3, i64 7
+  %o1 = add i64 %r_br, %s3
+  %o2 = add i64 %o1, %s1
+  %o3 = add i64 %o2, %s2
+  ret i64 %o3
+sw_other:
+  ret i64 %r_br
+or_false:
+  ret i64 0
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GT(karyo::passes::propagate_branch_conditions(lm->module()), 0u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("%ne0 = icmp"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%tr_sum = trunc"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%xor_cmp = icmp"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%and_cmp = icmp"), std::string::npos) << out;
+    verify_equiv(ir, *lm);
+  }
+
+  // 3. Adversarial negative guards:
+  //    (a) `undef` multi-use intermediate under `br (or %a, %b)` without `noundef` MUST NOT fold,
+  //    (b) `freeze_cone` under short-circuit `select %a, true, %b` MUST NOT drop `%b`'s poison,
+  //    (c) `trunc nuw` violated on active row `(1, 1)` MUST fail closed.
+  {
+    const std::string ir_neg = R"(
+define i1 @tt_undef_multi_use_guard(i1 %a, i1 %b) {
+entry:
+  %c = or i1 %a, %b
+  br i1 %c, label %bb, label %other
+bb:
+  %nb = xor i1 %b, true
+  %z1 = zext i1 %b to i32
+  %z2 = zext i1 %nb to i32
+  %sum = add i32 %z1, %z2
+  %e1 = icmp eq i32 %sum, 1
+  %e2 = icmp eq i32 %sum, 2
+  %bad = and i1 %e1, %e2
+  ret i1 %bad
+other:
+  ret i1 false
+}
+
+define i1 @tt_freeze_select_poison_guard(i1 %a, i1 %b) {
+entry:
+  %c = select i1 %a, i1 true, i1 %b
+  br i1 %c, label %bb, label %other
+bb:
+  %za = zext i1 %a to i32
+  %zb = zext i1 %b to i32
+  %sum = add i32 %za, %zb
+  %e = icmp ne i32 %sum, 0
+  %fr = freeze i1 %e
+  ret i1 %fr
+other:
+  ret i1 false
+}
+
+define i1 @tt_trunc_nuw_poison_guard(i1 noundef %a, i1 noundef %b) {
+entry:
+  %c = or i1 %a, %b
+  br i1 %c, label %bb, label %other
+bb:
+  %za = zext i1 %a to i32
+  %zb = zext i1 %b to i32
+  %sum = add i32 %za, %zb
+  %tr = trunc nuw i32 %sum to i1
+  ret i1 %tr
+other:
+  ret i1 false
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::propagate_branch_conditions(lm->module());
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("%e1 = icmp eq i32 %sum, 1"), std::string::npos) << out;
+    EXPECT_NE(out.find("%e = icmp ne i32 %sum, 0"), std::string::npos) << out;
+    EXPECT_NE(out.find("%tr = trunc nuw i32 %sum to i1"), std::string::npos) << out;
+  }
+}
+
+TEST(Phase2PassesTest, BranchCondPropCondBranchPhiEdgeSpecialization) {
+  auto verify_equiv = [](const std::string& orig_ir, const karyo::LiftedModule& opt) {
+    auto orig = karyo::LiftedModule::from_ir(orig_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\nOPT:\n" << opt.to_ir_string();
+  };
+
+  // 1. 1-block self-loop backedge + multi-predecessor merge (integer + `ptr` select).
+  {
+    const std::string ir = R"(
+define i64 @phi_edge_merge_and_selfloop(i64 %x, i64 %y, ptr %p1, ptr %p2, ptr %p3) {
+entry:
+  %c = icmp eq i64 %x, 5
+  %v_inc = add i64 %x, 10
+  %psel = select i1 %c, ptr %p1, ptr %p2
+  br i1 %c, label %merge, label %other
+other:
+  br label %merge
+merge:
+  %pm = phi i64 [ %v_inc, %entry ], [ 99, %other ]
+  %pp = phi ptr [ %psel, %entry ], [ %p3, %other ]
+  br label %loop
+loop:
+  %lv = phi i64 [ %pm, %merge ], [ %lnext, %loop ]
+  %lc = icmp eq i64 %lv, 5
+  %lnext = select i1 %lc, i64 100, i64 %y
+  br i1 %lc, label %loop, label %exit
+exit:
+  %ld = load i64, ptr %pp, align 8
+  %out = add i64 %lv, %ld
+  ret i64 %out
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GT(karyo::passes::propagate_branch_conditions(lm->module()), 0u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("phi i64 [ 15, %entry ], [ 99, %other ]"), std::string::npos) << out;
+    EXPECT_NE(out.find("phi ptr [ %p1, %entry ], [ %p3, %other ]"), std::string::npos) << out;
+    EXPECT_NE(out.find("phi i64 [ %pm, %merge ], [ 100, %loop ]"), std::string::npos) << out;
+  }
+
+  // 2. Boolean-cone branch edge PHI specialization (SMT-verified).
+  {
+    const std::string ir = R"(
+define i64 @phi_edge_bool_cone(i1 %a, i1 %b, i64 %y) {
+entry:
+  %cand = and i1 %a, %b
+  %inc = select i1 %a, i64 42, i64 %y
+  br i1 %cand, label %merge, label %other
+other:
+  br label %merge
+merge:
+  %p = phi i64 [ %inc, %entry ], [ 7, %other ]
+  ret i64 %p
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GT(karyo::passes::propagate_branch_conditions(lm->module()), 0u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    EXPECT_NE(lm->to_ir_string().find("phi i64 [ 42, %entry ], [ 7, %other ]"), std::string::npos)
+        << lm->to_ir_string();
+    verify_equiv(ir, *lm);
+  }
+
+  // 3. Adversarial negative guards: multi-edge branch (`T == F`) and `freeze_cone` on PHI.
+  {
+    const std::string ir_neg = R"(
+define i64 @phi_edge_multi_edge_and_freeze(i64 %x, i64 %y) {
+entry:
+  %c = icmp eq i64 %x, 5
+  %v = add i64 %x, 10
+  br i1 %c, label %same, label %same
+same:
+  %p_same = phi i64 [ %v, %entry ], [ %v, %entry ]
+  %sub = sub i64 %x, 5
+  %mulz = mul i64 %sub, %y
+  br i1 %c, label %m2, label %alt
+alt:
+  br label %m2
+m2:
+  %p_frz = phi i64 [ %mulz, %same ], [ 1, %alt ]
+  %fr = freeze i64 %p_frz
+  %r = add i64 %p_same, %fr
+  ret i64 %r
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::propagate_branch_conditions(lm->module());
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("phi i64 [ %v, %entry ], [ %v, %entry ]"), std::string::npos) << out;
+    EXPECT_NE(out.find("phi i64 [ %mulz, %same ], [ 1, %alt ]"), std::string::npos) << out;
+  }
+}
+
+TEST(Phase2PassesTest, BranchCondPropMintermMaxtermAndTruncSimplification) {
+  auto run_and_verify = [](const std::string& ir, const std::vector<std::string>& expect_present,
+                           uint32_t expected_min_changes = 1u) {
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GE(karyo::passes::propagate_branch_conditions(lm->module()), expected_min_changes);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+    for (const auto& pat : expect_present) {
+      EXPECT_NE(out.find(pat), std::string::npos) << "Missing '" << pat << "' in:\n" << out;
+    }
+    // Zero ping-pong: second invocation must return 0.
+    EXPECT_EQ(karyo::passes::propagate_branch_conditions(lm->module()), 0u) << out;
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, *lm, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\nOPT:\n" << out;
+  };
+
+  // 1. Minterm (`k=2`, `k=3`) and maxterm (with swapped-successor optimization) on `br i1` + idempotence.
+  run_and_verify(R"(
+define i64 @br_minterm_2(i1 %a, i1 %b) {
+entry:
+  %za = zext i1 %a to i64
+  %zb = zext i1 %b to i64
+  %prod = mul i64 %za, %zb
+  %sh = shl i64 %prod, 4
+  %target = add i64 %sh, 4096
+  %cmp = icmp eq i64 %target, 4112
+  br i1 %cmp, label %t, label %f
+t:
+  ret i64 1
+f:
+  ret i64 2
+}
+)",
+                 {"and i1 %a, %b"});
+
+  run_and_verify(R"(
+define i64 @br_minterm_3(i1 %a, i1 %b, i1 %c) {
+entry:
+  %za = zext i1 %a to i64
+  %zb = zext i1 %b to i64
+  %zc = zext i1 %c to i64
+  %nb = xor i64 %zb, 1
+  %p1 = mul i64 %za, %nb
+  %p2 = mul i64 %p1, %zc
+  %t = add i64 %p2, 100
+  %cmp = icmp eq i64 %t, 101
+  br i1 %cmp, label %tbb, label %fbb
+tbb:
+  ret i64 10
+fbb:
+  ret i64 20
+}
+)",
+                 {"xor i1 %b, true", "and i1"});
+
+  run_and_verify(R"(
+define i64 @br_maxterm_swap(i1 %a, i1 %b) {
+entry:
+  %za = zext i1 %a to i64
+  %zb = zext i1 %b to i64
+  %prod = mul i64 %za, %zb
+  %inv = sub i64 1, %prod
+  %cmp = icmp ne i64 %inv, 0
+  br i1 %cmp, label %t, label %f
+t:
+  ret i64 100
+f:
+  ret i64 200
+}
+)",
+                 {"and i1 %a, %b", "label %f, label %t"});
+
+  // 2. Non-trivial `trunc iN %expr to i1` simplification: const, single leaf, inverted leaf, minterm, maxterm.
+  run_and_verify(R"(
+define i1 @trunc_const_false(i1 %a) {
+entry:
+  %za = zext i1 %a to i64
+  %xr = xor i64 %za, %za
+  %tr = trunc i64 %xr to i1
+  ret i1 %tr
+}
+)",
+                 {"ret i1 false"});
+
+  run_and_verify(R"(
+define i1 @trunc_single_leaf(i1 noundef %a) {
+entry:
+  %s = select i1 %a, i64 1, i64 0
+  %tr = trunc i64 %s to i1
+  ret i1 %tr
+}
+)",
+                 {"ret i1 %a"});
+
+  run_and_verify(R"(
+define i1 @trunc_zext_single_leaf(i1 %a) {
+entry:
+  %z = zext i1 %a to i64
+  %tr = trunc i64 %z to i1
+  ret i1 %tr
+}
+)",
+                 {"ret i1 %a"});
+
+  run_and_verify(R"(
+define i1 @trunc_inverted_leaf(i1 %a) {
+entry:
+  %za = zext i1 %a to i64
+  %xr = xor i64 %za, 1
+  %tr = trunc i64 %xr to i1
+  ret i1 %tr
+}
+)",
+                 {"xor i1 %a, true"});
+
+  run_and_verify(R"(
+define i1 @trunc_minterm(i1 %a, i1 %b) {
+entry:
+  %za = zext i1 %a to i64
+  %zb = zext i1 %b to i64
+  %p = mul i64 %za, %zb
+  %tr = trunc i64 %p to i1
+  ret i1 %tr
+}
+)",
+                 {"and i1 %a, %b"});
+
+  run_and_verify(R"(
+define i1 @trunc_maxterm(i1 %a, i1 %b) {
+entry:
+  %za = zext i1 %a to i64
+  %zb = zext i1 %b to i64
+  %o = or i64 %za, %zb
+  %tr = trunc i64 %o to i1
+  ret i1 %tr
+}
+)",
+                 {"or i1 %a, %b"});
+
+  // 3. Adversarial negative guards:
+  //    (a) Non-strict leaf in `select` MUST NOT be synthesized into `and i1 %a, %b` (poison introduction),
+  //    (b) `freeze` on `trunc` MUST NOT drop don't-care leaf `%b`'s poison,
+  //    (c) Multi-use intermediate `%sum` under non-`noundef` `%b` MUST NOT fold `trunc`,
+  //    (d) Multi-use `trunc (select %b, 1, 0) to i1` under non-`noundef` `%b` MUST NOT expose unfrozen `%b`,
+  //    (e) `trunc nuw` violating `nuw` MUST fail closed.
+  {
+    const std::string ir_neg = R"(
+define i64 @br_select_non_strict_leaf_guard(i1 %a, i1 %b) {
+entry:
+  %zb = zext i1 %b to i64
+  %m = mul i64 %zb, 16
+  %t = add i64 %m, 4096
+  %bc = icmp eq i64 %t, 4112
+  %cond = select i1 %a, i1 %bc, i1 false
+  br i1 %cond, label %tbb, label %fbb
+tbb:
+  ret i64 1
+fbb:
+  ret i64 2
+}
+
+define i1 @trunc_freeze_dontcare_poison_guard(i1 %a, i1 %b) {
+entry:
+  %za = zext i1 %a to i64
+  %zb = zext i1 %b to i64
+  %sh = shl i64 %zb, 1
+  %sum = add i64 %sh, %za
+  %tr = trunc i64 %sum to i1
+  %fr = freeze i1 %tr
+  ret i1 %fr
+}
+
+define i1 @trunc_undef_multi_use_intermediate_guard(i1 %b) {
+entry:
+  %z1 = zext i1 %b to i64
+  %z2 = zext i1 %b to i64
+  %sum = add i64 %z1, %z2
+  %tr = trunc i64 %sum to i1
+  %other = icmp eq i64 %sum, 1
+  %ntr = xor i1 %tr, true
+  %bad = and i1 %other, %ntr
+  ret i1 %bad
+}
+
+define i1 @trunc_undef_multi_use_root_guard(i1 %b) {
+entry:
+  %s = select i1 %b, i64 1, i64 0
+  %tr = trunc i64 %s to i1
+  %z = xor i1 %tr, %tr
+  ret i1 %z
+}
+
+define i1 @trunc_nuw_violated_guard(i1 noundef %a, i1 noundef %b) {
+entry:
+  %za = zext i1 %a to i64
+  %zb = zext i1 %b to i64
+  %sum = add i64 %za, %zb
+  %tr = trunc nuw i64 %sum to i1
+  ret i1 %tr
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::propagate_branch_conditions(lm->module());
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("and i1 %a, %b"), std::string::npos) << out;
+    EXPECT_NE(out.find("freeze i1 %tr"), std::string::npos) << out;
+    EXPECT_NE(out.find("%tr = trunc i64 %sum to i1"), std::string::npos) << out;
+    EXPECT_NE(out.find("%tr = trunc i64 %s to i1"), std::string::npos) << out;
+    EXPECT_NE(out.find("%tr = trunc nuw i64 %sum to i1"), std::string::npos) << out;
+  }
+
+  // 4. Adversarial Alive2 `undef` & `freeze_cone` counterexample regression suite:
+  //    - 1A: `trunc` with two distinct `and i32 %x, 1` leaves colliding on non-`noundef` `%x`
+  //    - 1B: cross-block truth-table entailment with distinct `and i32 %x, 1` leaves on non-`noundef` `%x`
+  //    - 2A/2B: `br` minterm & constant collapse with externally observed `%z1`/`%z2` on non-`noundef` `%a`
+  //    - 3A/3B/3C: exposing `undef` from `select` in logical-select Side 0, `noundef` call, or `ret`
+  //    - 4A (PHI + dom + same-key branch): `undef` desync across edge/dom implied constants
+  //    - 4B (PHI + dom): non-strict `bkt.implied_consts` under `select` feeding `freeze`
+  //    - 5: `trunc` minterm in `freeze_cone` with poison-bearing sibling leaf sharing canonical key `%u`
+  {
+    const std::string ir_adv = R"(
+declare void @sink_noundef(i1 noundef)
+declare i1 @opaque_id(i1)
+
+define i1 @ce1a_trunc_same_key_undef(i32 %x) {
+entry:
+  %a1 = and i32 %x, 1
+  %a2 = and i32 %x, 1
+  %xr = xor i32 %a1, %a2
+  %tr = trunc i32 %xr to i1
+  %eq = icmp eq i32 %a1, %a2
+  %ntr = xor i1 %tr, true
+  %neq = xor i1 %eq, true
+  %res = and i1 %ntr, %neq
+  ret i1 %res
+}
+
+define i1 @ce1b_tt_same_key_undef(i32 %x, i1 noundef %b) {
+entry:
+  %a1 = and i32 %x, 1
+  %t1 = icmp ne i32 %a1, 0
+  %or = or i1 %t1, %b
+  br i1 %or, label %bb, label %other
+bb:
+  %a2 = and i32 %x, 1
+  %zb = zext i1 %b to i32
+  %sum = add i32 %a2, %zb
+  %e = icmp ne i32 %sum, 0
+  %chk = icmp eq i32 %a2, 0
+  %res = and i1 %e, %chk
+  ret i1 %res
+other:
+  ret i1 false
+}
+
+define i1 @ce2a_br_minterm_undef(i1 %a, i1 noundef %b) {
+entry:
+  %z1 = zext i1 %a to i64
+  %z2 = zext i1 %a to i64
+  %zb = zext i1 %b to i64
+  %m1 = mul i64 %z1, %z2
+  %m2 = mul i64 %m1, %zb
+  %c = icmp ne i64 %m2, 0
+  br i1 %c, label %tbb, label %fbb
+tbb:
+  %eq = icmp eq i64 %z1, %z2
+  ret i1 %eq
+fbb:
+  ret i1 true
+}
+
+define i1 @ce2b_br_const_undef(i1 %a) {
+entry:
+  %z1 = zext i1 %a to i32
+  %z2 = zext i1 %a to i32
+  %xr = xor i32 %z1, %z2
+  %c = icmp ne i32 %xr, 0
+  br i1 %c, label %diff, label %same
+diff:
+  ret i1 true
+same:
+  %eq = icmp eq i32 %z1, %z2
+  ret i1 %eq
+}
+
+define void @ce3b_trunc_select_noundef_ub(i1 %b) {
+entry:
+  %s = select i1 %b, i64 1, i64 0
+  %tr = trunc i64 %s to i1
+  call void @sink_noundef(i1 noundef %tr)
+  ret void
+}
+
+define i1 @ce3c_trunc_select_ret_undef(i1 %b) {
+entry:
+  %s = select i1 %b, i64 1, i64 0
+  %tr = trunc i64 %s to i1
+  ret i1 %tr
+}
+
+define i1 @ce4a_phi_edge_undef_select(i1 %a) {
+entry:
+  %z1 = select i1 %a, i32 1, i32 0
+  %z2 = select i1 %a, i32 1, i32 0
+  %c = icmp eq i32 %z1, 1
+  br i1 %c, label %merge, label %other
+other:
+  br label %merge
+merge:
+  %p = phi i32 [ %z2, %entry ], [ %z2, %other ]
+  %chk = icmp eq i32 %p, %z2
+  ret i1 %chk
+}
+
+define i1 @ce4a_phi_edge_undef_icmp(i32 %x) {
+entry:
+  %c = icmp eq i32 %x, 5
+  %t = add i32 %x, 10
+  br i1 %c, label %merge, label %other
+other:
+  br label %merge
+merge:
+  %p = phi i32 [ %t, %entry ], [ %t, %other ]
+  %chk = icmp eq i32 %p, %t
+  ret i1 %chk
+}
+
+define i1 @ce4a_dom_undef_br(i1 %a, ptr %slot) {
+entry:
+  %z1 = select i1 %a, i32 1, i32 0
+  %z2 = select i1 %a, i32 1, i32 0
+  store i32 %z2, ptr %slot, align 4
+  %c = icmp eq i32 %z1, 1
+  br i1 %c, label %bb, label %other
+bb:
+  %ld = load i32, ptr %slot, align 4
+  %eq = icmp eq i32 %ld, %z2
+  ret i1 %eq
+other:
+  ret i1 true
+}
+
+define i1 @ce4a_same_key_branch_implied(i32 %x) {
+entry:
+  %a1 = and i32 %x, 1
+  %a2 = and i32 %x, 1
+  %or = or i32 %a1, %a2
+  %c = icmp ne i32 %or, 0
+  %same = icmp eq i32 %a1, %a2
+  %obs = call i1 @opaque_id(i1 %same)
+  br i1 %c, label %bb, label %other
+bb:
+  %both = and i32 %a1, %a2
+  %both1 = icmp eq i32 %both, 1
+  %ok = select i1 %both1, i1 %obs, i1 true
+  ret i1 %ok
+other:
+  ret i1 true
+}
+
+define i1 @ce4b_phi_edge_freeze_nonstrict_implied(i1 %a, i1 %b, i1 %d) {
+entry:
+  %nb = xor i1 %b, true
+  %zero_b = and i1 %b, %nb
+  %t_arm = or i1 %d, %zero_b
+  %c = select i1 %a, i1 %t_arm, i1 false
+  br i1 %c, label %tbb, label %merge
+tbb:
+  br label %merge
+merge:
+  %p = phi i1 [ %zero_b, %entry ], [ true, %tbb ]
+  %fr = freeze i1 %p
+  ret i1 %fr
+}
+
+define i1 @ce4b_dom_freeze_nonstrict_implied(i1 %a, i1 %b, i1 %d) {
+entry:
+  %nb = xor i1 %b, true
+  %zero_b = and i1 %b, %nb
+  %t_arm = or i1 %d, %zero_b
+  %c = select i1 %a, i1 %t_arm, i1 false
+  br i1 %c, label %tbb, label %fbb
+tbb:
+  ret i1 true
+fbb:
+  %fr = freeze i1 %zero_b
+  ret i1 %fr
+}
+
+define i1 @ce5_trunc_minterm_freeze_sibling_poison(i8 noundef %u, i1 noundef %v) {
+entry:
+  %zu_nneg = zext nneg i8 %u to i64
+  %lv1 = and i64 %zu_nneg, 1
+  %lv2 = trunc i8 %u to i1
+  %z2 = zext i1 %lv2 to i64
+  %zv = zext i1 %v to i64
+  %m1 = mul i64 %lv1, %z2
+  %m2 = mul i64 %m1, %zv
+  %tr = trunc i64 %m2 to i1
+  %fr = freeze i1 %tr
+  ret i1 %fr
+}
+
+define i64 @r2_ce2a_br_not_select_cond_undef(i1 %a) {
+entry:
+  %na = xor i1 %a, true
+  %s = select i1 %na, i64 1, i64 0
+  %c = icmp ne i64 %s, 0
+  br i1 %c, label %tbb, label %fbb
+tbb:
+  ret i64 1
+fbb:
+  ret i64 2
+}
+
+define i64 @r2_ce2a_deep_select_chain_undef(i1 %a) {
+entry:
+  %s = select i1 %a, i64 1, i64 0
+  %t1 = add i64 %s, 1
+  %t2 = add i64 %t1, 1
+  %t3 = add i64 %t2, 1
+  %t4 = add i64 %t3, 1
+  %t5 = add i64 %t4, 1
+  %t6 = add i64 %t5, 1
+  %t7 = add i64 %t6, 1
+  %t8 = add i64 %t7, 1
+  %c = icmp eq i64 %t8, 9
+  br i1 %c, label %tbb, label %fbb
+tbb:
+  ret i64 1
+fbb:
+  ret i64 2
+}
+
+define i64 @r2_ce2b_br_select_plus_zero_mul_undef(i1 %a) {
+entry:
+  %s = select i1 %a, i64 1, i64 0
+  %za = zext i1 %a to i64
+  %z0 = mul i64 %za, 0
+  %t = add i64 %s, %z0
+  %c = icmp ne i64 %t, 0
+  br i1 %c, label %tbb, label %fbb
+tbb:
+  ret i64 1
+fbb:
+  ret i64 2
+}
+
+define i64 @r2_ce2c_br_select_plus_cancel_zero_undef(i1 %a) {
+entry:
+  %s = select i1 %a, i64 1, i64 0
+  %za = zext i1 %a to i64
+  %neg = sub i64 0, %za
+  %z0 = add i64 %za, %neg
+  %t = add i64 %s, %z0
+  %c = icmp ne i64 %t, 0
+  br i1 %c, label %tbb, label %fbb
+tbb:
+  ret i64 1
+fbb:
+  ret i64 2
+}
+
+define i64 @r2_ce2d_br_select_masked_decoy_undef(i1 %a, i1 noundef %b) {
+entry:
+  %s = select i1 %a, i64 1, i64 0
+  %za = zext i1 %a to i64
+  %zb = zext i1 %b to i64
+  %m = mul i64 %za, %zb
+  %m2 = shl i64 %m, 1
+  %t = add i64 %s, %m2
+  %lsb = and i64 %t, 1
+  %c = icmp ne i64 %lsb, 0
+  br i1 %c, label %tbb, label %fbb
+tbb:
+  ret i64 1
+fbb:
+  ret i64 2
+}
+
+define i64 @r2_ce2e_br_partial_select_shield_undef(i1 %a, i1 %b) {
+entry:
+  %s = select i1 %a, i64 1, i64 0
+  %za = zext i1 %a to i64
+  %zb = zext i1 %b to i64
+  %nb = xor i64 %zb, 1
+  %p1 = mul i64 %za, %zb
+  %p2 = mul i64 %s, %nb
+  %t = add i64 %p1, %p2
+  %c = icmp ne i64 %t, 0
+  br i1 %c, label %tbb, label %fbb
+tbb:
+  ret i64 1
+fbb:
+  ret i64 2
+}
+
+define i64 @r3_ce1a_shared_cond_select_undef_bypass(i1 %a) {
+entry:
+  %na = xor i1 %a, true
+  %s1 = select i1 %na, i64 0, i64 1
+  %s2 = select i1 %na, i64 1, i64 0
+  %za = zext i1 %a to i64
+  %z1 = add i64 %za, -2
+  %p1 = mul i64 %s1, %z1
+  %p2 = mul i64 %s2, %z1
+  %tmp = add i64 %p1, %p2
+  %tmp2 = add i64 %tmp, %s1
+  %res = sub i64 %tmp2, %z1
+  %c = icmp eq i64 %res, 1
+  br i1 %c, label %tbb, label %fbb
+tbb:
+  ret i64 1
+fbb:
+  ret i64 2
+}
+
+define i64 @r3_ce1a_correlated_not_select_undef(i1 %a) {
+entry:
+  %c1 = xor i1 %a, true
+  %c2 = xor i1 %c1, true
+  %s1 = select i1 %c1, i64 0, i64 1
+  %s2 = select i1 %c2, i64 0, i64 1
+  %za = zext i1 %a to i64
+  %z1 = add i64 %za, -2
+  %p1 = mul i64 %s1, %z1
+  %p2 = mul i64 %s2, %z1
+  %tmp = add i64 %p1, %p2
+  %tmp2 = add i64 %tmp, %s1
+  %res = sub i64 %tmp2, %z1
+  %c = icmp eq i64 %res, 1
+  br i1 %c, label %tbb, label %fbb
+tbb:
+  ret i64 1
+fbb:
+  ret i64 2
+}
+
+define i64 @r3_ce1b_nested_pinned_select_shared_ssa(i1 %a) {
+entry:
+  %z1 = zext i1 %a to i64
+  %nz = icmp ne i64 %z1, 0
+  %s1 = select i1 %nz, i64 1, i64 0
+  %cond2 = icmp eq i64 %s1, 0
+  %s2 = select i1 %cond2, i64 %z1, i64 1
+  %c = icmp ne i64 %s2, 0
+  br i1 %c, label %tbb, label %fbb
+tbb:
+  ret i64 1
+fbb:
+  ret i64 2
+}
+
+define i1 @r3_trunc_nsw_zext_fail_closed(i1 noundef %a) {
+entry:
+  %za = zext i1 %a to i64
+  %tr = trunc nsw i64 %za to i1
+  ret i1 %tr
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_adv, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::propagate_branch_conditions(lm->module()), 0u) << lm->to_ir_string();
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+
+  // 3A: Logical `select` Side 0 MUST NOT replace `%s` with potentially-`undef` `%b` (folding
+  // `%a` -> `true` inside the arm while keeping `select i1 %b, i1 true, i1 false` is sound).
+  {
+    const std::string ir_3a = R"(
+define i1 @ce3a_logical_select_side0_undef(i1 %b) {
+entry:
+  %z = zext i1 %b to i64
+  %a = icmp eq i64 %z, 1
+  %s = select i1 %b, i1 %a, i1 false
+  %r = xor i1 %s, %s
+  ret i1 %r
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_3a, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::propagate_branch_conditions(lm->module());
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("xor i1 %s, %s"), std::string::npos) << out;
+    EXPECT_EQ(out.find("xor i1 %b, %b"), std::string::npos) << out;
+  }
+
+  // R2-1A / R2-1B: Multi-use branch condition `%c` MUST NOT be rewritten to `br i1 false` or
+  // `br i1 (and %a, %b)` (`propagate_dominating_bools` may still soundly fold dominated uses of `%c`
+  // to `true`/`false` under `br i1 %c`).
+  {
+    const std::string ir_r2_1 = R"(
+define i1 @r2_ce1a_br_cond_multi_use_undef(i1 %a) {
+entry:
+  %z1 = zext i1 %a to i32
+  %z2 = zext i1 %a to i32
+  %xr = xor i32 %z1, %z2
+  %c = icmp ne i32 %xr, 0
+  br i1 %c, label %tbb, label %fbb
+tbb:
+  ret i1 %c
+fbb:
+  %nc = xor i1 %c, true
+  ret i1 %nc
+}
+
+define i1 @r2_ce1b_br_minterm_cond_multi_use_undef(i1 %a, i1 noundef %b) {
+entry:
+  %z1 = zext i1 %a to i64
+  %z2 = zext i1 %a to i64
+  %zb = zext i1 %b to i64
+  %m1 = mul i64 %z1, %z2
+  %m2 = mul i64 %m1, %zb
+  %c = icmp ne i64 %m2, 0
+  br i1 %c, label %tbb, label %fbb
+tbb:
+  ret i1 %c
+fbb:
+  %nc = xor i1 %c, true
+  ret i1 %nc
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_r2_1, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::propagate_branch_conditions(lm->module());
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("br i1 false"), std::string::npos) << out;
+    EXPECT_EQ(out.find("and i1 %a, %b"), std::string::npos) << out;
+    // Both functions must keep `br i1 %c, label %tbb, label %fbb`.
+    const auto first_br = out.find("br i1 %c, label %tbb, label %fbb");
+    ASSERT_NE(first_br, std::string::npos) << out;
+    EXPECT_NE(out.find("br i1 %c, label %tbb, label %fbb", first_br + 1), std::string::npos) << out;
+  }
+
+  // R3-1B: Single `SelectInst` whose arm shares SSA value with condition (`select %nz, 1, %za`)
+  // MUST NOT rewrite `br i1 %c` to `br i1 %a` (`fold_correlated_bool_ops` may still lawfully
+  // fold the false arm `%za` -> `0`).
+  {
+    const std::string ir_r3_1b = R"(
+define i64 @r3_ce1b_single_select_shared_ssa_arm(i1 %a) {
+entry:
+  %za = zext i1 %a to i64
+  %nz = icmp ne i64 %za, 0
+  %s = select i1 %nz, i64 1, i64 %za
+  %c = icmp ne i64 %s, 0
+  br i1 %c, label %tbb, label %fbb
+tbb:
+  ret i64 1
+fbb:
+  ret i64 2
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_r3_1b, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::propagate_branch_conditions(lm->module());
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("br i1 %c, label %tbb, label %fbb"), std::string::npos) << out;
+    EXPECT_EQ(out.find("br i1 %a"), std::string::npos) << out;
   }
 }

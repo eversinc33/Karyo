@@ -448,7 +448,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
           res.ok = true;
           return res;
         }
-        if (is_overflow_intrinsic(intr->getIntrinsicID())) {
+        if (ir::is_overflow_intrinsic(intr->getIntrinsicID())) {
           // Handled when ExtractValueInst inspects this IntrinsicInst
           continue;
         }
@@ -456,22 +456,18 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
           env[&I] = llvm::APInt(ptr_bits, ret_addr_va);
           continue;
         }
-        if (intr->arg_size() == 0) return res;
-        if (!intr->getType()->isIntegerTy() || !intr->getArgOperand(0)->getType()->isIntegerTy()) return res;
+        const unsigned arity = ir::scalar_intrinsic_value_arity(intr);
+        if (arity == 0 || !intr->getArgOperand(0)->getType()->isIntegerTy()) return res;
         auto a = get_v(intr->getArgOperand(0));
         if (!a) return res;
         std::optional<llvm::APInt> b_val, c_val;
-        const auto iid = intr->getIntrinsicID();
-        if (iid == llvm::Intrinsic::smin || iid == llvm::Intrinsic::smax || iid == llvm::Intrinsic::umin ||
-            iid == llvm::Intrinsic::umax || iid == llvm::Intrinsic::fshl || iid == llvm::Intrinsic::fshr) {
-          if (intr->arg_size() < 2) return res;
+        if (arity >= 2) {
           b_val = get_v(intr->getArgOperand(1));
           if (!b_val) return res;
-          if (iid == llvm::Intrinsic::fshl || iid == llvm::Intrinsic::fshr) {
-            if (intr->arg_size() < 3) return res;
-            c_val = get_v(intr->getArgOperand(2));
-            if (!c_val) return res;
-          }
+        }
+        if (arity >= 3) {
+          c_val = get_v(intr->getArgOperand(2));
+          if (!c_val) return res;
         }
         auto r = ir::eval_scalar_intrinsic(*intr, *a, b_val ? &*b_val : nullptr, c_val ? &*c_val : nullptr);
         if (!r) return res;

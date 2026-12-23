@@ -241,7 +241,7 @@ bool SmtEngine::prove_pure_return_constant(const llvm::Module& mod, const llvm::
     for (const llvm::Instruction& I : bb) {
       if (&I == ret) break;
       if (const auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(&I)) {
-        if (is_overflow_intrinsic(intr->getIntrinsicID())) continue;
+        if (ir::is_overflow_intrinsic(intr->getIntrinsicID())) continue;
       }
       cur_eval_saw_undef = false;
       SmtEvalResult res = smt_eval_pure_instruction(&I, eval_ctx);

@@ -1239,10 +1239,27 @@ BooleanConeImplications analyze_boolean_cone_implications(
   bool saw_overshift = false;
   bool saw_undef_lane = false;
 
+  const bool record_tt = plan.phi_blocks.empty() && plan.leaves.size() <= 4;
+  auto populate_cone_meta = [&]() {
+    out.has_truth_table = record_tt;
+    out.leaf_keys = plan.leaves;
+    for (const llvm::Value* cur : plan.topo) {
+      if (auto lit = plan.leaf_bit.find(cur); lit != plan.leaf_bit.end()) {
+        out.leaf_nodes.emplace_back(cur, lit->second);
+      } else if (!llvm::isa<llvm::Constant>(cur)) {
+        if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(cur)) {
+          out.internal_insts.push_back(inst);
+        }
+      }
+    }
+    out.cone_inst_count = static_cast<uint32_t>(out.internal_insts.size());
+  };
+
   if (plan.all_u64) {
     const unsigned root_bw = root->getType()->getIntegerBitWidth();
     struct RunningBucketU64 {
       bool any_sat = false;
+      uint16_t row_mask = 0;
       std::vector<uint8_t> invariant;
       std::vector<uint64_t> values;
     };
@@ -1261,6 +1278,9 @@ BooleanConeImplications analyze_boolean_cone_implications(
       int32_t bidx = classify_output(llvm::APInt(root_bw, root_ev.val));
       if (bidx < 0 || static_cast<uint32_t>(bidx) >= num_buckets) continue;
       RunningBucketU64& rb = running[static_cast<uint32_t>(bidx)];
+      if (record_tt) {
+        rb.row_mask = static_cast<uint16_t>(rb.row_mask | (uint16_t{1} << idx));
+      }
       if (!rb.any_sat) {
         rb.any_sat = true;
         for (size_t j = 0; j < scalar_node_indices.size(); ++j) {
@@ -1284,6 +1304,7 @@ BooleanConeImplications analyze_boolean_cone_implications(
     out.buckets.resize(num_buckets);
     for (uint32_t b = 0; b < num_buckets; ++b) {
       out.buckets[b].reachable = running[b].any_sat;
+      out.buckets[b].active_row_mask = running[b].row_mask;
       if (!running[b].any_sat) continue;
       for (size_t j = 0; j < scalar_nodes.size(); ++j) {
         if (running[b].invariant[j]) {
@@ -1292,12 +1313,14 @@ BooleanConeImplications analyze_boolean_cone_implications(
         }
       }
     }
+    populate_cone_meta();
     out.certainty = DomainCertainty::Proven;
     return out;
   }
 
   struct RunningBucket {
     bool any_sat = false;
+    uint16_t row_mask = 0;
     std::vector<uint8_t> invariant;
     std::vector<llvm::APInt> values;
   };
@@ -1317,6 +1340,9 @@ BooleanConeImplications analyze_boolean_cone_implications(
     int32_t bidx = classify_output(root_ev.lane0);
     if (bidx < 0 || static_cast<uint32_t>(bidx) >= num_buckets) continue;
     RunningBucket& rb = running[static_cast<uint32_t>(bidx)];
+    if (record_tt) {
+      rb.row_mask = static_cast<uint16_t>(rb.row_mask | (uint16_t{1} << idx));
+    }
     if (!rb.any_sat) {
       rb.any_sat = true;
       for (size_t j = 0; j < scalar_node_indices.size(); ++j) {
@@ -1340,6 +1366,7 @@ BooleanConeImplications analyze_boolean_cone_implications(
   out.buckets.resize(num_buckets);
   for (uint32_t b = 0; b < num_buckets; ++b) {
     out.buckets[b].reachable = running[b].any_sat;
+    out.buckets[b].active_row_mask = running[b].row_mask;
     if (!running[b].any_sat) continue;
     for (size_t j = 0; j < scalar_nodes.size(); ++j) {
       if (running[b].invariant[j]) {
@@ -1347,7 +1374,97 @@ BooleanConeImplications analyze_boolean_cone_implications(
       }
     }
   }
+  populate_cone_meta();
   out.certainty = DomainCertainty::Proven;
+  return out;
+}
+
+RestrictedConeEval eval_boolean_cone_on_mask(const llvm::Value* expr,
+                                             const std::vector<const llvm::Value*>& basis_leaf_keys,
+                                             uint16_t active_row_mask, const llvm::DominatorTree* dt) {
+  RestrictedConeEval out;
+  if (!expr || !expr->getType()->isIntegerTy() || basis_leaf_keys.empty() || basis_leaf_keys.size() > 4) {
+    return out;
+  }
+  const uint32_t basis_k = static_cast<uint32_t>(basis_leaf_keys.size());
+  const uint32_t num_rows = uint32_t{1} << basis_k;
+  const uint16_t valid_mask = static_cast<uint16_t>((uint32_t{1} << num_rows) - 1u);
+  active_row_mask = static_cast<uint16_t>(active_row_mask & valid_mask);
+  if (active_row_mask == 0) return out;
+
+  BooleanConePlan plan = collect_boolean_cone_plan(expr, /*strict_01=*/true, basis_k, dt);
+  if (!plan.is_proven() || !plan.phi_blocks.empty() || cone_has_unsafe_undef_poison_or_freeze(plan)) {
+    return out;
+  }
+
+  llvm::SmallVector<uint32_t, 4> basis_bit;
+  basis_bit.reserve(plan.leaves.size());
+  for (const llvm::Value* lk : plan.leaves) {
+    auto it = std::find(basis_leaf_keys.begin(), basis_leaf_keys.end(), lk);
+    if (it == basis_leaf_keys.end()) return out;
+    basis_bit.push_back(static_cast<uint32_t>(it - basis_leaf_keys.begin()));
+  }
+
+  std::vector<uint32_t> phi_choices;
+  bool saw_overshift = false;
+  bool saw_undef_lane = false;
+  const unsigned root_bw = expr->getType()->getIntegerBitWidth();
+
+  std::optional<llvm::APInt> unified;
+  if (plan.all_u64) {
+    std::vector<EvalValU64> env(plan.compiled.size());
+    std::optional<uint64_t> unified_u64;
+    for (uint32_t row = 0; row < (uint32_t{1} << basis_k); ++row) {
+      if ((active_row_mask & (uint16_t{1} << row)) == 0) continue;
+      uint64_t e_idx = 0;
+      for (size_t j = 0; j < basis_bit.size(); ++j) {
+        if ((row >> basis_bit[j]) & 1u) {
+          e_idx |= (uint64_t{1} << j);
+        }
+      }
+      eval_cone_assignment_u64(plan, e_idx, phi_choices, env, &saw_overshift);
+      const EvalValU64& root_ev = env[static_cast<size_t>(plan.root_idx)];
+      if (saw_overshift || root_ev.undef) return out;
+      if (!unified_u64) {
+        unified_u64 = root_ev.val;
+      } else if (*unified_u64 != root_ev.val) {
+        return out;
+      }
+    }
+    if (!unified_u64) return out;
+    unified = llvm::APInt(root_bw, *unified_u64);
+  } else {
+    std::vector<EvalVal> env(plan.compiled.size());
+    for (uint32_t row = 0; row < (uint32_t{1} << basis_k); ++row) {
+      if ((active_row_mask & (uint16_t{1} << row)) == 0) continue;
+      uint64_t e_idx = 0;
+      for (size_t j = 0; j < basis_bit.size(); ++j) {
+        if ((row >> basis_bit[j]) & 1u) {
+          e_idx |= (uint64_t{1} << j);
+        }
+      }
+      eval_cone_assignment(plan, e_idx, phi_choices, env, &saw_overshift, &saw_undef_lane);
+      const EvalVal& root_ev = env[static_cast<size_t>(plan.root_idx)];
+      if (saw_overshift || saw_undef_lane || root_ev.lane0_undef) return out;
+      if (!unified) {
+        unified = root_ev.lane0;
+      } else if (*unified != root_ev.lane0) {
+        return out;
+      }
+    }
+    if (!unified) return out;
+  }
+
+  out.constant = std::move(unified);
+  for (const llvm::Value* cur : plan.topo) {
+    if (auto lit = plan.leaf_bit.find(cur); lit != plan.leaf_bit.end()) {
+      out.leaf_nodes.emplace_back(cur, basis_bit[lit->second]);
+    } else if (!llvm::isa<llvm::Constant>(cur)) {
+      if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(cur)) {
+        out.internal_insts.push_back(inst);
+      }
+    }
+  }
   return out;
 }
 

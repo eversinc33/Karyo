@@ -105,10 +105,14 @@ std::optional<llvm::APInt> eval_cast_op_impl(unsigned opc, const llvm::APInt& sr
   }
 }
 
-bool flag_bool_is_poison_enabled(const llvm::IntrinsicInst& intr, unsigned arg_idx) {
-  if (intr.arg_size() <= arg_idx) return false;
+bool flag_bool_is_poison_enabled(const llvm::IntrinsicInst& intr, unsigned arg_idx,
+                                 bool* out_definitely_true = nullptr) {
+  if (out_definitely_true) *out_definitely_true = false;
+  if (intr.arg_size() <= arg_idx) return true;
   if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(intr.getArgOperand(arg_idx))) {
-    return ci->isOne();
+    const bool is_one = ci->isOne();
+    if (out_definitely_true) *out_definitely_true = is_one;
+    return is_one;
   }
   return true;
 }
@@ -457,6 +461,20 @@ std::optional<bool> eval_icmp_known_bits(llvm::CmpInst::Predicate pred, const ll
   }
 }
 
+bool is_overflow_intrinsic(const llvm::IntrinsicInst* ii) {
+  return ii && is_overflow_intrinsic(ii->getIntrinsicID());
+}
+
+unsigned scalar_intrinsic_value_arity(const llvm::IntrinsicInst* ii) {
+  if (!ii || !ii->getType()->isIntegerTy()) return 0;
+  const auto id = ii->getIntrinsicID();
+  const unsigned data_args = scalar_intrinsic_data_args(id);
+  if (data_args == 0) return 0;
+  const unsigned expected_args =
+      (id == llvm::Intrinsic::ctlz || id == llvm::Intrinsic::cttz || id == llvm::Intrinsic::abs) ? 2u : data_args;
+  return ii->arg_size() == expected_args ? data_args : 0u;
+}
+
 std::optional<llvm::APInt> eval_overflow_extract(const llvm::ExtractValueInst& ev, const llvm::APInt& a,
                                                  const llvm::APInt& b) {
   if (ev.getNumIndices() != 1 || a.getBitWidth() != b.getBitWidth() || a.getBitWidth() == 0) {
@@ -495,18 +513,30 @@ std::optional<llvm::APInt> eval_overflow_extract(const llvm::ExtractValueInst& e
 }
 
 std::optional<llvm::APInt> eval_scalar_intrinsic(const llvm::IntrinsicInst& intr, const llvm::APInt& a,
-                                                 const llvm::APInt* b, const llvm::APInt* c) {
+                                                 const llvm::APInt* b, const llvm::APInt* c,
+                                                 bool* out_poison_flag_violated) {
+  if (out_poison_flag_violated) *out_poison_flag_violated = false;
   const unsigned bw = a.getBitWidth();
   if (bw == 0) return std::nullopt;
   switch (intr.getIntrinsicID()) {
     case llvm::Intrinsic::ctpop:
       return llvm::APInt(bw, a.popcount());
-    case llvm::Intrinsic::ctlz:
-      if (a.isZero() && flag_bool_is_poison_enabled(intr, 1)) return std::nullopt;
+    case llvm::Intrinsic::ctlz: {
+      bool definite_poison = false;
+      if (a.isZero() && flag_bool_is_poison_enabled(intr, 1, &definite_poison)) {
+        if (out_poison_flag_violated) *out_poison_flag_violated = definite_poison;
+        return std::nullopt;
+      }
       return llvm::APInt(bw, a.countl_zero());
-    case llvm::Intrinsic::cttz:
-      if (a.isZero() && flag_bool_is_poison_enabled(intr, 1)) return std::nullopt;
+    }
+    case llvm::Intrinsic::cttz: {
+      bool definite_poison = false;
+      if (a.isZero() && flag_bool_is_poison_enabled(intr, 1, &definite_poison)) {
+        if (out_poison_flag_violated) *out_poison_flag_violated = definite_poison;
+        return std::nullopt;
+      }
       return llvm::APInt(bw, a.countr_zero());
+    }
     case llvm::Intrinsic::bswap:
       if (bw % 16 != 0) return std::nullopt;
       return a.byteSwap();
@@ -524,9 +554,14 @@ std::optional<llvm::APInt> eval_scalar_intrinsic(const llvm::IntrinsicInst& intr
     case llvm::Intrinsic::umax:
       if (!b || b->getBitWidth() != bw) return std::nullopt;
       return a.ugt(*b) ? a : *b;
-    case llvm::Intrinsic::abs:
-      if (a.isMinSignedValue() && flag_bool_is_poison_enabled(intr, 1)) return std::nullopt;
+    case llvm::Intrinsic::abs: {
+      bool definite_poison = false;
+      if (a.isMinSignedValue() && flag_bool_is_poison_enabled(intr, 1, &definite_poison)) {
+        if (out_poison_flag_violated) *out_poison_flag_violated = definite_poison;
+        return std::nullopt;
+      }
       return a.isNegative() ? -a : a;
+    }
     case llvm::Intrinsic::fshl:
     case llvm::Intrinsic::fshr: {
       if (!b || !c || b->getBitWidth() != bw || c->getBitWidth() != bw) return std::nullopt;

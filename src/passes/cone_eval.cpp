@@ -14,21 +14,6 @@ namespace karyo::passes {
 
 namespace {
 
-bool is_overflow_intrinsic(const llvm::IntrinsicInst* ii) {
-  if (!ii) return false;
-  switch (ii->getIntrinsicID()) {
-    case llvm::Intrinsic::sadd_with_overflow:
-    case llvm::Intrinsic::uadd_with_overflow:
-    case llvm::Intrinsic::ssub_with_overflow:
-    case llvm::Intrinsic::usub_with_overflow:
-    case llvm::Intrinsic::smul_with_overflow:
-    case llvm::Intrinsic::umul_with_overflow:
-      return true;
-    default:
-      return false;
-  }
-}
-
 bool is_division(unsigned opc) {
   return opc == llvm::Instruction::UDiv || opc == llvm::Instruction::SDiv || opc == llvm::Instruction::URem ||
          opc == llvm::Instruction::SRem;
@@ -110,7 +95,7 @@ std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::Den
       }
     } else if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(v)) {
       auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(ev->getAggregateOperand());
-      if (is_overflow_intrinsic(ii)) {
+      if (ir::is_overflow_intrinsic(ii)) {
         EvalRes lhs = eval(ii->getArgOperand(0));
         EvalRes rhs = eval(ii->getArgOperand(1));
         if (lhs.poison || rhs.poison) {
@@ -118,6 +103,26 @@ std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::Den
         } else if (lhs.val && rhs.val) {
           if (auto r = ir::eval_overflow_extract(*ev, *lhs.val, *rhs.val)) {
             res = {r, lhs.may_be_poison || rhs.may_be_poison};
+          }
+        }
+      }
+    } else if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(v)) {
+      const unsigned arity = ir::scalar_intrinsic_value_arity(ii);
+      if (arity >= 1) {
+        EvalRes a0 = eval(ii->getArgOperand(0));
+        EvalRes a1 = (arity >= 2) ? eval(ii->getArgOperand(1)) : EvalRes{};
+        EvalRes a2 = (arity >= 3) ? eval(ii->getArgOperand(2)) : EvalRes{};
+        if (a0.poison || (arity >= 2 && a1.poison) || (arity >= 3 && a2.poison)) {
+          res = kPoison;
+        } else if (a0.val && (arity < 2 || a1.val) && (arity < 3 || a2.val)) {
+          const llvm::APInt* b_ptr = (arity >= 2) ? &*a1.val : nullptr;
+          const llvm::APInt* c_ptr = (arity >= 3) ? &*a2.val : nullptr;
+          bool poison_flag_violated = false;
+          if (auto iv = ir::eval_scalar_intrinsic(*ii, *a0.val, b_ptr, c_ptr, &poison_flag_violated)) {
+            const bool may_p = a0.may_be_poison || (arity >= 2 && a1.may_be_poison) || (arity >= 3 && a2.may_be_poison);
+            res = {iv, may_p};
+          } else if (poison_flag_violated) {
+            res = kPoison;
           }
         }
       }

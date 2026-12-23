@@ -72,20 +72,6 @@ inline std::string resolve_unique_arg_key(const llvm::Argument* arg, unsigned i,
   return key;
 }
 
-inline bool is_overflow_intrinsic(llvm::Intrinsic::ID id) {
-  switch (id) {
-    case llvm::Intrinsic::uadd_with_overflow:
-    case llvm::Intrinsic::sadd_with_overflow:
-    case llvm::Intrinsic::usub_with_overflow:
-    case llvm::Intrinsic::ssub_with_overflow:
-    case llvm::Intrinsic::umul_with_overflow:
-    case llvm::Intrinsic::smul_with_overflow:
-      return true;
-    default:
-      return false;
-  }
-}
-
 inline uint32_t remaining_budget_ms(std::chrono::steady_clock::time_point deadline) {
   const auto now = std::chrono::steady_clock::now();
   if (now >= deadline) return 0;

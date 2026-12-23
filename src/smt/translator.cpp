@@ -882,7 +882,7 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
               out.trapped = (out.trapped || st.reach).simplify();
               break;
             }
-            if (is_overflow_intrinsic(intr->getIntrinsicID())) continue;
+            if (ir::is_overflow_intrinsic(intr->getIntrinsicID())) continue;
             if (intr->getIntrinsicID() == llvm::Intrinsic::memset) {
               if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(intr); msi && msi->isVolatile()) {
                 mark_unsound("Volatile llvm.memset");

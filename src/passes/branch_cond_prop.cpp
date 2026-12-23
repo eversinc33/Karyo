@@ -24,6 +24,7 @@
 #include <llvm/Transforms/Utils/ValueMapper.h>
 
 #include <algorithm>
+#include <bit>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -241,6 +242,27 @@ uint32_t lower_select_tree_switches(llvm::Function& F, llvm::LLVMContext& ctx, c
   return lowered;
 }
 
+bool is_simple_scalar_leaf(const llvm::Value* v) {
+  if (!v) return false;
+  if (llvm::isa<llvm::Argument>(v) || llvm::isa<llvm::LoadInst>(v) || llvm::isa<llvm::CallBase>(v) ||
+      llvm::isa<llvm::PHINode>(v)) {
+    return true;
+  }
+  if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+    if (bo->getOpcode() == llvm::Instruction::And) {
+      const auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
+      const auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+      if ((c0 && c0->isOne()) || (c1 && c1->isOne())) return true;
+    } else if (bo->getOpcode() == llvm::Instruction::LShr && !bo->isExact()) {
+      if (const auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+          sh && bo->getType()->isIntegerTy() && sh->equalsInt(bo->getType()->getIntegerBitWidth() - 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 bool is_already_simple_branch_cond(llvm::Value* cond) {
   if (!cond || llvm::isa<llvm::Constant>(cond)) return true;
   llvm::Value* cur = cond;
@@ -258,7 +280,7 @@ bool is_already_simple_branch_cond(llvm::Value* cond) {
   }
   if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(cur)) {
     llvm::Value* src = tr->getOperand(0);
-    return src->getType()->isIntegerTy(1) || is_provably_boolean(src) == DomainCertainty::Proven;
+    return src->getType()->isIntegerTy(1) || is_simple_scalar_leaf(src);
   }
   if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(cur)) {
     llvm::Value* lhs = ic->getOperand(0);
@@ -269,15 +291,8 @@ bool is_already_simple_branch_cond(llvm::Value* cond) {
     } else if (llvm::isa<llvm::ConstantInt>(lhs) && !llvm::isa<llvm::Constant>(rhs)) {
       non_const = rhs;
     }
-    if (non_const) {
-      if (llvm::isa<llvm::Argument>(non_const) || llvm::isa<llvm::LoadInst>(non_const) ||
-          llvm::isa<llvm::CallBase>(non_const) || llvm::isa<llvm::PHINode>(non_const)) {
-        return true;
-      }
-      if (non_const->getType()->isIntegerTy() &&
-          (non_const->getType()->isIntegerTy(1) || is_provably_boolean(non_const) == DomainCertainty::Proven)) {
-        return true;
-      }
+    if (non_const && is_simple_scalar_leaf(non_const)) {
+      return true;
     }
   }
   return false;
@@ -323,32 +338,613 @@ llvm::DenseSet<const llvm::Value*> collect_strict_poison_deps(const llvm::Value*
   return strict;
 }
 
-// Simplifies conditional branches whose condition is a finite boolean-cone expression
-// (for example, `icmp eq (add (mul %b01, C1), (select (%b01 == 0), C2, C3)), T`) back to
-// a constant or an equivalent dominating `{0, 1}` condition so downstream edge propagation
-// and specialization see the underlying boolean predicate directly.
-uint32_t simplify_boolean_cone_branches(llvm::Function& F, llvm::LLVMContext& ctx, const llvm::DominatorTree& DT) {
-  if (F.empty()) return 0;
-
-  auto is_simple_scalar_leaf = [](const llvm::Value* v) -> bool {
-    if (llvm::isa<llvm::Argument>(v) || llvm::isa<llvm::LoadInst>(v) || llvm::isa<llvm::CallBase>(v) ||
-        llvm::isa<llvm::PHINode>(v)) {
-      return true;
+// Returns true iff replacing `orig` with a value whose `isGuaranteedNotToBeUndef` status is
+// `repl_guaranteed_not_undef` cannot introduce `undef`-driven UB or multi-use `undef` desync.
+bool can_replace_inst_with_undef_risk(const llvm::Instruction* orig, bool repl_guaranteed_not_undef,
+                                      const llvm::DominatorTree& DT) {
+  if (repl_guaranteed_not_undef) return true;
+  if (!orig || llvm::isGuaranteedNotToBeUndef(orig, nullptr, orig, &DT)) return false;
+  if (!orig->hasOneUse()) return false;
+  const llvm::Use& U = *orig->use_begin();
+  const llvm::User* usr = U.getUser();
+  if (!usr) return false;
+  if (llvm::isa<llvm::BranchInst>(usr) || llvm::isa<llvm::SwitchInst>(usr) || llvm::isa<llvm::IndirectBrInst>(usr) ||
+      llvm::isa<llvm::LoadInst>(usr) || llvm::isa<llvm::AtomicRMWInst>(usr) ||
+      llvm::isa<llvm::AtomicCmpXchgInst>(usr) || llvm::isa<llvm::ResumeInst>(usr)) {
+    return false;
+  }
+  if (llvm::isa<llvm::StoreInst>(usr)) {
+    if (U.getOperandNo() == 1) return false;
+  }
+  if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(usr)) {
+    const unsigned opc = bo->getOpcode();
+    if (U.getOperandNo() == 1 && (opc == llvm::Instruction::UDiv || opc == llvm::Instruction::SDiv ||
+                                  opc == llvm::Instruction::URem || opc == llvm::Instruction::SRem)) {
+      return false;
     }
-    if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
-      if (bo->getOpcode() == llvm::Instruction::And) {
-        const auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
-        const auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-        if ((c0 && c0->isOne()) || (c1 && c1->isOne())) return true;
-      } else if (bo->getOpcode() == llvm::Instruction::LShr && !bo->isExact()) {
-        if (const auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-            sh && bo->getType()->isIntegerTy() && sh->equalsInt(bo->getType()->getIntegerBitWidth() - 1)) {
-          return true;
+  }
+  if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(usr)) {
+    if (!cb->isArgOperand(&U)) return false;
+    if (cb->paramHasAttr(cb->getArgOperandNo(&U), llvm::Attribute::NoUndef)) return false;
+  }
+  if (llvm::isa<llvm::ReturnInst>(usr)) {
+    if (orig->getFunction() && orig->getFunction()->hasRetAttribute(llvm::Attribute::NoUndef)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns true iff collapsing/rewriting the boolean cone rooted at `root` (evaluated at `ctx_inst`)
+// is sound with respect to LLVM `undef`:
+// - Every potentially-`undef` internal instruction (other than `root`) has all uses inside `internal_insts`.
+// - If multiple distinct leaf values share the same canonical bit-0 key whose root value may be
+//   `undef`, every such colliding instruction leaf has all uses inside `internal_insts`.
+// - When `pred_leaf_nodes` is provided (cross-block truth-table entailment), any leaf value of `root`
+//   that differs from `pred`'s leaf value(s) for a potentially-`undef` basis key must have all uses
+//   inside `internal_insts`.
+// - When `exclusive_root_user` is provided (e.g., `br` in `simplify_boolean_cone_branches` which
+//   rewrites only `br->setCondition(...)` instead of `replaceAllUsesWith`), a potentially-`undef`
+//   `root` must also have all of its users inside `internal_insts` or equal to `exclusive_root_user`.
+bool is_cone_undef_exclusive(const llvm::Value* root, const llvm::Instruction* ctx_inst,
+                             const std::vector<std::pair<const llvm::Value*, uint32_t>>& leaf_nodes,
+                             const std::vector<const llvm::Value*>& leaf_keys,
+                             const std::vector<const llvm::Instruction*>& internal_insts, const llvm::DominatorTree& DT,
+                             const std::vector<std::pair<const llvm::Value*, uint32_t>>* pred_leaf_nodes = nullptr,
+                             const llvm::Instruction* exclusive_root_user = nullptr) {
+  llvm::DenseSet<const llvm::Value*> cone_set;
+  cone_set.reserve(internal_insts.size() * 2);
+  for (const llvm::Instruction* inst : internal_insts) {
+    cone_set.insert(inst);
+  }
+
+  llvm::DenseMap<uint32_t, llvm::SmallVector<const llvm::Value*, 2>> leaves_by_bit;
+  for (const auto& [lv, bit] : leaf_nodes) {
+    if (lv) leaves_by_bit[bit].push_back(lv);
+  }
+
+  llvm::DenseSet<const llvm::Value*> maybe_undef;
+  for (const auto& [bit, lvs] : leaves_by_bit) {
+    const llvm::Value* key = (bit < leaf_keys.size()) ? leaf_keys[bit] : nullptr;
+    const bool key_not_undef = key && llvm::isGuaranteedNotToBeUndef(key, nullptr, ctx_inst, &DT);
+
+    // Distinct leaf instructions collapsed onto the same potentially-`undef` canonical key can
+    // evaluate to independent concrete bits; none may be observed outside `cone_set`.
+    if (lvs.size() >= 2 && !key_not_undef) {
+      for (const llvm::Value* lv : lvs) {
+        maybe_undef.insert(lv);
+        if (const auto* li = llvm::dyn_cast<llvm::Instruction>(lv)) {
+          for (const llvm::User* u : li->users()) {
+            if (!cone_set.contains(u)) return false;
+          }
         }
       }
     }
+
+    for (const llvm::Value* lv : lvs) {
+      if (!llvm::isGuaranteedNotToBeUndef(lv, nullptr, ctx_inst, &DT)) {
+        maybe_undef.insert(lv);
+      }
+      // Cross-block entailment: if `lv` is a distinct instruction from `pred`'s leaf(s) for a
+      // potentially-`undef` basis key, `lv` can take an independent concrete bit from `pred`.
+      if (pred_leaf_nodes && !key_not_undef) {
+        bool matches_pred_leaf = false;
+        for (const auto& [plv, pbit] : *pred_leaf_nodes) {
+          if (pbit == bit && plv == lv) {
+            matches_pred_leaf = true;
+            break;
+          }
+        }
+        if (!matches_pred_leaf) {
+          maybe_undef.insert(lv);
+          if (const auto* li = llvm::dyn_cast<llvm::Instruction>(lv)) {
+            for (const llvm::User* u : li->users()) {
+              if (!cone_set.contains(u)) return false;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (maybe_undef.empty()) return true;
+
+  for (const llvm::Instruction* inst : internal_insts) {
+    bool deps_undef = false;
+    for (const llvm::Value* op : inst->operands()) {
+      if (maybe_undef.contains(op)) {
+        deps_undef = true;
+        break;
+      }
+    }
+    if (!deps_undef) continue;
+    maybe_undef.insert(inst);
+    if (inst == root) {
+      if (!exclusive_root_user) continue;
+      for (const llvm::User* u : inst->users()) {
+        if (!cone_set.contains(u) && u != exclusive_root_user) return false;
+      }
+      continue;
+    }
+    for (const llvm::User* u : inst->users()) {
+      if (!cone_set.contains(u)) return false;
+    }
+  }
+  return true;
+}
+
+// Returns true iff `internal_insts` contains any `SelectInst` with a non-constant condition
+// (which can turn an `undef` condition into a concrete arm value).
+bool cone_has_nonconst_select(const std::vector<const llvm::Instruction*>& internal_insts) {
+  for (const llvm::Instruction* inst : internal_insts) {
+    if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(inst);
+        sel && !llvm::isa<llvm::Constant>(sel->getCondition())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// When a boolean-cone branch condition contains non-constant `SelectInst`s, verifies whether a
+// potentially-`undef` candidate `mv` still has an unshielded path to `root` that can flip `root`
+// (proving `br i1 root` already triggers UB on `mv`'s leaf being `undef`):
+// 1. Structural forward reachability from `mv`'s sub-cone to `root`, blocking `(SelectInst, op 0)`,
+//    untaken constant `SelectInst` arms, `FreezeInst`, and constant nodes (`b0 == b1` or `KnownBits`).
+// 2. Constructive coherent witness via `try_eval_under_env`: for every assignment to the remaining
+//    leaves, checks whether one of the two coherent `SelectInst`-condition bit outcomes (`sel_b` in
+//    `{0, 1}`) pins all `target_bit`-dependent `SelectInst`s to concrete, `target_bit`-independent
+//    arm values while `root` still differs between `target_bit = 0` and `target_bit = 1`.
+bool has_unshielded_undef_path_to_root(const llvm::Value* mv, llvm::Value* root, const BooleanConeImplications& imps,
+                                       const llvm::DenseMap<const llvm::Value*, llvm::APInt>& b0_map,
+                                       const llvm::DenseMap<const llvm::Value*, llvm::APInt>& b1_map,
+                                       const llvm::DataLayout& dl) {
+  if (!mv || !root || !imps.has_truth_table) return false;
+  if (mv == root) return true;
+
+  llvm::DenseSet<const llvm::Instruction*> cone_set(imps.internal_insts.begin(), imps.internal_insts.end());
+  llvm::DenseSet<const llvm::Value*> sub_cone;
+  llvm::SmallVector<const llvm::Value*, 16> back_work;
+  sub_cone.insert(mv);
+  back_work.push_back(mv);
+  while (!back_work.empty()) {
+    const llvm::Value* cur = back_work.pop_back_val();
+    if (const auto* ci = llvm::dyn_cast<llvm::Instruction>(cur); ci && cone_set.contains(ci)) {
+      for (const llvm::Value* op : ci->operands()) {
+        if (op && !llvm::isa<llvm::Constant>(op) && sub_cone.insert(op).second) {
+          back_work.push_back(op);
+        }
+      }
+    }
+  }
+
+  auto is_cone_constant = [&](const llvm::Instruction* ui) -> bool {
+    if (auto it0 = b0_map.find(ui), it1 = b1_map.find(ui);
+        it0 != b0_map.end() && it1 != b1_map.end() && it0->second == it1->second) {
+      return true;
+    }
+    if (ui->getType()->isIntegerTy() && ui->getType()->getIntegerBitWidth() <= ir::kMaxFiniteEvalBits &&
+        llvm::computeKnownBits(ui, dl).isConstant()) {
+      return true;
+    }
     return false;
   };
+
+  llvm::DenseSet<const llvm::Value*> fwd_seen;
+  llvm::SmallVector<const llvm::Value*, 32> fwd_work;
+  for (const llvm::Value* sv : sub_cone) {
+    if (fwd_seen.insert(sv).second) fwd_work.push_back(sv);
+  }
+  bool structurally_reachable = false;
+  while (!fwd_work.empty()) {
+    const llvm::Value* cur = fwd_work.pop_back_val();
+    for (const llvm::Use& U : cur->uses()) {
+      const auto* ui = llvm::dyn_cast<llvm::Instruction>(U.getUser());
+      if (!ui || !cone_set.contains(ui)) continue;
+      if (llvm::isa<llvm::FreezeInst>(ui)) continue;
+      if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(ui)) {
+        if (U.getOperandNo() == 0) continue;
+        if (const auto* cci = llvm::dyn_cast<llvm::ConstantInt>(sel->getCondition())) {
+          const unsigned taken_op = cci->isOne() ? 1u : 2u;
+          if (U.getOperandNo() != taken_op) continue;
+        }
+      }
+      if (is_cone_constant(ui)) continue;
+      if (ui == root) {
+        structurally_reachable = true;
+        break;
+      }
+      if (fwd_seen.insert(ui).second) fwd_work.push_back(ui);
+    }
+    if (structurally_reachable) break;
+  }
+  if (!structurally_reachable) return false;
+
+  // Identify the unique boolean leaf bit underlying `mv`'s sub-cone.
+  const uint32_t k = static_cast<uint32_t>(imps.leaf_keys.size());
+  if (k == 0 || k > 4) return false;
+  std::optional<uint32_t> target_bit;
+  for (const auto& [lv, bit] : imps.leaf_nodes) {
+    if (!sub_cone.contains(lv)) continue;
+    if (target_bit && *target_bit != bit) return false;
+    target_bit = bit;
+  }
+  if (!target_bit || *target_bit >= k) return false;
+
+  llvm::SmallVector<llvm::SelectInst*, 4> sels;
+  for (const llvm::Instruction* inst : imps.internal_insts) {
+    if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(inst);
+        sel && !llvm::isa<llvm::Constant>(sel->getCondition())) {
+      if (!sel->getType()->isIntegerTy() || sel->getType()->getIntegerBitWidth() > ir::kMaxFiniteEvalBits) {
+        return false;
+      }
+      if (sels.size() >= 4) return false;
+      sels.push_back(const_cast<llvm::SelectInst*>(sel));
+    }
+  }
+  if (sels.empty()) return true;
+
+  auto bind_leaves = [&](llvm::DenseMap<llvm::Value*, llvm::APInt>& env, uint32_t mask) {
+    for (const auto& [lv, bit] : imps.leaf_nodes) {
+      if (!lv || !lv->getType()->isIntegerTy()) continue;
+      const uint64_t bv = (mask >> bit) & 1u;
+      env[const_cast<llvm::Value*>(lv)] = llvm::APInt(lv->getType()->getIntegerBitWidth(), bv);
+    }
+  };
+
+  const uint32_t num_rows = uint32_t{1} << k;
+  const uint32_t tbit_mask = uint32_t{1} << *target_bit;
+  for (uint32_t other_mask = 0; other_mask < num_rows; ++other_mask) {
+    if ((other_mask & tbit_mask) != 0) continue;
+
+    llvm::DenseMap<llvm::Value*, llvm::APInt> base_env0;
+    llvm::DenseMap<llvm::Value*, llvm::APInt> base_env1;
+    bind_leaves(base_env0, other_mask);
+    bind_leaves(base_env1, other_mask | tbit_mask);
+
+    bool found_witness = false;
+    for (uint32_t sel_b = 0; sel_b < 2 && !found_witness; ++sel_b) {
+      llvm::DenseMap<llvm::Value*, llvm::APInt> env0 = base_env0;
+      llvm::DenseMap<llvm::Value*, llvm::APInt> env1 = base_env1;
+
+      bool ok = true;
+      for (llvm::SelectInst* sel : sels) {
+        bool cp0 = false, cp1 = false;
+        auto c0 = passes::try_eval_under_env(sel->getCondition(), env0, &cp0);
+        auto c1 = passes::try_eval_under_env(sel->getCondition(), env1, &cp1);
+        if (!c0 || !c1 || cp0 || cp1) {
+          ok = false;
+          break;
+        }
+        bool base_invariant = false;
+        if (*c0 == *c1) {
+          bool bcp0 = false, bcp1 = false;
+          auto bc0 = passes::try_eval_under_env(sel->getCondition(), base_env0, &bcp0);
+          auto bc1 = passes::try_eval_under_env(sel->getCondition(), base_env1, &bcp1);
+          base_invariant = bc0 && bc1 && !bcp0 && !bcp1 && (*bc0 == *bc1) && (*bc0 == *c0);
+        }
+        if (base_invariant) {
+          // Condition is genuinely invariant wrt `target_bit` (even before pinning earlier
+          // selects): `sel` unconditionally takes this arm without freezing `target_bit`.
+          llvm::Value* arm = c0->isOne() ? sel->getTrueValue() : sel->getFalseValue();
+          bool ap0 = false, ap1 = false;
+          auto av0 = passes::try_eval_under_env(arm, env0, &ap0);
+          auto av1 = passes::try_eval_under_env(arm, env1, &ap1);
+          if (!av0 || !av1 || ap0 || ap1) {
+            ok = false;
+            break;
+          }
+          env0[sel] = *av0;
+          env1[sel] = *av1;
+        } else {
+          // Condition depends on `target_bit` (directly or via an earlier pinned select):
+          // evaluate coherently under `sel_b` and require the chosen arm to be concrete
+          // (`*av0 == *av1`) so correlated condition/arm SSA values cannot leak unreachable
+          // arm values across `env0`/`env1`.
+          const bool take_true = (sel_b ? *c1 : *c0).isOne();
+          llvm::Value* arm = take_true ? sel->getTrueValue() : sel->getFalseValue();
+          bool ap0 = false, ap1 = false;
+          auto av0 = passes::try_eval_under_env(arm, env0, &ap0);
+          auto av1 = passes::try_eval_under_env(arm, env1, &ap1);
+          if (!av0 || !av1 || ap0 || ap1 || (*av0 != *av1)) {
+            ok = false;
+            break;
+          }
+          env0[sel] = *av0;
+          env1[sel] = *av0;
+        }
+      }
+      if (!ok) continue;
+
+      bool p0 = false, p1 = false;
+      auto r0 = passes::try_eval_under_env(root, env0, &p0);
+      auto r1 = passes::try_eval_under_env(root, env1, &p1);
+      if (r0 && r1 && !p0 && !p1 && (*r0 != *r1)) {
+        found_witness = true;
+      }
+    }
+    if (!found_witness) return false;
+  }
+  return true;
+}
+
+// Synthesizes a canonical minimal single-minterm (`and` chain) or single-maxterm (`or` chain)
+// expression for a proven 2..4-leaf boolean cone whose truth table has Hamming weight `1` or
+// `2^k - 1`, only when the synthesized expression has strictly fewer instructions than the
+// existing cone (guaranteeing termination and zero ping-pong).
+llvm::Value* try_synthesize_minterm_or_maxterm(const BooleanConeImplications& imps,
+                                               const llvm::DenseSet<const llvm::Value*>& strict_deps,
+                                               bool orig_guaranteed_not_undef, llvm::Instruction* insert_before,
+                                               const llvm::DominatorTree& DT, bool forbid_poison,
+                                               bool allow_swap_polarity, bool& out_swapped) {
+  out_swapped = false;
+  if (!imps.has_truth_table || imps.buckets.size() != 2) return nullptr;
+  const uint32_t k = static_cast<uint32_t>(imps.leaf_keys.size());
+  if (k < 2 || k > 4) return nullptr;
+
+  const uint32_t num_rows = uint32_t{1} << k;
+  const uint16_t full_mask = static_cast<uint16_t>((uint32_t{1} << num_rows) - 1u);
+  const uint16_t t_mask = static_cast<uint16_t>(imps.buckets[1].active_row_mask & full_mask);
+  const unsigned hw = std::popcount(t_mask);
+  const bool is_minterm = (hw == 1u);
+  const bool is_maxterm = (hw == num_rows - 1u);
+  if (!is_minterm && !is_maxterm) return nullptr;
+
+  if (forbid_poison) {
+    for (const auto& [lv, _] : imps.leaf_nodes) {
+      if (!strict_deps.contains(lv) && !llvm::isGuaranteedNotToBePoison(lv, nullptr, insert_before, &DT)) {
+        return nullptr;
+      }
+    }
+  }
+
+  llvm::SmallVector<llvm::Value*, 4> chosen(k, nullptr);
+  for (const auto& [cv, bit] : imps.leaf_nodes) {
+    if (bit >= k || !cv || llvm::isa<llvm::Constant>(cv) || !cv->getType()->isIntegerTy()) continue;
+    auto* mv = const_cast<llvm::Value*>(cv);
+    if (auto* vi = llvm::dyn_cast<llvm::Instruction>(mv); vi && !DT.dominates(vi, insert_before)) continue;
+    if (!mv->getType()->isIntegerTy(1) && is_provably_boolean(mv) != DomainCertainty::Proven) continue;
+
+    const bool is_strict = strict_deps.contains(mv);
+    if (!is_strict && !llvm::isGuaranteedNotToBeUndefOrPoison(mv, nullptr, insert_before, &DT)) continue;
+
+    llvm::Value*& slot = chosen[bit];
+    if (!slot) {
+      slot = mv;
+    } else {
+      const bool cur_i1 = slot->getType()->isIntegerTy(1);
+      const bool new_i1 = mv->getType()->isIntegerTy(1);
+      const bool cur_strict = strict_deps.contains(slot);
+      if ((new_i1 && !cur_i1) || (new_i1 == cur_i1 && is_strict && !cur_strict)) {
+        slot = mv;
+      }
+    }
+  }
+  const bool cone_select_freezes = cone_has_nonconst_select(imps.internal_insts);
+  bool all_chosen_not_undef = true;
+  for (uint32_t j = 0; j < k; ++j) {
+    if (!chosen[j]) return nullptr;
+    if (!llvm::isGuaranteedNotToBeUndef(chosen[j], nullptr, nullptr, &DT)) {
+      all_chosen_not_undef = false;
+    }
+  }
+
+  // Never replace a guaranteed-non-`undef` (or non-constant-`select`-shielded) expression with a
+  // potentially-`undef` synthesis.
+  if (!all_chosen_not_undef && (orig_guaranteed_not_undef || cone_select_freezes)) {
+    return nullptr;
+  }
+
+  // Under `forbid_poison`, verify no sibling leaf sharing a canonical bit with `chosen[bit]`
+  // carries poison that would be dropped when selecting `chosen[bit]`.
+  if (forbid_poison) {
+    for (const auto& [lv, bit] : imps.leaf_nodes) {
+      if (bit < k && lv == chosen[bit]) continue;
+      if (!llvm::isGuaranteedNotToBePoison(lv, nullptr, insert_before, &DT)) {
+        return nullptr;
+      }
+    }
+  }
+
+  const uint32_t dist_row = is_minterm
+                                ? static_cast<uint32_t>(std::countr_zero(t_mask))
+                                : static_cast<uint32_t>(std::countr_zero(static_cast<uint16_t>((~t_mask) & full_mask)));
+
+  auto eval_cost = [&](bool as_and) -> uint32_t {
+    uint32_t cost = k - 1;
+    for (uint32_t j = 0; j < k; ++j) {
+      const bool row_bit = ((dist_row >> j) & 1u) != 0;
+      const bool positive = as_and ? row_bit : !row_bit;
+      if (chosen[j]->getType()->isIntegerTy(1)) {
+        if (!positive) ++cost;
+      } else {
+        ++cost;
+      }
+    }
+    return cost;
+  };
+
+  const bool direct_as_and = is_minterm;
+  uint32_t best_cost = eval_cost(direct_as_and);
+  bool use_and = direct_as_and;
+  bool swapped = false;
+
+  if (allow_swap_polarity) {
+    const uint32_t alt_cost = eval_cost(!direct_as_and);
+    if (alt_cost < best_cost) {
+      best_cost = alt_cost;
+      use_and = !direct_as_and;
+      swapped = true;
+    }
+  }
+
+  if (best_cost >= imps.cone_inst_count) return nullptr;
+
+  llvm::IRBuilder<> B(insert_before);
+  llvm::Value* acc = nullptr;
+  for (uint32_t j = 0; j < k; ++j) {
+    const bool row_bit = ((dist_row >> j) & 1u) != 0;
+    const bool positive = use_and ? row_bit : !row_bit;
+    llvm::Value* lit = nullptr;
+    if (chosen[j]->getType()->isIntegerTy(1)) {
+      lit = positive ? chosen[j] : B.CreateNot(chosen[j], "bcp.not");
+    } else {
+      lit = B.CreateICmp(positive ? llvm::ICmpInst::ICMP_NE : llvm::ICmpInst::ICMP_EQ, chosen[j],
+                         llvm::ConstantInt::get(chosen[j]->getType(), 0), "bcp.lit");
+    }
+    if (!acc) {
+      acc = lit;
+    } else {
+      acc = use_and ? B.CreateAnd(acc, lit, "bcp.and") : B.CreateOr(acc, lit, "bcp.or");
+    }
+  }
+  out_swapped = swapped;
+  return acc;
+}
+
+// Simplifies non-trivial `trunc iN %expr to i1` instructions (`N <= 128`) whose proven boolean cone
+// collapses to a constant `true`/`false`, a single dominating `i1` leaf (or its `not`), or a
+// strictly smaller canonical minterm/maxterm (`2 <= k <= 4` leaves), respecting `freeze_cone`,
+// `strict_deps`, and `undef` exclusivity.
+uint32_t simplify_boolean_cone_truncs(llvm::Function& F, llvm::LLVMContext& ctx, const llvm::DominatorTree& DT) {
+  if (F.empty()) return 0;
+  const llvm::DenseSet<const llvm::Value*> freeze_cone = ir::collect_freeze_cone(F);
+  llvm::SmallVector<llvm::TruncInst*, 16> work;
+  for (llvm::BasicBlock& BB : F) {
+    if (!DT.isReachableFromEntry(&BB)) continue;
+    for (llvm::Instruction& I : BB) {
+      auto* tr = llvm::dyn_cast<llvm::TruncInst>(&I);
+      if (!tr || !tr->getType()->isIntegerTy(1) || tr->use_empty()) continue;
+      llvm::Value* src = tr->getOperand(0);
+      if (!src || llvm::isa<llvm::Constant>(src) || !src->getType()->isIntegerTy()) continue;
+      if (src->getType()->getIntegerBitWidth() > ir::kMaxFiniteEvalBits || is_simple_scalar_leaf(src)) continue;
+      work.push_back(tr);
+    }
+  }
+
+  uint32_t changes = 0;
+  llvm::SmallVector<llvm::TruncInst*, 16> dead;
+  for (llvm::TruncInst* tr : work) {
+    if (tr->use_empty()) continue;
+    BooleanConeImplications imps = analyze_boolean_cone_implications(
+        tr, 2, [](const llvm::APInt& v) -> int32_t { return v.isOne() ? 1 : 0; }, /*max_leaves=*/4, &DT);
+    if (!imps.is_proven() || imps.buckets.size() != 2 || !imps.has_truth_table || imps.cone_inst_count == 0) {
+      continue;
+    }
+
+    bool all_leaves_not_undef = true;
+    for (const auto& [lv, _] : imps.leaf_nodes) {
+      if (!llvm::isGuaranteedNotToBeUndef(lv, nullptr, tr, &DT)) {
+        all_leaves_not_undef = false;
+      }
+    }
+    if (!is_cone_undef_exclusive(tr, tr, imps.leaf_nodes, imps.leaf_keys, imps.internal_insts, DT)) continue;
+
+    const bool forbid_poison = freeze_cone.contains(tr);
+    const llvm::DenseSet<const llvm::Value*> strict_deps = collect_strict_poison_deps(tr);
+    const BooleanConeBucket& b0 = imps.buckets[0];
+    const BooleanConeBucket& b1 = imps.buckets[1];
+
+    if ((!b1.reachable && b0.reachable) || (!b0.reachable && b1.reachable)) {
+      if (forbid_poison) {
+        bool all_non_poison = true;
+        for (const auto& [lv, _] : imps.leaf_nodes) {
+          if (!llvm::isGuaranteedNotToBePoison(lv, nullptr, tr, &DT)) {
+            all_non_poison = false;
+            break;
+          }
+        }
+        if (!all_non_poison) continue;
+      }
+      tr->replaceAllUsesWith(llvm::ConstantInt::getBool(ctx, b1.reachable));
+      dead.push_back(tr);
+      ++changes;
+      continue;
+    }
+    if (!b0.reachable || !b1.reachable) continue;
+
+    llvm::DenseMap<const llvm::Value*, llvm::APInt> b0_map;
+    b0_map.reserve(b0.implied_consts.size());
+    for (const auto& [cv, ap] : b0.implied_consts) {
+      b0_map.try_emplace(cv, ap);
+    }
+
+    const bool tr_cone_has_select = cone_has_nonconst_select(imps.internal_insts);
+    const bool tr_guaranteed_not_undef = llvm::isGuaranteedNotToBeUndef(tr, nullptr, tr, &DT) || tr_cone_has_select;
+    llvm::Value* best_i1 = nullptr;
+    bool best_inverted = false;
+    for (const auto& [cv, c1] : b1.implied_consts) {
+      if (!cv || cv == tr || llvm::isa<llvm::Constant>(cv) || !cv->getType()->isIntegerTy(1)) continue;
+      if (!strict_deps.contains(cv)) continue;
+      auto it0 = b0_map.find(cv);
+      if (it0 == b0_map.end()) continue;
+      const llvm::APInt& c0 = it0->second;
+      const bool zero_to_one = c0.isZero() && c1.isOne();
+      const bool one_to_zero = c0.isOne() && c1.isZero();
+      if (!zero_to_one && !one_to_zero) continue;
+      if (one_to_zero && imps.cone_inst_count <= 1) continue;
+
+      auto* mv = const_cast<llvm::Value*>(cv);
+      if (auto* vi = llvm::dyn_cast<llvm::Instruction>(mv); vi && !DT.dominates(vi, tr)) continue;
+
+      const bool mv_not_undef = llvm::isGuaranteedNotToBeUndef(mv, nullptr, tr, &DT);
+      if (tr_guaranteed_not_undef && !mv_not_undef) continue;
+      if (!can_replace_inst_with_undef_risk(tr, mv_not_undef, DT)) continue;
+
+      if (forbid_poison) {
+        bool other_poison_safe = true;
+        for (const auto& [lv, _] : imps.leaf_nodes) {
+          if (lv == cv) continue;
+          if (!llvm::isGuaranteedNotToBePoison(lv, nullptr, tr, &DT)) {
+            other_poison_safe = false;
+            break;
+          }
+        }
+        if (!other_poison_safe) continue;
+      }
+
+      if (!best_i1 || (best_inverted && !one_to_zero)) {
+        best_i1 = mv;
+        best_inverted = one_to_zero;
+      }
+    }
+
+    if (best_i1) {
+      llvm::Value* repl = best_i1;
+      if (best_inverted) {
+        llvm::IRBuilder<> B(tr);
+        repl = B.CreateNot(best_i1, "bcp.not");
+      }
+      tr->replaceAllUsesWith(repl);
+      dead.push_back(tr);
+      ++changes;
+      continue;
+    }
+
+    if (!can_replace_inst_with_undef_risk(tr, all_leaves_not_undef, DT)) continue;
+    bool swapped = false;
+    if (llvm::Value* synth = try_synthesize_minterm_or_maxterm(imps, strict_deps, tr_guaranteed_not_undef, tr, DT,
+                                                               forbid_poison, /*allow_swap_polarity=*/false, swapped)) {
+      tr->replaceAllUsesWith(synth);
+      dead.push_back(tr);
+      ++changes;
+    }
+  }
+
+  for (llvm::TruncInst* tr : dead) {
+    if (tr->use_empty()) tr->eraseFromParent();
+  }
+  return changes;
+}
+
+// Simplifies conditional branches whose condition is a finite boolean-cone expression
+// (for example, `icmp eq (add (mul %b01, C1), (select (%b01 == 0), C2, C3)), T`) back to
+// a constant, an equivalent dominating `{0, 1}` condition, or a strictly smaller canonical
+// minterm/maxterm (`and`/`or` chain over 2..4 leaves) so downstream edge propagation and
+// specialization see the underlying boolean predicate directly.
+uint32_t simplify_boolean_cone_branches(llvm::Function& F, llvm::LLVMContext& ctx, const llvm::DominatorTree& DT,
+                                        const llvm::DataLayout& dl) {
+  if (F.empty()) return 0;
+
+  uint32_t changes = simplify_boolean_cone_truncs(F, ctx, DT);
 
   auto classify_tier = [&](const llvm::Value* v) -> int {
     if (v->getType()->isIntegerTy(1)) {
@@ -384,7 +980,6 @@ uint32_t simplify_boolean_cone_branches(llvm::Function& F, llvm::LLVMContext& ct
     return 5;
   };
 
-  uint32_t changes = 0;
   for (llvm::BasicBlock& BB : F) {
     if (!DT.isReachableFromEntry(&BB)) continue;
     auto* br = llvm::dyn_cast<llvm::BranchInst>(BB.getTerminator());
@@ -395,6 +990,10 @@ uint32_t simplify_boolean_cone_branches(llvm::Function& F, llvm::LLVMContext& ct
     BooleanConeImplications imps = analyze_boolean_cone_implications(
         cond, 2, [](const llvm::APInt& v) -> int32_t { return v.isOne() ? 1 : 0; }, /*max_leaves=*/12, &DT);
     if (!imps.is_proven() || imps.buckets.size() != 2) continue;
+    if (!is_cone_undef_exclusive(cond, br, imps.leaf_nodes, imps.leaf_keys, imps.internal_insts, DT,
+                                 /*pred_leaf_nodes=*/nullptr, /*exclusive_root_user=*/br)) {
+      continue;
+    }
 
     const BooleanConeBucket& b0 = imps.buckets[0];
     const BooleanConeBucket& b1 = imps.buckets[1];
@@ -411,10 +1010,18 @@ uint32_t simplify_boolean_cone_branches(llvm::Function& F, llvm::LLVMContext& ct
     if (!b0.reachable || !b1.reachable) continue;
 
     const llvm::DenseSet<const llvm::Value*> strict_deps = collect_strict_poison_deps(cond);
+    const bool has_nonconst_select = cone_has_nonconst_select(imps.internal_insts);
     llvm::DenseMap<const llvm::Value*, llvm::APInt> b0_map;
     b0_map.reserve(b0.implied_consts.size());
     for (const auto& [cv, ap] : b0.implied_consts) {
       b0_map.try_emplace(cv, ap);
+    }
+    llvm::DenseMap<const llvm::Value*, llvm::APInt> b1_map;
+    if (has_nonconst_select) {
+      b1_map.reserve(b1.implied_consts.size());
+      for (const auto& [cv, ap] : b1.implied_consts) {
+        b1_map.try_emplace(cv, ap);
+      }
     }
 
     llvm::Value* best = nullptr;
@@ -430,10 +1037,17 @@ uint32_t simplify_boolean_cone_branches(llvm::Function& F, llvm::LLVMContext& ct
       const bool zero_to_one = c0.isZero() && c1.isOne();
       const bool one_to_zero = c0.isOne() && c1.isZero();
       if (!zero_to_one && !one_to_zero) continue;
-      if (!cv->getType()->isIntegerTy(1) && is_provably_boolean(cv) != DomainCertainty::Proven) continue;
+      if (!cv->getType()->isIntegerTy(1) &&
+          (!is_simple_scalar_leaf(cv) || is_provably_boolean(cv) != DomainCertainty::Proven)) {
+        continue;
+      }
 
       auto* mv = const_cast<llvm::Value*>(cv);
       if (auto* vi = llvm::dyn_cast<llvm::Instruction>(mv); vi && !DT.dominates(vi, br)) continue;
+      if (has_nonconst_select && !llvm::isGuaranteedNotToBeUndef(mv, nullptr, br, &DT) &&
+          !has_unshielded_undef_path_to_root(mv, cond, imps, b0_map, b1_map, dl)) {
+        continue;
+      }
 
       const int tier = classify_tier(mv);
       const bool better = !best || tier < best_tier || (tier == best_tier && best_c1_is_zero && !one_to_zero);
@@ -444,19 +1058,32 @@ uint32_t simplify_boolean_cone_branches(llvm::Function& F, llvm::LLVMContext& ct
       }
     }
 
-    if (!best) continue;
-    if (best->getType()->isIntegerTy(1)) {
-      br->setCondition(best);
-      if (best_c1_is_zero) {
+    if (best) {
+      if (best->getType()->isIntegerTy(1)) {
+        br->setCondition(best);
+        if (best_c1_is_zero) {
+          br->swapSuccessors();
+        }
+      } else {
+        llvm::IRBuilder<> B(br);
+        llvm::Value* new_cmp = B.CreateICmp(best_c1_is_zero ? llvm::ICmpInst::ICMP_EQ : llvm::ICmpInst::ICMP_NE, best,
+                                            llvm::ConstantInt::get(best->getType(), 0), "bcp.cond");
+        br->setCondition(new_cmp);
+      }
+      ++changes;
+      continue;
+    }
+
+    bool swapped = false;
+    if (llvm::Value* synth = try_synthesize_minterm_or_maxterm(imps, strict_deps, /*orig_guaranteed_not_undef=*/false,
+                                                               br, DT, /*forbid_poison=*/false,
+                                                               /*allow_swap_polarity=*/true, swapped)) {
+      br->setCondition(synth);
+      if (swapped) {
         br->swapSuccessors();
       }
-    } else {
-      llvm::IRBuilder<> B(br);
-      llvm::Value* new_cmp = B.CreateICmp(best_c1_is_zero ? llvm::ICmpInst::ICMP_EQ : llvm::ICmpInst::ICMP_NE, best,
-                                          llvm::ConstantInt::get(best->getType(), 0), "bcp.cond");
-      br->setCondition(new_cmp);
+      ++changes;
     }
-    ++changes;
   }
   return changes;
 }
@@ -718,79 +1345,398 @@ llvm::Value* try_simplify_under_env(llvm::Value* root, const llvm::DenseMap<llvm
   return stepped ? cur : nullptr;
 }
 
+// Shared helper: unwind a non-integer `SelectInst` (pointer/float/vector/aggregate) whose `i1`
+// condition evaluates to a constant under `env`, verifying poison safety and SSA dominance at
+// `ctx_inst`.
+llvm::Value* unwind_non_int_select_under_env(llvm::Value* op, const llvm::Instruction* ctx_inst,
+                                             const llvm::DenseMap<llvm::Value*, llvm::APInt>& env,
+                                             const llvm::DominatorTree& DT, bool allow_poison) {
+  if (!op || !ctx_inst || !llvm::isa<llvm::SelectInst>(op)) return nullptr;
+  llvm::Value* cur = op;
+  bool stepped = false;
+  for (int depth = 0; depth < 8; ++depth) {
+    auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur);
+    if (!sel || sel == ctx_inst || !sel->getCondition()->getType()->isIntegerTy(1)) break;
+    bool cond_poison = false;
+    auto c = passes::try_eval_under_env(sel->getCondition(), env, &cond_poison);
+    if (!c || (!allow_poison && cond_poison)) break;
+    llvm::Value* arm = c->isOne() ? sel->getTrueValue() : sel->getFalseValue();
+    if (!arm || arm == cur) break;
+    if (auto* arm_i = llvm::dyn_cast<llvm::Instruction>(arm); arm_i && !DT.dominates(arm_i, ctx_inst)) break;
+    cur = arm;
+    stepped = true;
+  }
+  return stepped ? cur : nullptr;
+}
+
+// Extracts bounded scalar/boolean implied equalities that hold whenever `cond == want_true`,
+// invoking `bind_fn(var, val)` for each inferred binding. Traverses `not`, `trunc` of `{0, 1}`
+// values (without `nuw`/`nsw`), `icmp eq/ne`, `zext i1` (without `nneg`), and when `allow_compound`
+// is true also `and` (`want_true`), `or` (`!want_true`), and logical `select` forms. Never looks
+// through `FreezeInst` or binds `Constant`/`UndefValue`/`PoisonValue`.
+void extract_implied_equalities(llvm::Value* cond, bool want_true, const llvm::DataLayout& dl,
+                                const std::function<void(llvm::Value*, const llvm::APInt&)>& bind_fn,
+                                bool allow_compound) {
+  const unsigned max_depth = allow_compound ? 6u : 4u;
+
+  auto safe_bind = [&](llvm::Value* var, const llvm::APInt& val) {
+    if (!var || llvm::isa<llvm::Constant>(var) || llvm::isa<llvm::UndefValue>(var) ||
+        llvm::isa<llvm::PoisonValue>(var) || !var->getType()->isIntegerTy()) {
+      return;
+    }
+    const unsigned bw = var->getType()->getIntegerBitWidth();
+    if (bw == 0 || bw > ir::kMaxFiniteEvalBits || bw != val.getBitWidth()) return;
+    bind_fn(var, val);
+  };
+
+  std::function<void(llvm::Value*, bool, unsigned)> walk = [&](llvm::Value* c, bool wt, unsigned depth) {
+    if (!c || depth > max_depth || !c->getType()->isIntegerTy(1)) return;
+    if (llvm::isa<llvm::Constant>(c) || llvm::isa<llvm::UndefValue>(c) || llvm::isa<llvm::PoisonValue>(c) ||
+        llvm::isa<llvm::FreezeInst>(c)) {
+      return;
+    }
+    safe_bind(c, llvm::APInt(1, wt ? 1 : 0));
+
+    llvm::Value* inner = nullptr;
+    if (match(c, m_Not(m_Value(inner)))) {
+      walk(inner, !wt, depth + 1);
+      return;
+    }
+
+    if (allow_compound) {
+      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(c)) {
+        const unsigned opc = bo->getOpcode();
+        if (opc == llvm::Instruction::And && wt) {
+          walk(bo->getOperand(0), true, depth + 1);
+          walk(bo->getOperand(1), true, depth + 1);
+        } else if (opc == llvm::Instruction::Or && !wt) {
+          walk(bo->getOperand(0), false, depth + 1);
+          walk(bo->getOperand(1), false, depth + 1);
+        }
+        return;
+      }
+
+      if (auto* sc_sel = llvm::dyn_cast<llvm::SelectInst>(c)) {
+        if (!sc_sel->getCondition()->getType()->isIntegerTy(1)) return;
+        const auto* st_ci = llvm::dyn_cast<llvm::ConstantInt>(sc_sel->getTrueValue());
+        const auto* sf_ci = llvm::dyn_cast<llvm::ConstantInt>(sc_sel->getFalseValue());
+        if (wt) {
+          if (sf_ci && sf_ci->isZero()) {
+            walk(sc_sel->getCondition(), true, depth + 1);
+            walk(sc_sel->getTrueValue(), true, depth + 1);
+          } else if (st_ci && st_ci->isZero()) {
+            walk(sc_sel->getCondition(), false, depth + 1);
+            walk(sc_sel->getFalseValue(), true, depth + 1);
+          }
+        } else {
+          if (st_ci && st_ci->isOne()) {
+            walk(sc_sel->getCondition(), false, depth + 1);
+            walk(sc_sel->getFalseValue(), false, depth + 1);
+          } else if (sf_ci && sf_ci->isOne()) {
+            walk(sc_sel->getCondition(), true, depth + 1);
+            walk(sc_sel->getTrueValue(), false, depth + 1);
+          }
+        }
+        return;
+      }
+    }
+
+    if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(c); tr && !tr->hasNoUnsignedWrap() && !tr->hasNoSignedWrap()) {
+      llvm::Value* src = tr->getOperand(0);
+      if (is_bool01_val(src, dl)) {
+        safe_bind(src, llvm::APInt(src->getType()->getIntegerBitWidth(), wt ? 1 : 0));
+      }
+      return;
+    }
+
+    if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(c);
+        ic && ic->isEquality() && ic->getOperand(0)->getType()->isIntegerTy()) {
+      llvm::Value* x = nullptr;
+      const llvm::APInt* k = nullptr;
+      if (match(ic->getOperand(1), m_APInt(k)) && !llvm::isa<llvm::Constant>(ic->getOperand(0))) {
+        x = ic->getOperand(0);
+      } else if (match(ic->getOperand(0), m_APInt(k)) && !llvm::isa<llvm::Constant>(ic->getOperand(1))) {
+        x = ic->getOperand(1);
+      }
+      if (!x || !k) return;
+
+      const bool implies_eq = (ic->getPredicate() == llvm::ICmpInst::ICMP_EQ && wt) ||
+                              (ic->getPredicate() == llvm::ICmpInst::ICMP_NE && !wt);
+      if (implies_eq) {
+        safe_bind(x, *k);
+        if (x->getType()->isIntegerTy(1)) {
+          walk(x, k->isOne(), depth + 1);
+        } else if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(x);
+                   ze && ze->getSrcTy()->isIntegerTy(1) && !ze->hasNonNeg() && (k->isZero() || k->isOne())) {
+          walk(ze->getOperand(0), k->isOne(), depth + 1);
+        }
+      } else if (x->getType()->isIntegerTy(1)) {
+        const bool xv = !k->isOne();
+        safe_bind(x, llvm::APInt(1, xv ? 1 : 0));
+        walk(x, xv, depth + 1);
+      } else if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(x);
+                 ze && ze->getSrcTy()->isIntegerTy(1) && !ze->hasNonNeg() && (k->isZero() || k->isOne())) {
+        const bool xv = !k->isOne();
+        safe_bind(x, llvm::APInt(x->getType()->getIntegerBitWidth(), xv ? 1 : 0));
+        walk(ze->getOperand(0), xv, depth + 1);
+      } else if (is_bool01_val(x, dl) && (k->isZero() || k->isOne())) {
+        const bool xv = (ic->getPredicate() == llvm::ICmpInst::ICMP_EQ) ? (k->isOne() == wt) : (k->isOne() != wt);
+        safe_bind(x, llvm::APInt(x->getType()->getIntegerBitWidth(), xv ? 1 : 0));
+      }
+    }
+  };
+
+  walk(cond, want_true, 0);
+}
+
+void extract_compound_equalities_map(llvm::Value* cond, bool want_true, const llvm::DataLayout& dl,
+                                     llvm::DenseMap<llvm::Value*, llvm::APInt>& out_env) {
+  constexpr size_t kMaxEqBindings = 8;
+  extract_implied_equalities(
+      cond, want_true, dl,
+      [&](llvm::Value* var, const llvm::APInt& val) {
+        if (out_env.contains(var) || out_env.size() >= kMaxEqBindings) return;
+        out_env.try_emplace(var, val);
+      },
+      /*allow_compound=*/true);
+}
+
+// Collects values guaranteed not to be `undef` or `poison` on a taken conditional branch edge
+// (`br i1 %cond` taking `branch_val`), because `br i1 undef/poison` is immediate UB.
+void collect_edge_guaranteed_noundef(llvm::Value* cond, bool branch_val, llvm::DenseSet<const llvm::Value*>& out,
+                                     llvm::SmallVectorImpl<const llvm::Value*>* added = nullptr, unsigned depth = 0) {
+  if (!cond || depth > 4 || llvm::isa<llvm::Constant>(cond) || !cond->getType()->isIntegerTy(1)) return;
+  if (out.insert(cond).second && added) {
+    added->push_back(cond);
+  }
+  llvm::Value* inner = nullptr;
+  if (match(cond, m_Not(m_Value(inner)))) {
+    collect_edge_guaranteed_noundef(inner, !branch_val, out, added, depth + 1);
+    return;
+  }
+  if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cond)) {
+    if ((bo->getOpcode() == llvm::Instruction::And && branch_val) ||
+        (bo->getOpcode() == llvm::Instruction::Or && !branch_val)) {
+      collect_edge_guaranteed_noundef(bo->getOperand(0), branch_val, out, added, depth + 1);
+      collect_edge_guaranteed_noundef(bo->getOperand(1), branch_val, out, added, depth + 1);
+    }
+  }
+}
+
+// Verifies `undef` safety of a branch/switch boolean cone before binding `bkt.implied_consts` or
+// pushing a truth-table scope:
+// - Rejects whenever multiple distinct leaf values share a potentially-`undef` canonical key and
+//   any colliding leaf instruction escapes `cone_set`,
+// - Rejects whenever a potentially-`undef` leaf feeds multiple instructions in `cone_set` (or
+//   `cone_set` contains a non-constant `SelectInst`) unless `is_cone_undef_exclusive` holds.
+bool is_term_cone_undef_safe(const llvm::Value* root, const llvm::Instruction* term,
+                             const BooleanConeImplications& imps, const llvm::DominatorTree& DT) {
+  llvm::DenseSet<const llvm::Value*> cone_set;
+  cone_set.reserve(imps.internal_insts.size() * 2);
+  for (const llvm::Instruction* inst : imps.internal_insts) {
+    cone_set.insert(inst);
+  }
+
+  llvm::DenseMap<uint32_t, llvm::SmallVector<const llvm::Value*, 2>> leaves_by_bit;
+  for (const auto& [lv, bit] : imps.leaf_nodes) {
+    if (lv) leaves_by_bit[bit].push_back(lv);
+  }
+
+  bool needs_full_exclusivity = cone_has_nonconst_select(imps.internal_insts);
+  for (const auto& [bit, lvs] : leaves_by_bit) {
+    const llvm::Value* key = (bit < imps.leaf_keys.size()) ? imps.leaf_keys[bit] : nullptr;
+    const bool key_not_undef = key && llvm::isGuaranteedNotToBeUndef(key, nullptr, term, &DT);
+    if (lvs.size() >= 2 && !key_not_undef) {
+      for (const llvm::Value* lv : lvs) {
+        if (const auto* li = llvm::dyn_cast<llvm::Instruction>(lv)) {
+          for (const llvm::User* u : li->users()) {
+            if (!cone_set.contains(u)) return false;
+          }
+        }
+      }
+      needs_full_exclusivity = true;
+    }
+    if (!needs_full_exclusivity) {
+      for (const llvm::Value* lv : lvs) {
+        if (llvm::isGuaranteedNotToBeUndef(lv, nullptr, term, &DT)) continue;
+        unsigned cone_uses = 0;
+        for (const llvm::User* u : lv->users()) {
+          if (cone_set.contains(u) && ++cone_uses >= 2) {
+            needs_full_exclusivity = true;
+            break;
+          }
+        }
+        if (needs_full_exclusivity) break;
+      }
+    }
+  }
+  if (!needs_full_exclusivity) return true;
+  return is_cone_undef_exclusive(root, term, imps.leaf_nodes, imps.leaf_keys, imps.internal_insts, DT);
+}
+
+// Verifies `undef`-duplication soundness when evaluating `target` (consumed at `(user_inst, user_op_idx)`)
+// under `eq_env`: either every bound variable in `eq_env` is guaranteed not to be `undef` at `user_inst`,
+// or every intermediate instruction in `target`'s evaluation cone that depends on a potentially-`undef`
+// bound variable has all of its reachable uses exclusively within that cone and `(user_inst, user_op_idx)`.
+// When `cfg_reach` is provided, uses in blocks that are strictly CFG-disjoint from `user_inst`
+// (neither can reach the other, e.g., mutually exclusive `switch`/`br` arms) are ignored.
+bool is_undef_sound_for_cone(llvm::Value* target, llvm::Instruction* user_inst, unsigned user_op_idx,
+                             const llvm::DenseMap<llvm::Value*, llvm::APInt>& eq_env, const llvm::DominatorTree& DT,
+                             const llvm::DenseSet<const llvm::Value*>* known_noundef = nullptr,
+                             ir::CfgReachabilityCache* cfg_reach = nullptr) {
+  auto is_not_undef = [&](const llvm::Value* v) {
+    return (known_noundef && known_noundef->contains(v)) || llvm::isGuaranteedNotToBeUndef(v, nullptr, user_inst, &DT);
+  };
+  bool any_maybe_undef = false;
+  for (const auto& [k, _] : eq_env) {
+    if (!is_not_undef(k)) {
+      any_maybe_undef = true;
+      break;
+    }
+  }
+  if (!any_maybe_undef) return true;
+  if (!target || llvm::isa<llvm::Constant>(target) || eq_env.contains(target)) return true;
+
+  constexpr unsigned kMaxWalk = 96;
+  llvm::DenseMap<llvm::Value*, bool> dep_map;
+  llvm::DenseSet<const llvm::Value*> visited_insts;
+  llvm::SmallVector<llvm::Instruction*, 32> postorder_insts;
+  llvm::DenseSet<llvm::Value*> active;
+  unsigned steps = 0;
+  bool hit_cap = false;
+
+  std::function<bool(llvm::Value*)> visit = [&](llvm::Value* v) -> bool {
+    if (!v || llvm::isa<llvm::Constant>(v)) return false;
+    if (eq_env.contains(v)) {
+      return !is_not_undef(v);
+    }
+    if (auto it = dep_map.find(v); it != dep_map.end()) return it->second;
+    if (!active.insert(v).second || ++steps > kMaxWalk) {
+      hit_cap = true;
+      return true;
+    }
+    bool dep = false;
+    if (auto* inst = llvm::dyn_cast<llvm::Instruction>(v)) {
+      visited_insts.insert(inst);
+      if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+        dep |= visit(sel->getCondition());
+        if (auto c = passes::try_eval_under_env(sel->getCondition(), eq_env)) {
+          dep |= visit(c->isOne() ? sel->getTrueValue() : sel->getFalseValue());
+        } else {
+          dep |= visit(sel->getTrueValue());
+          dep |= visit(sel->getFalseValue());
+        }
+      } else if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(inst)) {
+        if (auto* ov = llvm::dyn_cast<llvm::IntrinsicInst>(ev->getAggregateOperand()); ir::is_overflow_intrinsic(ov)) {
+          if (auto oit = dep_map.find(ov); oit != dep_map.end()) {
+            dep |= oit->second;
+          } else {
+            visited_insts.insert(ov);
+            bool ov_dep = false;
+            if (ov->arg_size() >= 2) {
+              ov_dep |= visit(ov->getArgOperand(0));
+              ov_dep |= visit(ov->getArgOperand(1));
+            }
+            dep_map[ov] = ov_dep;
+            postorder_insts.push_back(ov);
+            dep |= ov_dep;
+          }
+        }
+      } else if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(inst)) {
+        const unsigned arity = ir::scalar_intrinsic_value_arity(ii);
+        for (unsigned a = 0; a < arity; ++a) {
+          dep |= visit(ii->getArgOperand(a));
+        }
+      } else if (llvm::isa<llvm::BinaryOperator>(inst) || llvm::isa<llvm::CastInst>(inst) ||
+                 llvm::isa<llvm::ICmpInst>(inst) || llvm::isa<llvm::FreezeInst>(inst)) {
+        for (llvm::Value* op : inst->operands()) {
+          dep |= visit(op);
+        }
+      }
+      postorder_insts.push_back(inst);
+    }
+    active.erase(v);
+    dep_map[v] = dep;
+    return dep;
+  };
+
+  visit(target);
+  if (hit_cap) return false;
+
+  auto is_cfg_disjoint_use = [&](const llvm::Use& U) -> bool {
+    if (!cfg_reach || !user_inst || !user_inst->getParent()) return false;
+    const auto* ui = llvm::dyn_cast<llvm::Instruction>(U.getUser());
+    if (!ui || !ui->getParent()) return false;
+    const llvm::BasicBlock* cur_bb = user_inst->getParent();
+    if (const auto* uphi = llvm::dyn_cast<llvm::PHINode>(ui)) {
+      const llvm::BasicBlock* inc_bb = uphi->getIncomingBlock(U);
+      if (!inc_bb || inc_bb == cur_bb) return false;
+      return !cfg_reach->non_empty_reachable_bbs(inc_bb).contains(cur_bb) &&
+             !cfg_reach->non_empty_reachable_bbs(cur_bb).contains(inc_bb);
+    }
+    if (ui->getParent() == cur_bb) return false;
+    return !cfg_reach->can_reach_inst(ui, user_inst) && !cfg_reach->can_reach_inst(user_inst, ui);
+  };
+
+  for (llvm::Instruction* w : postorder_insts) {
+    if (!dep_map.lookup(w)) continue;
+    for (const llvm::Use& U : w->uses()) {
+      const llvm::User* usr = U.getUser();
+      if (visited_insts.contains(usr)) continue;
+      if (usr == user_inst && U.getOperandNo() == user_op_idx) continue;
+      if (is_cfg_disjoint_use(U)) continue;
+      return false;
+    }
+  }
+  return true;
+}
+
 // Dominator-tree scoped path-sensitive specialization powered by exact finite-boolean cone
 // implication (`analyze_boolean_cone_implications`): for any dominating `switch` or conditional
 // `br`, infers every scalar node in its 0/1-leaf cone that is invariant on the taken destination
 // bucket (regardless of how arithmetic/selects were reassociated) plus direct equality bindings,
-// and specializes dominated operands down the dominator subtree.
+// specializes dominated integer operands and non-integer `SelectInst` operands down the dominator
+// subtree, and folds downstream `ICmpInst`/`TruncInst(..., i1)` entailed by active truth-table masks.
 uint32_t specialize_under_dominating_conditions(llvm::Function& F, const llvm::DominatorTree& DT,
                                                 const llvm::DataLayout& dl) {
   if (F.empty() || !DT.getRootNode()) return 0;
   const llvm::DenseSet<const llvm::Value*> freeze_cone = ir::collect_freeze_cone(F);
   uint32_t changes = 0;
   llvm::DenseMap<llvm::Value*, llvm::APInt> env;
+  llvm::DenseMap<llvm::Value*, llvm::APInt> strict_env;
 
   struct UndoEntry {
     llvm::Value* key = nullptr;
     std::optional<llvm::APInt> prev;
   };
 
-  auto bind = [&](llvm::Value* v, const llvm::APInt& val, llvm::SmallVectorImpl<UndoEntry>& undo) {
+  auto bind_into = [](llvm::DenseMap<llvm::Value*, llvm::APInt>& target_env, llvm::Value* v, const llvm::APInt& val,
+                      llvm::SmallVectorImpl<UndoEntry>& undo) {
     if (!v || llvm::isa<llvm::Constant>(v) || !v->getType()->isIntegerTy()) return;
     if (v->getType()->getIntegerBitWidth() != val.getBitWidth()) return;
-    auto it = env.find(v);
-    if (it != env.end()) {
+    auto it = target_env.find(v);
+    if (it != target_env.end()) {
       if (it->second == val) return;
       undo.push_back({v, it->second});
       it->second = val;
     } else {
       undo.push_back({v, std::nullopt});
-      env.try_emplace(v, val);
+      target_env.try_emplace(v, val);
     }
   };
 
-  std::function<void(llvm::Value*, bool, llvm::SmallVectorImpl<UndoEntry>&, unsigned)> record_bool =
-      [&](llvm::Value* cond, bool is_true, llvm::SmallVectorImpl<UndoEntry>& undo, unsigned depth) {
-        if (!cond || llvm::isa<llvm::Constant>(cond) || depth > 4) return;
-        if (cond->getType()->isIntegerTy(1)) {
-          bind(cond, llvm::APInt(1, is_true ? 1 : 0), undo);
-        }
-        llvm::Value* inner = nullptr;
-        if (match(cond, m_Not(m_Value(inner)))) {
-          record_bool(inner, !is_true, undo, depth + 1);
-          return;
-        }
-        if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(cond); tr && tr->getType()->isIntegerTy(1)) {
-          llvm::Value* src = tr->getOperand(0);
-          if (is_bool01_val(src, dl)) {
-            bind(src, llvm::APInt(src->getType()->getIntegerBitWidth(), is_true ? 1 : 0), undo);
-          }
-          return;
-        }
-        if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(cond); ic && ic->isEquality()) {
-          llvm::Value* x = nullptr;
-          const llvm::APInt* c = nullptr;
-          if (match(ic->getOperand(1), m_APInt(c))) {
-            x = ic->getOperand(0);
-          } else if (match(ic->getOperand(0), m_APInt(c))) {
-            x = ic->getOperand(1);
-          }
-          if (x && x->getType()->isIntegerTy() && !llvm::isa<llvm::Constant>(x)) {
-            if ((ic->getPredicate() == llvm::ICmpInst::ICMP_EQ && is_true) ||
-                (ic->getPredicate() == llvm::ICmpInst::ICMP_NE && !is_true)) {
-              bind(x, *c, undo);
-            } else if (is_bool01_val(x, dl) && (c->isZero() || c->isOne())) {
-              bool x_is_one =
-                  (ic->getPredicate() == llvm::ICmpInst::ICMP_EQ) ? (c->isOne() == is_true) : (c->isOne() != is_true);
-              bind(x, llvm::APInt(x->getType()->getIntegerBitWidth(), x_is_one ? 1 : 0), undo);
-            }
-          }
-        }
-      };
+  auto record_bool = [&](llvm::DenseMap<llvm::Value*, llvm::APInt>& target_env, llvm::Value* cond, bool is_true,
+                         llvm::SmallVectorImpl<UndoEntry>& undo) {
+    extract_implied_equalities(
+        cond, is_true, dl, [&](llvm::Value* v, const llvm::APInt& ap) { bind_into(target_env, v, ap, undo); },
+        /*allow_compound=*/false);
+  };
 
   struct CachedTermImps {
     BooleanConeImplications imps;
     llvm::DenseMap<llvm::BasicBlock*, uint32_t> succ_bucket;
+    llvm::DenseSet<const llvm::Value*> strict_deps;
+    bool cone_undef_exclusive = false;
   };
   llvm::DenseMap<llvm::BasicBlock*, std::unique_ptr<CachedTermImps>> term_imp_cache;
 
@@ -822,6 +1768,10 @@ uint32_t specialize_under_dominating_conditions(llvm::Function& F, const llvm::D
             return static_cast<int32_t>(def_bucket);
           },
           /*max_leaves=*/12, &DT);
+      if (slot->imps.is_proven()) {
+        slot->strict_deps = collect_strict_poison_deps(sw->getCondition());
+        slot->cone_undef_exclusive = is_term_cone_undef_safe(sw->getCondition(), sw, slot->imps, DT);
+      }
     } else if (auto* br = llvm::dyn_cast<llvm::BranchInst>(pred->getTerminator());
                br && br->isConditional() && br->getSuccessor(0) != br->getSuccessor(1) &&
                !llvm::isa<llvm::Constant>(br->getCondition())) {
@@ -830,28 +1780,79 @@ uint32_t specialize_under_dominating_conditions(llvm::Function& F, const llvm::D
       slot->imps = analyze_boolean_cone_implications(
           br->getCondition(), 2, [](const llvm::APInt& out_v) -> int32_t { return out_v.isOne() ? 1 : 0; },
           /*max_leaves=*/12, &DT);
+      if (slot->imps.is_proven()) {
+        slot->strict_deps = collect_strict_poison_deps(br->getCondition());
+        slot->cone_undef_exclusive = is_term_cone_undef_safe(br->getCondition(), br, slot->imps, DT);
+      }
     }
     return *slot;
   };
 
-  llvm::SmallVector<llvm::SelectInst*, 16> dead_sels;
+  struct TruthTableScope {
+    const std::vector<const llvm::Value*>* leaf_keys = nullptr;
+    const std::vector<std::pair<const llvm::Value*, uint32_t>>* pred_leaf_nodes = nullptr;
+    const llvm::DenseSet<const llvm::Value*>* strict_deps = nullptr;
+    uint16_t active_row_mask = 0;
+  };
+  constexpr size_t kMaxTtScopes = 4;
+  llvm::SmallVector<TruthTableScope, 4> tt_scopes;
+  llvm::DenseSet<const llvm::Value*> known_noundef;
+  ir::CfgReachabilityCache cfg_reach;
+
+  llvm::SmallVector<llvm::Instruction*, 16> dead_insts;
+  llvm::DenseSet<const llvm::Instruction*> dead_set;
+  auto mark_dead = [&](llvm::Instruction* I) {
+    if (dead_set.insert(I).second) dead_insts.push_back(I);
+  };
+
   std::function<void(const llvm::DomTreeNode*)> dfs = [&](const llvm::DomTreeNode* node) {
     llvm::BasicBlock* BB = node->getBlock();
     llvm::SmallVector<UndoEntry, 16> undo;
+    llvm::SmallVector<UndoEntry, 16> strict_undo;
+    llvm::SmallVector<const llvm::Value*, 4> noundef_undo;
+    bool pushed_tt = false;
 
     if (llvm::BasicBlock* pred = BB->getUniquePredecessor()) {
+      llvm::Instruction* pred_term = pred->getTerminator();
+      if (auto* br = llvm::dyn_cast<llvm::BranchInst>(pred_term);
+          br && br->isConditional() && br->getSuccessor(0) != br->getSuccessor(1)) {
+        collect_edge_guaranteed_noundef(br->getCondition(), BB == br->getSuccessor(0), known_noundef, &noundef_undo);
+      } else if (auto* sw = llvm::dyn_cast<llvm::SwitchInst>(pred_term);
+                 sw && sw->getCondition() && !llvm::isa<llvm::Constant>(sw->getCondition())) {
+        if (known_noundef.insert(sw->getCondition()).second) {
+          noundef_undo.push_back(sw->getCondition());
+        }
+      }
+
       // 1. Exact finite-boolean cone implications (covers switches including default/multi-case
       //    destinations as well as arbitrary boolean-cone conditional branches).
       const CachedTermImps& ci = get_term_imps(pred);
-      if (ci.imps.is_proven()) {
+      if (ci.imps.is_proven() && ci.cone_undef_exclusive) {
         if (auto bit = ci.succ_bucket.find(BB); bit != ci.succ_bucket.end() && bit->second < ci.imps.buckets.size()) {
           const BooleanConeBucket& bkt = ci.imps.buckets[bit->second];
           if (bkt.reachable) {
             for (const auto& [cv, ap] : bkt.implied_consts) {
               auto* mv = const_cast<llvm::Value*>(cv);
-              bind(mv, ap, undo);
+              bind_into(env, mv, ap, undo);
               if (ap.getBitWidth() == 1) {
-                record_bool(mv, ap.isOne(), undo, 0);
+                record_bool(env, mv, ap.isOne(), undo);
+              }
+              if (ci.strict_deps.contains(cv) || llvm::isGuaranteedNotToBePoison(cv, nullptr, pred_term, &DT)) {
+                bind_into(strict_env, mv, ap, strict_undo);
+                if (ap.getBitWidth() == 1) {
+                  record_bool(strict_env, mv, ap.isOne(), strict_undo);
+                }
+              }
+            }
+            if (ci.imps.has_truth_table && ci.imps.leaf_keys.size() >= 2 && tt_scopes.size() < kMaxTtScopes) {
+              const uint32_t k = static_cast<uint32_t>(ci.imps.leaf_keys.size());
+              const uint32_t num_rows = uint32_t{1} << k;
+              const uint16_t full_mask = static_cast<uint16_t>((uint32_t{1} << num_rows) - 1u);
+              const uint16_t mask = static_cast<uint16_t>(bkt.active_row_mask & full_mask);
+              const unsigned active_rows = std::popcount(mask);
+              if (active_rows >= 2u && active_rows < num_rows) {
+                tt_scopes.push_back({&ci.imps.leaf_keys, &ci.imps.leaf_nodes, &ci.strict_deps, mask});
+                pushed_tt = true;
               }
             }
           }
@@ -861,17 +1862,20 @@ uint32_t specialize_under_dominating_conditions(llvm::Function& F, const llvm::D
       // 2. Direct single-edge equality bindings for non-boolean-cone branches/switches.
       llvm::BasicBlockEdge edge(pred, BB);
       if (edge.isSingleEdge()) {
-        if (auto* br = llvm::dyn_cast<llvm::BranchInst>(pred->getTerminator());
+        if (auto* br = llvm::dyn_cast<llvm::BranchInst>(pred_term);
             br && br->isConditional() && !llvm::isa<llvm::Constant>(br->getCondition())) {
-          record_bool(br->getCondition(), BB == br->getSuccessor(0), undo, 0);
-        } else if (auto* sw = llvm::dyn_cast<llvm::SwitchInst>(pred->getTerminator());
+          record_bool(env, br->getCondition(), BB == br->getSuccessor(0), undo);
+          record_bool(strict_env, br->getCondition(), BB == br->getSuccessor(0), strict_undo);
+        } else if (auto* sw = llvm::dyn_cast<llvm::SwitchInst>(pred_term);
                    sw && sw->getCondition()->getType()->isIntegerTy() &&
                    !llvm::isa<llvm::Constant>(sw->getCondition()) && sw->getDefaultDest() != BB) {
           for (const auto& swc : sw->cases()) {
             if (swc.getCaseSuccessor() == BB) {
-              bind(sw->getCondition(), swc.getCaseValue()->getValue(), undo);
+              bind_into(env, sw->getCondition(), swc.getCaseValue()->getValue(), undo);
+              bind_into(strict_env, sw->getCondition(), swc.getCaseValue()->getValue(), strict_undo);
               if (sw->getCondition()->getType()->isIntegerTy(1)) {
-                record_bool(sw->getCondition(), swc.getCaseValue()->isOne(), undo, 0);
+                record_bool(env, sw->getCondition(), swc.getCaseValue()->isOne(), undo);
+                record_bool(strict_env, sw->getCondition(), swc.getCaseValue()->isOne(), strict_undo);
               }
               break;
             }
@@ -880,44 +1884,83 @@ uint32_t specialize_under_dominating_conditions(llvm::Function& F, const llvm::D
       }
     }
 
-    if (!env.empty()) {
+    if (!env.empty() || !tt_scopes.empty()) {
       llvm::DenseMap<llvm::Value*, llvm::Value*> bb_cache;
       llvm::DenseMap<llvm::Value*, llvm::Value*> bb_cache_nonpoison;
       for (llvm::Instruction& I : *BB) {
         if (llvm::isa<llvm::PHINode>(&I)) continue;
         const bool forbid_poison_rewrite = llvm::isa<llvm::FreezeInst>(&I) || freeze_cone.contains(&I);
-        auto* sw_inst = llvm::dyn_cast<llvm::SwitchInst>(&I);
-        auto* intr_inst = llvm::dyn_cast<llvm::IntrinsicInst>(&I);
-        for (unsigned oi = 0; oi < I.getNumOperands(); ++oi) {
-          if (sw_inst && oi >= 1) continue;
-          if (intr_inst && oi < intr_inst->arg_size() && intr_inst->paramHasAttr(oi, llvm::Attribute::ImmArg)) {
-            continue;
-          }
-          llvm::Value* op = I.getOperand(oi);
-          if (!op || llvm::isa<llvm::Constant>(op) || !op->getType()->isIntegerTy() ||
-              op->getType()->getIntegerBitWidth() > 128) {
-            continue;
-          }
-          auto& active_cache = forbid_poison_rewrite ? bb_cache_nonpoison : bb_cache;
-          llvm::Value* repl = nullptr;
-          if (auto it = active_cache.find(op); it != active_cache.end()) {
-            repl = it->second;
-          } else {
-            repl = try_simplify_under_env(op, env, /*allow_poison=*/!forbid_poison_rewrite);
-            active_cache.try_emplace(op, repl);
-          }
-          if (repl && repl != op) {
-            I.setOperand(oi, repl);
-            ++changes;
+        const auto& active_env = forbid_poison_rewrite ? strict_env : env;
+        if (!active_env.empty()) {
+          auto* sw_inst = llvm::dyn_cast<llvm::SwitchInst>(&I);
+          auto* intr_inst = llvm::dyn_cast<llvm::IntrinsicInst>(&I);
+          for (unsigned oi = 0; oi < I.getNumOperands(); ++oi) {
+            if (sw_inst && oi >= 1) continue;
+            if (intr_inst && oi < intr_inst->arg_size() && intr_inst->paramHasAttr(oi, llvm::Attribute::ImmArg)) {
+              continue;
+            }
+            llvm::Value* op = I.getOperand(oi);
+            if (!op || llvm::isa<llvm::Constant>(op)) continue;
+
+            if (op->getType()->isIntegerTy()) {
+              if (op->getType()->getIntegerBitWidth() > 128) continue;
+              auto& active_cache = forbid_poison_rewrite ? bb_cache_nonpoison : bb_cache;
+              llvm::Value* repl = nullptr;
+              if (auto it = active_cache.find(op); it != active_cache.end()) {
+                repl = it->second;
+              } else {
+                repl = try_simplify_under_env(op, active_env, /*allow_poison=*/!forbid_poison_rewrite);
+                active_cache.try_emplace(op, repl);
+              }
+              if (repl && repl != op &&
+                  is_undef_sound_for_cone(op, &I, oi, active_env, DT, &known_noundef, &cfg_reach)) {
+                I.setOperand(oi, repl);
+                ++changes;
+              }
+            } else if (llvm::isa<llvm::SelectInst>(op)) {
+              llvm::Value* repl =
+                  unwind_non_int_select_under_env(op, &I, active_env, DT, /*allow_poison=*/!forbid_poison_rewrite);
+              if (repl && repl != op &&
+                  is_undef_sound_for_cone(op, &I, oi, active_env, DT, &known_noundef, &cfg_reach)) {
+                I.setOperand(oi, repl);
+                ++changes;
+              }
+            }
           }
         }
         if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&I)) {
           if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(sel->getCondition())) {
             sel->replaceAllUsesWith(ci->isOne() ? sel->getTrueValue() : sel->getFalseValue());
-            if (std::find(dead_sels.begin(), dead_sels.end(), sel) == dead_sels.end()) {
-              dead_sels.push_back(sel);
-            }
+            mark_dead(sel);
             ++changes;
+            continue;
+          }
+        }
+
+        // Truth-table-restricted entailment for downstream `ICmpInst` and `TruncInst(..., i1)`.
+        if (!tt_scopes.empty() && !I.use_empty() && I.getType()->isIntegerTy(1) &&
+            (llvm::isa<llvm::ICmpInst>(&I) || llvm::isa<llvm::TruncInst>(&I))) {
+          for (auto sit = tt_scopes.rbegin(); sit != tt_scopes.rend(); ++sit) {
+            RestrictedConeEval ev = eval_boolean_cone_on_mask(&I, *sit->leaf_keys, sit->active_row_mask, &DT);
+            if (!ev.constant || ev.constant->getBitWidth() != 1) continue;
+            if (!is_cone_undef_exclusive(&I, &I, ev.leaf_nodes, *sit->leaf_keys, ev.internal_insts, DT,
+                                         sit->pred_leaf_nodes)) {
+              continue;
+            }
+            if (forbid_poison_rewrite) {
+              bool poison_safe = true;
+              for (const auto& [lv, _] : ev.leaf_nodes) {
+                if (!sit->strict_deps->contains(lv) && !llvm::isGuaranteedNotToBePoison(lv, nullptr, &I, &DT)) {
+                  poison_safe = false;
+                  break;
+                }
+              }
+              if (!poison_safe) continue;
+            }
+            I.replaceAllUsesWith(llvm::ConstantInt::get(I.getType(), *ev.constant));
+            mark_dead(&I);
+            ++changes;
+            break;
           }
         }
       }
@@ -927,6 +1970,19 @@ uint32_t specialize_under_dominating_conditions(llvm::Function& F, const llvm::D
       dfs(child);
     }
 
+    if (pushed_tt) {
+      tt_scopes.pop_back();
+    }
+    for (const llvm::Value* v : noundef_undo) {
+      known_noundef.erase(v);
+    }
+    for (auto it = strict_undo.rbegin(); it != strict_undo.rend(); ++it) {
+      if (it->prev) {
+        strict_env[it->key] = *it->prev;
+      } else {
+        strict_env.erase(it->key);
+      }
+    }
     for (auto it = undo.rbegin(); it != undo.rend(); ++it) {
       if (it->prev) {
         env[it->key] = *it->prev;
@@ -937,100 +1993,405 @@ uint32_t specialize_under_dominating_conditions(llvm::Function& F, const llvm::D
   };
 
   dfs(DT.getRootNode());
-  for (llvm::SelectInst* sel : dead_sels) {
-    if (sel->use_empty()) {
-      sel->eraseFromParent();
+  for (auto it = dead_insts.rbegin(); it != dead_insts.rend(); ++it) {
+    if ((*it)->use_empty()) {
+      (*it)->eraseFromParent();
     }
   }
   return changes;
 }
 
-// Simplify correlated intra-block boolean expressions:
-// - `and (icmp eq x, K), rhs` -> fold `rhs` under `x = K`
-// - `or  (icmp ne x, K), rhs` -> fold `rhs` under `x = K`
-// - `select (icmp eq/ne x, K), t, f` -> fold the implied arm under `x = K`
-uint32_t fold_correlated_bool_ops(llvm::Function& F) {
-  uint32_t changes = 0;
-  auto match_eq_const = [](llvm::Value* v, llvm::ICmpInst::Predicate want_pred, llvm::Value*& out_x,
-                           const llvm::APInt*& out_k) -> bool {
-    auto* ic = llvm::dyn_cast<llvm::ICmpInst>(v);
-    if (!ic || ic->getPredicate() != want_pred || !ic->getOperand(0)->getType()->isIntegerTy()) return false;
-    if (match(ic->getOperand(1), m_APInt(out_k)) && !llvm::isa<llvm::Constant>(ic->getOperand(0))) {
-      out_x = ic->getOperand(0);
-      return true;
-    }
-    if (match(ic->getOperand(0), m_APInt(out_k)) && !llvm::isa<llvm::Constant>(ic->getOperand(1))) {
-      out_x = ic->getOperand(1);
-      return true;
-    }
-    return false;
-  };
-
+// Specializes `PHINode` incoming values along single-edge conditional branches (`br i1 %cond`)
+// using the branch arm's implied equality/boolean-cone environment, covering both 1-block
+// self-loop backedges and multi-predecessor merge edges while checking SSA dominance at
+// `Pred->getTerminator()`, `undef` cone exclusivity, and `freeze_cone` poison safety.
+uint32_t specialize_cond_branch_phi_edges(llvm::Function& F, const llvm::DominatorTree& DT,
+                                          const llvm::DataLayout& dl) {
+  if (F.empty()) return 0;
   const llvm::DenseSet<const llvm::Value*> freeze_cone = ir::collect_freeze_cone(F);
-  llvm::SmallVector<llvm::Instruction*, 16> dead;
-  for (auto& BB : F) {
-    for (auto& I : BB) {
-      const bool forbid_poison = freeze_cone.contains(&I);
-      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(&I); bo && bo->getType()->isIntegerTy(1)) {
-        if (bo->getOpcode() == llvm::Instruction::And) {
-          for (unsigned side = 0; side < 2; ++side) {
-            llvm::Value* x = nullptr;
-            const llvm::APInt* k = nullptr;
-            llvm::Value* guard = bo->getOperand(side);
-            llvm::Value* other = bo->getOperand(1 - side);
-            if (!match_eq_const(guard, llvm::ICmpInst::ICMP_EQ, x, k)) continue;
-            bool ev_poison = false;
-            if (auto ev = passes::try_eval_under_const(other, x, *k, &ev_poison); ev && !(forbid_poison && ev_poison)) {
-              llvm::Value* repl = ev->isOne() ? guard : llvm::ConstantInt::getFalse(bo->getType());
-              bo->replaceAllUsesWith(repl);
-              dead.push_back(bo);
-              ++changes;
-              break;
+  uint32_t changes = 0;
+
+  for (llvm::BasicBlock& Pred : F) {
+    if (!DT.isReachableFromEntry(&Pred)) continue;
+    auto* br = llvm::dyn_cast<llvm::BranchInst>(Pred.getTerminator());
+    if (!br || !br->isConditional()) continue;
+    llvm::BasicBlock* t_succ = br->getSuccessor(0);
+    llvm::BasicBlock* f_succ = br->getSuccessor(1);
+    if (t_succ == f_succ) continue;
+    llvm::Value* cond = br->getCondition();
+    if (!cond || llvm::isa<llvm::Constant>(cond) || !cond->getType()->isIntegerTy(1)) continue;
+
+    const bool t_has_phis = !t_succ->phis().empty();
+    const bool f_has_phis = !f_succ->phis().empty();
+    if (!t_has_phis && !f_has_phis) continue;
+
+    BooleanConeImplications imps = analyze_boolean_cone_implications(
+        cond, 2, [](const llvm::APInt& out_v) -> int32_t { return out_v.isOne() ? 1 : 0; }, /*max_leaves=*/12, &DT);
+    const bool imps_undef_safe = imps.is_proven() && is_term_cone_undef_safe(cond, br, imps, DT);
+    const llvm::DenseSet<const llvm::Value*> strict_deps =
+        imps_undef_safe ? collect_strict_poison_deps(cond) : llvm::DenseSet<const llvm::Value*>{};
+
+    const std::pair<llvm::BasicBlock*, bool> arms[2] = {{t_succ, true}, {f_succ, false}};
+    for (const auto& [succ, branch_val] : arms) {
+      if (succ->phis().empty()) continue;
+      if (!llvm::BasicBlockEdge(&Pred, succ).isSingleEdge()) continue;
+
+      llvm::DenseMap<llvm::Value*, llvm::APInt> edge_env;
+      llvm::DenseMap<llvm::Value*, llvm::APInt> strict_edge_env;
+      llvm::DenseSet<const llvm::Value*> edge_noundef;
+      collect_edge_guaranteed_noundef(cond, branch_val, edge_noundef);
+      constexpr size_t kMaxEdgeBindings = 32;
+      auto make_binder = [](llvm::DenseMap<llvm::Value*, llvm::APInt>& target) {
+        return [&target](llvm::Value* v, const llvm::APInt& val) {
+          if (!v || llvm::isa<llvm::Constant>(v) || !v->getType()->isIntegerTy()) return;
+          if (v->getType()->getIntegerBitWidth() != val.getBitWidth()) return;
+          if (target.size() >= kMaxEdgeBindings && !target.contains(v)) return;
+          target.try_emplace(v, val);
+        };
+      };
+      auto bind_edge = make_binder(edge_env);
+      auto bind_strict = make_binder(strict_edge_env);
+
+      if (imps_undef_safe && imps.buckets.size() == 2) {
+        const BooleanConeBucket& bkt = imps.buckets[branch_val ? 1 : 0];
+        if (bkt.reachable) {
+          for (const auto& [cv, ap] : bkt.implied_consts) {
+            auto* mv = const_cast<llvm::Value*>(cv);
+            bind_edge(mv, ap);
+            if (ap.getBitWidth() == 1) {
+              extract_implied_equalities(mv, ap.isOne(), dl, bind_edge, /*allow_compound=*/false);
+            }
+            if (strict_deps.contains(cv) || llvm::isGuaranteedNotToBePoison(cv, nullptr, br, &DT)) {
+              bind_strict(mv, ap);
+              if (ap.getBitWidth() == 1) {
+                extract_implied_equalities(mv, ap.isOne(), dl, bind_strict, /*allow_compound=*/false);
+              }
             }
           }
-        } else if (bo->getOpcode() == llvm::Instruction::Or) {
+        }
+      }
+      extract_implied_equalities(cond, branch_val, dl, bind_edge, /*allow_compound=*/false);
+      extract_implied_equalities(cond, branch_val, dl, bind_strict, /*allow_compound=*/false);
+      if (edge_env.empty()) continue;
+
+      for (llvm::PHINode& phi : succ->phis()) {
+        int idx = phi.getBasicBlockIndex(&Pred);
+        if (idx < 0) continue;
+        const unsigned inc_idx = static_cast<unsigned>(idx);
+        const unsigned op_idx = llvm::PHINode::getOperandNumForIncomingValue(inc_idx);
+        llvm::Value* inc = phi.getIncomingValue(inc_idx);
+        if (!inc || inc == &phi || llvm::isa<llvm::Constant>(inc)) continue;
+
+        const bool forbid_poison = freeze_cone.contains(&phi);
+        const auto& active_env = forbid_poison ? strict_edge_env : edge_env;
+        if (active_env.empty()) continue;
+
+        llvm::Value* repl = nullptr;
+        if (inc->getType()->isIntegerTy() && inc->getType()->getIntegerBitWidth() <= 128) {
+          repl = try_simplify_under_env(inc, active_env, /*allow_poison=*/!forbid_poison);
+        } else if (llvm::isa<llvm::SelectInst>(inc)) {
+          repl = unwind_non_int_select_under_env(inc, br, active_env, DT, /*allow_poison=*/!forbid_poison);
+        }
+        if (!repl || repl == inc) continue;
+        if (!is_undef_sound_for_cone(inc, &phi, op_idx, active_env, DT, &edge_noundef)) continue;
+        if (auto* ri = llvm::dyn_cast<llvm::Instruction>(repl); ri && !DT.dominates(ri, br)) continue;
+
+        phi.setIncomingValue(inc_idx, repl);
+        ++changes;
+      }
+    }
+  }
+  return changes;
+}
+
+// Simplify correlated intra-block boolean and select expressions under compound implied equalities:
+// - `and`/`or` on `i1` and widened `and`/`or` on `zext i1 to iW`
+// - poison-safe logical AND (`select i1 a, i1 b, i1 false`) and OR (`select i1 a, i1 true, i1 b`)
+// - `select` full arm folding, identity unwinding, and bounded single-instruction partial arm folding
+uint32_t fold_correlated_bool_ops(llvm::Function& F, const llvm::DominatorTree& DT, const llvm::DataLayout& dl) {
+  uint32_t changes = 0;
+  const llvm::DenseSet<const llvm::Value*> freeze_cone = ir::collect_freeze_cone(F);
+  llvm::SmallVector<llvm::Instruction*, 16> dead;
+  llvm::DenseSet<const llvm::Instruction*> dead_set;
+  auto mark_dead = [&](llvm::Instruction* inst) {
+    if (dead_set.insert(inst).second) dead.push_back(inst);
+  };
+
+  auto is_partial_foldable_binop = [](unsigned opc) -> bool {
+    return opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Xor ||
+           opc == llvm::Instruction::Or || opc == llvm::Instruction::And;
+  };
+
+  for (auto& BB : F) {
+    if (!DT.isReachableFromEntry(&BB)) continue;
+    for (auto& I : BB) {
+      if (I.use_empty()) continue;
+      const bool forbid_poison = freeze_cone.contains(&I);
+
+      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(&I);
+          bo && (bo->getOpcode() == llvm::Instruction::And || bo->getOpcode() == llvm::Instruction::Or)) {
+        const bool is_and = (bo->getOpcode() == llvm::Instruction::And);
+        const bool is_disjoint = !is_and && llvm::isa<llvm::PossiblyDisjointInst>(bo) &&
+                                 llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint();
+        if (forbid_poison && is_disjoint) continue;
+
+        if (bo->getType()->isIntegerTy(1)) {
           for (unsigned side = 0; side < 2; ++side) {
-            llvm::Value* x = nullptr;
-            const llvm::APInt* k = nullptr;
             llvm::Value* guard = bo->getOperand(side);
             llvm::Value* other = bo->getOperand(1 - side);
-            if (!match_eq_const(guard, llvm::ICmpInst::ICMP_NE, x, k)) continue;
+            if (llvm::isa<llvm::Constant>(guard) || llvm::isa<llvm::Constant>(other)) continue;
+            llvm::DenseMap<llvm::Value*, llvm::APInt> eq_env;
+            extract_compound_equalities_map(guard, /*want_true=*/is_and, dl, eq_env);
+            if (eq_env.empty()) continue;
             bool ev_poison = false;
-            if (auto ev = passes::try_eval_under_const(other, x, *k, &ev_poison); ev && !(forbid_poison && ev_poison)) {
-              llvm::Value* repl = ev->isZero() ? guard : llvm::ConstantInt::getTrue(bo->getType());
+            auto ev = passes::try_eval_under_env(other, eq_env, &ev_poison);
+            if (!ev) continue;
+            if (!is_undef_sound_for_cone(other, bo, 1 - side, eq_env, DT)) continue;
+
+            const bool collapses_to_guard = is_and ? ev->isOne() : ev->isZero();
+            if (forbid_poison) {
+              if (ev_poison || !llvm::isGuaranteedNotToBePoison(other, nullptr, bo, &DT)) continue;
+              if (!collapses_to_guard && !llvm::isGuaranteedNotToBePoison(guard, nullptr, bo, &DT)) continue;
+            }
+            llvm::Value* repl = collapses_to_guard ? guard
+                                                   : (is_and ? llvm::ConstantInt::getFalse(bo->getType())
+                                                             : llvm::ConstantInt::getTrue(bo->getType()));
+            if (collapses_to_guard &&
+                !can_replace_inst_with_undef_risk(bo, llvm::isGuaranteedNotToBeUndef(guard, nullptr, bo, &DT), DT)) {
+              continue;
+            }
+            bo->replaceAllUsesWith(repl);
+            mark_dead(bo);
+            ++changes;
+            break;
+          }
+        } else if (bo->getType()->isIntegerTy() && bo->getType()->getIntegerBitWidth() > 1) {
+          auto* z0 = llvm::dyn_cast<llvm::ZExtInst>(bo->getOperand(0));
+          auto* z1 = llvm::dyn_cast<llvm::ZExtInst>(bo->getOperand(1));
+          if (z0 && z1 && z0->getSrcTy()->isIntegerTy(1) && z1->getSrcTy()->isIntegerTy(1) && !z0->hasNonNeg() &&
+              !z1->hasNonNeg()) {
+            llvm::ZExtInst* zs[2] = {z0, z1};
+            for (unsigned side = 0; side < 2; ++side) {
+              llvm::ZExtInst* guard_z = zs[side];
+              llvm::ZExtInst* other_z = zs[1 - side];
+              llvm::Value* guard_b = guard_z->getOperand(0);
+              llvm::Value* other_b = other_z->getOperand(0);
+              if (llvm::isa<llvm::Constant>(guard_b) || llvm::isa<llvm::Constant>(other_b)) continue;
+              llvm::DenseMap<llvm::Value*, llvm::APInt> eq_env;
+              extract_compound_equalities_map(guard_b, /*want_true=*/is_and, dl, eq_env);
+              if (eq_env.empty()) continue;
+              bool ev_poison = false;
+              auto ev = passes::try_eval_under_env(other_b, eq_env, &ev_poison);
+              if (!ev) continue;
+              if (!is_undef_sound_for_cone(other_z, bo, 1 - side, eq_env, DT)) continue;
+
+              const bool collapses_to_guard = is_and ? ev->isOne() : ev->isZero();
+              if (forbid_poison) {
+                if (ev_poison || !llvm::isGuaranteedNotToBePoison(other_z, nullptr, bo, &DT)) continue;
+                if (!collapses_to_guard && !llvm::isGuaranteedNotToBePoison(guard_z, nullptr, bo, &DT)) continue;
+              }
+              llvm::Value* repl = collapses_to_guard ? static_cast<llvm::Value*>(guard_z)
+                                                     : llvm::ConstantInt::get(bo->getType(), is_and ? 0 : 1);
+              if (collapses_to_guard && !can_replace_inst_with_undef_risk(
+                                            bo, llvm::isGuaranteedNotToBeUndef(guard_z, nullptr, bo, &DT), DT)) {
+                continue;
+              }
               bo->replaceAllUsesWith(repl);
-              dead.push_back(bo);
+              mark_dead(bo);
               ++changes;
               break;
             }
           }
         }
-      } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&I);
-                 sel && sel->getCondition()->getType()->isIntegerTy(1)) {
-        llvm::Value* x = nullptr;
-        const llvm::APInt* k = nullptr;
-        if (match_eq_const(sel->getCondition(), llvm::ICmpInst::ICMP_EQ, x, k) &&
-            !llvm::isa<llvm::Constant>(sel->getTrueValue())) {
-          bool ev_poison = false;
-          if (auto ev = passes::try_eval_under_const(sel->getTrueValue(), x, *k, &ev_poison);
-              ev && !(forbid_poison && ev_poison)) {
-            sel->setTrueValue(llvm::ConstantInt::get(sel->getType(), *ev));
-            ++changes;
+        continue;
+      }
+
+      if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&I); sel && sel->getCondition()->getType()->isIntegerTy(1)) {
+        // 0. Trivial `select c, x, x` -> `x` before any partial arm rewriting.
+        if (sel->getTrueValue() == sel->getFalseValue() &&
+            (!forbid_poison || llvm::isGuaranteedNotToBePoison(sel->getCondition(), nullptr, sel, &DT))) {
+          sel->replaceAllUsesWith(sel->getTrueValue());
+          mark_dead(sel);
+          ++changes;
+          continue;
+        }
+
+        // 1. Poison-safe logical AND (`select i1 %a, i1 %b, i1 false`) and OR (`select i1 %a, i1 true, i1 %b`),
+        //    checking both sides with exact poison, `undef`, and `freeze_cone` guards.
+        if (sel->getType()->isIntegerTy(1)) {
+          const auto* t_ci = llvm::dyn_cast<llvm::ConstantInt>(sel->getTrueValue());
+          const auto* f_ci = llvm::dyn_cast<llvm::ConstantInt>(sel->getFalseValue());
+          const bool is_log_and = (f_ci && f_ci->isZero() && !llvm::isa<llvm::Constant>(sel->getTrueValue()));
+          const bool is_log_or = (t_ci && t_ci->isOne() && !llvm::isa<llvm::Constant>(sel->getFalseValue()));
+          if ((is_log_and || is_log_or) && !llvm::isa<llvm::Constant>(sel->getCondition())) {
+            llvm::Value* a = sel->getCondition();
+            llvm::Value* b = is_log_and ? sel->getTrueValue() : sel->getFalseValue();
+            const unsigned b_op_idx = is_log_and ? 1u : 2u;
+            bool folded_logical = false;
+
+            // Side 0: `guard = a` (when `a == is_log_and`), evaluate `b`.
+            {
+              llvm::DenseMap<llvm::Value*, llvm::APInt> eq_env;
+              extract_compound_equalities_map(a, /*want_true=*/is_log_and, dl, eq_env);
+              if (!eq_env.empty()) {
+                bool ev_poison = false;
+                if (auto ev = passes::try_eval_under_env(b, eq_env, &ev_poison);
+                    ev && is_undef_sound_for_cone(b, sel, b_op_idx, eq_env, DT)) {
+                  const bool collapses_to_a = is_log_and ? ev->isOne() : ev->isZero();
+                  bool ok = true;
+                  // Replacing `select i1 %a, ...` with `%a` can expose `undef` where `select`
+                  // produced a concrete arm value; require `%a` guaranteed not `undef`.
+                  if (collapses_to_a && !llvm::isGuaranteedNotToBeUndef(a, nullptr, sel, &DT)) {
+                    ok = false;
+                  }
+                  if (ok && forbid_poison) {
+                    if (ev_poison) ok = false;
+                    if (!collapses_to_a && !llvm::isGuaranteedNotToBePoison(a, nullptr, sel, &DT)) ok = false;
+                  }
+                  if (ok) {
+                    llvm::Value* repl = collapses_to_a ? a
+                                                       : (is_log_and ? llvm::ConstantInt::getFalse(sel->getType())
+                                                                     : llvm::ConstantInt::getTrue(sel->getType()));
+                    sel->replaceAllUsesWith(repl);
+                    mark_dead(sel);
+                    ++changes;
+                    folded_logical = true;
+                  }
+                }
+              }
+            }
+
+            // Side 1: `guard = b` (when `b == is_log_and`), evaluate `a`.
+            if (!folded_logical) {
+              llvm::DenseMap<llvm::Value*, llvm::APInt> eq_env;
+              extract_compound_equalities_map(b, /*want_true=*/is_log_and, dl, eq_env);
+              if (!eq_env.empty()) {
+                bool ev_poison = false;
+                if (auto ev = passes::try_eval_under_env(a, eq_env, &ev_poison);
+                    ev && is_undef_sound_for_cone(a, sel, /*user_op_idx=*/0u, eq_env, DT)) {
+                  const bool collapses_to_b = is_log_and ? ev->isOne() : ev->isZero();
+                  bool ok = true;
+                  if (collapses_to_b) {
+                    if (!llvm::isGuaranteedNotToBeUndef(b, nullptr, sel, &DT)) {
+                      ok = false;
+                    }
+                    // Eliminating the short-circuit guard `a` must not expose poison from `b`
+                    // when `a` would have short-circuited without evaluating `b`.
+                    if (ok && !llvm::isGuaranteedNotToBePoison(b, nullptr, sel, &DT) && !llvm::impliesPoison(b, a)) {
+                      ok = false;
+                    }
+                    if (ok && forbid_poison && (ev_poison || !llvm::isGuaranteedNotToBePoison(a, nullptr, sel, &DT))) {
+                      ok = false;
+                    }
+                  } else if (forbid_poison) {
+                    if (ev_poison || !llvm::isGuaranteedNotToBePoison(a, nullptr, sel, &DT) ||
+                        !llvm::isGuaranteedNotToBePoison(b, nullptr, sel, &DT)) {
+                      ok = false;
+                    }
+                  }
+                  if (ok) {
+                    llvm::Value* repl = collapses_to_b ? b
+                                                       : (is_log_and ? llvm::ConstantInt::getFalse(sel->getType())
+                                                                     : llvm::ConstantInt::getTrue(sel->getType()));
+                    sel->replaceAllUsesWith(repl);
+                    mark_dead(sel);
+                    ++changes;
+                    folded_logical = true;
+                  }
+                }
+              }
+            }
+
+            if (folded_logical) continue;
           }
-        } else if (match_eq_const(sel->getCondition(), llvm::ICmpInst::ICMP_NE, x, k) &&
-                   !llvm::isa<llvm::Constant>(sel->getFalseValue())) {
-          bool ev_poison = false;
-          if (auto ev = passes::try_eval_under_const(sel->getFalseValue(), x, *k, &ev_poison);
-              ev && !(forbid_poison && ev_poison)) {
-            sel->setFalseValue(llvm::ConstantInt::get(sel->getType(), *ev));
-            ++changes;
+        }
+
+        // 2. General integer `SelectInst` arm folding under compound implied equalities
+        //    (full constant fold, identity/select unwind, and bounded single-op partial arm fold).
+        if (!sel->getType()->isIntegerTy() || sel->getType()->getIntegerBitWidth() > ir::kMaxFiniteEvalBits) continue;
+        if (llvm::isa<llvm::Constant>(sel->getCondition())) continue;
+
+        auto simplify_select_arm = [&](bool is_true_arm) {
+          const unsigned arm_op_idx = is_true_arm ? 1u : 2u;
+          llvm::Value* arm = is_true_arm ? sel->getTrueValue() : sel->getFalseValue();
+          if (!arm || llvm::isa<llvm::Constant>(arm)) return;
+
+          llvm::DenseMap<llvm::Value*, llvm::APInt> eq_env;
+          extract_compound_equalities_map(sel->getCondition(), is_true_arm, dl, eq_env);
+          if (eq_env.empty()) return;
+
+          // (a) Full constant fold or zero-cost algebraic/select unwind.
+          if (llvm::Value* simp = try_simplify_under_env(arm, eq_env, /*allow_poison=*/!forbid_poison);
+              simp && simp != arm && is_undef_sound_for_cone(arm, sel, arm_op_idx, eq_env, DT)) {
+            if (auto* si = llvm::dyn_cast<llvm::Instruction>(simp); !si || DT.dominates(si, sel)) {
+              if (is_true_arm) {
+                sel->setTrueValue(simp);
+              } else {
+                sel->setFalseValue(simp);
+              }
+              ++changes;
+              return;
+            }
           }
+
+          // (b) Bounded partial arm folding on top-level speculatable binary ops (`add`/`sub`/`xor`/`or`/`and`)
+          //     where exactly one non-constant operand folds to a constant while the other remains variable.
+          auto* arm_bo = llvm::dyn_cast<llvm::BinaryOperator>(arm);
+          if (!arm_bo || !is_partial_foldable_binop(arm_bo->getOpcode())) return;
+          if (!arm_bo->hasOneUse() && !sel->hasOneUse()) return;
+
+          bool all_env_noundef = true;
+          for (const auto& [k, _] : eq_env) {
+            if (!llvm::isGuaranteedNotToBeUndef(k, nullptr, sel, &DT)) {
+              all_env_noundef = false;
+              break;
+            }
+          }
+          if (!all_env_noundef && !arm_bo->hasOneUse()) return;
+
+          for (unsigned sub_idx = 0; sub_idx < 2; ++sub_idx) {
+            llvm::Value* sub_op = arm_bo->getOperand(sub_idx);
+            llvm::Value* other_op = arm_bo->getOperand(1 - sub_idx);
+            if (llvm::isa<llvm::Constant>(sub_op) || llvm::isa<llvm::Constant>(other_op)) continue;
+
+            bool ev_poison = false;
+            auto ev = passes::try_eval_under_env(sub_op, eq_env, &ev_poison);
+            if (!ev || (forbid_poison && ev_poison)) continue;
+            if (!all_env_noundef && !is_undef_sound_for_cone(sub_op, arm_bo, sub_idx, eq_env, DT)) continue;
+
+            llvm::Value* c_val = llvm::ConstantInt::get(sub_op->getType(), *ev);
+            llvm::Value* lhs = (sub_idx == 0) ? c_val : other_op;
+            llvm::Value* rhs = (sub_idx == 0) ? other_op : c_val;
+            llvm::IRBuilder<> B(sel);
+            auto* new_bo = llvm::cast<llvm::Instruction>(B.CreateBinOp(arm_bo->getOpcode(), lhs, rhs, "bcp.part"));
+            new_bo->copyIRFlags(arm_bo);
+            if (is_true_arm) {
+              sel->setTrueValue(new_bo);
+            } else {
+              sel->setFalseValue(new_bo);
+            }
+            if (arm_bo->use_empty()) {
+              mark_dead(arm_bo);
+            }
+            ++changes;
+            return;
+          }
+        };
+
+        simplify_select_arm(/*is_true_arm=*/true);
+        simplify_select_arm(/*is_true_arm=*/false);
+
+        if (sel->getTrueValue() == sel->getFalseValue() &&
+            (!forbid_poison || llvm::isGuaranteedNotToBePoison(sel->getCondition(), nullptr, sel, &DT))) {
+          sel->replaceAllUsesWith(sel->getTrueValue());
+          mark_dead(sel);
+          ++changes;
         }
       }
     }
   }
-  for (llvm::Instruction* d : dead) {
-    if (d->use_empty()) d->eraseFromParent();
+  for (auto it = dead.rbegin(); it != dead.rend(); ++it) {
+    if ((*it)->use_empty()) (*it)->eraseFromParent();
   }
   return changes;
 }
@@ -1567,7 +2928,7 @@ uint32_t propagate_branch_conditions(llvm::Module& mod, llvm::FunctionAnalysisMa
       dt->recalculate(F);
       cfg_changed = true;
     }
-    total += simplify_boolean_cone_branches(F, ctx, *dt);
+    total += simplify_boolean_cone_branches(F, ctx, *dt, dl);
     if (uint32_t threaded = thread_correlated_diamonds(F, ctx, *dt); threaded > 0) {
       total += threaded;
       cfg_changed = true;
@@ -1579,7 +2940,8 @@ uint32_t propagate_branch_conditions(llvm::Module& mod, llvm::FunctionAnalysisMa
     total += sink_pure_to_single_pred_succ(F, *dt);
     total += propagate_dominating_bools(F, *dt, dl);
     total += specialize_under_dominating_conditions(F, *dt, dl);
-    total += fold_correlated_bool_ops(F);
+    total += specialize_cond_branch_phi_edges(F, *dt, dl);
+    total += fold_correlated_bool_ops(F, *dt, dl);
     if (fam && cfg_changed) {
       fam->invalidate(F, llvm::PreservedAnalyses::none());
     }
