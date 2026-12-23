@@ -58,19 +58,19 @@ or
 
 [examples](examples/) contains Karyo-script examples.
 
-* Devirtualizer for a VMProtect 3.0.9 (x86) crackme ([`examples/vm-vmp3.0.9/devirtualize.py`](examples/vm-vmp3.0.9/devirtualize.py))
-* Devirtualizer for VMProtect 3.9.4 (x64) single VM ([`examples/vm-vmp3.9.4/devirtualize.py`](examples/vm-vmp3.9.4/devirtualize.py))
-* Devirtualizer for the AuraStealer VM 1.8.1 (x64) ([`examples/vm-aurastealer/devirtualize.py`](examples/vm-aurastealer/devirtualize.py))
-* Devirtualizer & dynamic API resolver for Tencent VM (`.tvm0`, x64) binaries & kernel drivers ([`examples/vm-tvm/devirtualize.py`](examples/vm-tvm/devirtualize.py), [`examples/vm-tvm/resolve_apis.py`](examples/vm-tvm/resolve_apis.py))
-* XOR string-table decoder & optimizer ([`examples/structured-ir-xor-fold/solve.py`](examples/structured-ir-xor-fold/solve.py))
-
 Devirtualized Tencent VM DriverEntry for ACE:
 
 ![](./docs/tvm.jpeg)
 
+VMP Ultimate 3.12 switch case with globals:
+
+![](./docs/vmp.jpeg)
+
 ### Disclaimer
 
 **Karyo** is experimental software, and as any software, not free of bugs. Feel free to [report bugs and request features via GitHub Issues](https://github.com/eversinc33/Karyo/issues). Please include a minimal reproducer (or the sample) and the relevant logs.
+
+You still need ~3 braincells and some money for an AI sub for Karyo to work. I will only support malware analysis use cases - anything else (DRM, AC, other protected software) will be ignored.
 
 ### License and Attribution
 
