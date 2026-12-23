@@ -25,6 +25,15 @@ struct MemWriteEvent {
   std::map<std::string, uint64_t> regs;
 };
 
+struct MemReadEvent {
+  uint64_t step = 0;
+  VA pc = 0;
+  VA addr = 0;
+  uint32_t size = 0;
+  uint64_t value = 0;
+  std::map<std::string, uint64_t> regs;
+};
+
 struct BreakpointHit {
   uint64_t step = 0;
   VA pc = 0;
@@ -54,6 +63,8 @@ struct EmulationOptions {
   std::optional<VA> stack_base_override;
   std::vector<std::pair<VA, size_t>> watch_write_ranges;
   size_t max_write_events = 4096;
+  std::vector<std::pair<VA, size_t>> watch_read_ranges;
+  size_t max_read_events = 4096;
   uint32_t stop_after_indirect_jumps = 0;
   /// Execution breakpoints: stops emulation cleanly upon reaching any PC in `break_on_pcs` and records a
   /// `BreakpointHit` with full GPR snapshot.
@@ -64,6 +75,8 @@ struct EmulationOptions {
   size_t max_bp_hits = 256;
   /// When true, each `MemWriteEvent` also captures all GPRs + eflags at the moment of the write.
   bool capture_write_regs = false;
+  /// When true, each `MemReadEvent` also captures all GPRs + eflags at the moment of the read.
+  bool capture_read_regs = false;
   /// `cpuid` results `{eax, ebx, ecx, edx}` keyed by `(leaf, optional subleaf)`; unmatched queries
   /// fall through to Unicorn's CPU model.
   CpuidMap cpuid;
@@ -114,6 +127,7 @@ struct EmulationResult {
   /// Captured post-execution memory slices keyed by start VA.
   std::map<VA, std::vector<uint8_t>> snapshots;
   std::vector<MemWriteEvent> mem_writes;
+  std::vector<MemReadEvent> mem_reads;
   std::vector<BreakpointHit> bp_hits;
   std::string error;
 

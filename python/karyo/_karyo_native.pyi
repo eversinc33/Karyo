@@ -106,6 +106,15 @@ class MemWriteEvent:
     regs: Final[Dict[str, int]]
 
 
+class MemReadEvent:
+    step: Final[int]
+    pc: Final[int]
+    addr: Final[int]
+    size: Final[int]
+    value: Final[int]
+    regs: Final[Dict[str, int]]
+
+
 class BreakpointHit:
     step: Final[int]
     pc: Final[int]
@@ -122,6 +131,7 @@ class EmulationResult:
     observed_indirect_edges: Final[Dict[int, List[int]]]
     snapshots: Final[Dict[int, bytes]]
     mem_writes: Final[List[MemWriteEvent]]
+    mem_reads: Final[List[MemReadEvent]]
     bp_hits: Final[List[BreakpointHit]]
     error: Final[str]
     def apply_snapshots(self, overlay: Any, const: bool = True, label: str = "emu_snap") -> None: ...
@@ -814,6 +824,9 @@ class Project:
         input_case: Any = None,
         cpuid: Optional[Dict[Union[int, Tuple[int, int]], Sequence[int]]] = None,
         protect_ranges: Optional[Sequence[Tuple[int, int, str]]] = None,
+        watch_read_ranges: Optional[Sequence[Tuple[int, int]]] = None,
+        max_read_events: int = 4096,
+        capture_read_regs: bool = False,
     ) -> EmulationResult: ...
     def explore_concolic(
         self, config: Any, overlay: Optional[OverlayMap] = None

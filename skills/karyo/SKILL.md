@@ -240,7 +240,7 @@ cmpxchg_vas = proj.find_pattern("F0 0F B1", section=".text")
 memcpy_vas = proj.find_pattern("48 8B C1 4C 8D 15 ?? ?? ?? ?? 49 83 F8 0F", section=".text")
 op0 = proj.disasm(cmpxchg_vas[0], max_insns=1)[0]["operands"][0]  # {"type": "mem", "base_reg": "rbx", "index_reg": "rbp", ...}
 
-# 2. Single-pass <0.2s JIT Fast-Path auto-discovery via `watch_pcs` + `watch_write_ranges`
+# 2. Single-pass <0.2s JIT Fast-Path auto-discovery via `watch_pcs` + `watch_write_ranges` / `watch_read_ranges`
 emu = proj.emulate(
     0x140937BAA,
     regs={"rcx": proj.image_base},
@@ -251,11 +251,14 @@ emu = proj.emulate(
     protect_ranges=[(text_va, text_size, "rwx")],  # optional VirtualProtect-style overrides (last-writer-wins on mapped pages; supports `"rwx"`, `"r-x"`, `"rw-"`, `"r--"`, `"---"` guard pages; keeps strict W^X when omitted)
     watch_pcs=cmpxchg_vas,    # captures full GPR snapshots (`emu.bp_hits`) at watched PCs without halting
     watch_write_ranges=[(data_va, data_size)],  # required: `emu.mem_writes` is empty unless ranges are supplied
+    watch_read_ranges=[(data_va, data_size)],   # required: `emu.mem_reads` is empty unless ranges are supplied
     snapshot_ranges=[(data_va, data_size)],     # required: `emu.snapshots` is empty unless ranges are supplied
     max_write_events=30000,
+    max_read_events=30000,
+    capture_read_regs=False,  # set True to populate `regs` on each `MemReadEvent` (mirrors `capture_write_regs`)
     max_insns=50000,
 )
-# Read deobfuscated registers from `emu.bp_hits[0].regs` and write events (`addr`, `pc`, `size`, `value`, `step`, `regs`) from `emu.mem_writes`!
+# Read deobfuscated registers from `emu.bp_hits[0].regs`, write events from `emu.mem_writes`, and pre-read events (`addr`, `pc`, `size`, `value`, `step`, `regs`) from `emu.mem_reads`!
 
 # 3. VPC-Sensitive Concolic Devirtualization (`explore_concolic` or shared-cache `explore_concolic_batch`)
 with proj.experiment("concolic_devirt") as exp:

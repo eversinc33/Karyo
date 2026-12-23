@@ -2502,3 +2502,132 @@ TEST(Phase4VMDevirtTest, CycleProbeGuardRejectsIter0KeyConflictAndProbeOptOut) {
     EXPECT_NE(ir2.find("ret i64 999"), std::string::npos) << ir2;
   }
 }
+
+TEST(MicroEmulatorTest, WatchReadRangesSizesRmwRegsCapOverlapAndCatchAll) {
+  const std::vector<uint8_t> code64 = {
+      0x8A, 0x08,              // mov cl, byte ptr [rax]
+      0x66, 0x8B, 0x10,        // mov dx, word ptr [rax]
+      0x44, 0x8B, 0x00,        // mov r8d, dword ptr [rax]
+      0x4C, 0x8B, 0x08,        // mov r9, qword ptr [rax]
+      0x48, 0x83, 0x00, 0x01,  // add qword ptr [rax], 1
+      0xC3,                    // ret
+  };
+  const karyo::VA base64 = 0x140000000ULL;
+  const karyo::VA code_va64 = 0x140001000ULL;
+  const karyo::VA data_va64 = 0x140003000ULL;
+  auto img64 = karyo::PEImage::from_raw_code(karyo::Arch::X86_64, base64, code_va64, code64, "read_watch64.exe");
+  karyo::OverlayMap ov64 = img64->base_overlay();
+  std::vector<uint8_t> data64(0x1000, 0);
+  const std::array<uint8_t, 8> init64 = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  std::copy(init64.begin(), init64.end(), data64.begin());
+  ov64.add_region(data_va64, data64, karyo::MemoryMutability::Mutable);
+
+  karyo::MicroEmulator emu64(karyo::Arch::X86_64);
+  {
+    // Overlapping + adjacent watch_read_ranges must coalesce and emit NO duplicate events.
+    karyo::EmulationOptions opts;
+    opts.initial_regs["rax"] = data_va64;
+    opts.initial_regs["rbx"] = 0xCAFEBABE12345678ULL;
+    opts.record_trace = false;
+    opts.watch_read_ranges = {{data_va64, 8}, {data_va64 + 2, 10}, {data_va64, 4}, {data_va64 + 12, 4}};
+    opts.watch_write_ranges = {{data_va64, 8}};
+    opts.capture_read_regs = true;
+
+    auto res = emu64.emulate(*img64, code_va64, &ov64, opts);
+    ASSERT_TRUE(res.halted_cleanly) << res.error;
+    ASSERT_EQ(res.mem_reads.size(), 5u);
+
+    const std::array<std::pair<uint32_t, uint64_t>, 5> expected = {{
+        {1u, 0x11ULL},
+        {2u, 0x2211ULL},
+        {4u, 0x44332211ULL},
+        {8u, 0x8877665544332211ULL},
+        {8u, 0x8877665544332211ULL},  // RMW pre-read value
+    }};
+    const std::array<karyo::VA, 5> expected_pcs = {
+        code_va64, code_va64 + 2, code_va64 + 5, code_va64 + 8, code_va64 + 11,
+    };
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(res.mem_reads[i].addr, data_va64);
+      EXPECT_EQ(res.mem_reads[i].pc, expected_pcs[i]);
+      EXPECT_EQ(res.mem_reads[i].size, expected[i].first);
+      EXPECT_EQ(res.mem_reads[i].value, expected[i].second);
+      ASSERT_TRUE(res.mem_reads[i].regs.contains("rip"));
+      ASSERT_TRUE(res.mem_reads[i].regs.contains("rbx"));
+      EXPECT_EQ(res.mem_reads[i].regs.at("rip"), expected_pcs[i]);
+      EXPECT_EQ(res.mem_reads[i].regs.at("rbx"), 0xCAFEBABE12345678ULL);
+    }
+    ASSERT_EQ(res.mem_writes.size(), 1u);
+    EXPECT_EQ(res.mem_writes[0].addr, data_va64);
+    EXPECT_EQ(res.mem_writes[0].pc, code_va64 + 11);
+    EXPECT_EQ(res.mem_writes[0].size, 8u);
+    EXPECT_EQ(res.mem_writes[0].value, 0x8877665544332212ULL);  // RMW post-write value
+  }
+  {
+    // max_read_events cap
+    karyo::EmulationOptions opts;
+    opts.initial_regs["rax"] = data_va64;
+    opts.record_trace = false;
+    opts.watch_read_ranges = {{data_va64, 8}};
+    opts.max_read_events = 2;
+    auto res = emu64.emulate(*img64, code_va64, &ov64, opts);
+    ASSERT_TRUE(res.halted_cleanly) << res.error;
+    ASSERT_EQ(res.mem_reads.size(), 2u);
+    EXPECT_EQ(res.mem_reads[0].size, 1u);
+    EXPECT_EQ(res.mem_reads[1].size, 2u);
+    EXPECT_TRUE(res.mem_reads[0].regs.empty());
+  }
+  {
+    // Catch-all (0, 0) mixed with an explicit range must install one hook and emit no duplicates.
+    karyo::EmulationOptions opts;
+    opts.initial_regs["rax"] = data_va64;
+    opts.record_trace = false;
+    opts.watch_read_ranges = {{data_va64, 8}, {0, 0}};
+    auto res = emu64.emulate(*img64, code_va64, &ov64, opts);
+    ASSERT_TRUE(res.halted_cleanly) << res.error;
+    size_t data_hits = 0;
+    for (const auto& ev : res.mem_reads) {
+      if (ev.addr == data_va64) ++data_hits;
+    }
+    EXPECT_EQ(data_hits, 5u);
+  }
+
+  // 32-bit reads + RMW + capture_read_regs (eip)
+  const std::vector<uint8_t> code32 = {
+      0x8A, 0x08,        // mov cl, byte ptr [eax]
+      0x66, 0x8B, 0x10,  // mov dx, word ptr [eax]
+      0x8B, 0x30,        // mov esi, dword ptr [eax]
+      0x83, 0x00, 0x01,  // add dword ptr [eax], 1
+      0xC3,              // ret
+  };
+  const karyo::VA code_va32 = 0x00401000ULL;
+  const karyo::VA data_va32 = 0x00403000ULL;
+  auto img32 = karyo::PEImage::from_raw_code(karyo::Arch::X86, 0x00400000ULL, code_va32, code32, "read_watch32.exe");
+  karyo::OverlayMap ov32 = img32->base_overlay();
+  std::vector<uint8_t> data32(0x1000, 0);
+  const std::array<uint8_t, 4> init32 = {0xAA, 0xBB, 0xCC, 0xDD};
+  std::copy(init32.begin(), init32.end(), data32.begin());
+  ov32.add_region(data_va32, data32, karyo::MemoryMutability::Mutable);
+
+  karyo::MicroEmulator emu32(karyo::Arch::X86);
+  karyo::EmulationOptions opts32;
+  opts32.initial_regs["eax"] = data_va32;
+  opts32.record_trace = false;
+  opts32.watch_read_ranges = {{data_va32, 4}};
+  opts32.watch_write_ranges = {{data_va32, 4}};
+  opts32.capture_read_regs = true;
+  auto res32 = emu32.emulate(*img32, code_va32, &ov32, opts32);
+  ASSERT_TRUE(res32.halted_cleanly) << res32.error;
+  ASSERT_EQ(res32.mem_reads.size(), 4u);
+  EXPECT_EQ(res32.mem_reads[0].size, 1u);
+  EXPECT_EQ(res32.mem_reads[0].value, 0xAAULL);
+  EXPECT_EQ(res32.mem_reads[1].size, 2u);
+  EXPECT_EQ(res32.mem_reads[1].value, 0xBBAAULL);
+  EXPECT_EQ(res32.mem_reads[2].size, 4u);
+  EXPECT_EQ(res32.mem_reads[2].value, 0xDDCCBBAAULL);
+  EXPECT_EQ(res32.mem_reads[3].size, 4u);
+  EXPECT_EQ(res32.mem_reads[3].value, 0xDDCCBBAAULL);
+  EXPECT_EQ(res32.mem_reads[3].regs.at("eip"), code_va32 + 7);
+  ASSERT_EQ(res32.mem_writes.size(), 1u);
+  EXPECT_EQ(res32.mem_writes[0].value, 0xDDCCBBABULL);
+}

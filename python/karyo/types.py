@@ -34,6 +34,7 @@ if TYPE_CHECKING:
         IRValue as IRValue,
         JumpIndirectSiteInfo as JumpIndirectSiteInfo,
         MemoryArena as MemoryArena,
+        MemReadEvent as MemReadEvent,
         MemWriteEvent as MemWriteEvent,
         PassPluginInfo as PassPluginInfo,
         PatchedFunctionRecord as PatchedFunctionRecord,
@@ -81,6 +82,7 @@ else:
     IRValue = _native.IRValue
     JumpIndirectSiteInfo = _native.JumpIndirectSiteInfo
     MemoryArena = _native.MemoryArena
+    MemReadEvent = _native.MemReadEvent
     MemWriteEvent = _native.MemWriteEvent
     PassPluginInfo = _native.PassPluginInfo
     PatchedFunctionRecord = _native.PatchedFunctionRecord

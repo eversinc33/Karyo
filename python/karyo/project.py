@@ -311,6 +311,9 @@ class Project:
         input_case: Optional[InputCase] = None,
         cpuid: Optional[Dict[Union[int, tuple[int, int]], Sequence[int]]] = None,
         protect_ranges: Optional[Sequence[tuple[int, int, str]]] = None,
+        watch_read_ranges: Optional[Sequence[tuple[int, int]]] = None,
+        max_read_events: int = 4096,
+        capture_read_regs: bool = False,
     ) -> EmulationResult:
         va = self._resolve_va(va_or_fn)
         ov_handle = overlay._handle if overlay is not None else None
@@ -336,6 +339,9 @@ class Project:
             input_case,
             cpuid,
             protect_ranges,
+            list(watch_read_ranges) if watch_read_ranges is not None else None,
+            max_read_events,
+            bool(capture_read_regs),
         )
 
     def _build_concolic_result(

@@ -163,6 +163,9 @@ class Function:
         capture_write_regs: bool = False,
         cpuid: Optional[Dict[Union[int, tuple[int, int]], Sequence[int]]] = None,
         protect_ranges: Optional[Sequence[tuple[int, int, str]]] = None,
+        watch_read_ranges: Optional[Sequence[tuple[int, int]]] = None,
+        max_read_events: int = 4096,
+        capture_read_regs: bool = False,
     ) -> EmulationResult:
         return self._project.emulate(
             self.va,
@@ -185,6 +188,9 @@ class Function:
             capture_write_regs=capture_write_regs,
             cpuid=cpuid,
             protect_ranges=protect_ranges,
+            watch_read_ranges=watch_read_ranges,
+            max_read_events=max_read_events,
+            capture_read_regs=capture_read_regs,
         )
 
     def verify_by_emulation(

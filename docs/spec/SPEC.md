@@ -197,7 +197,7 @@ Single semantic source of truth: **SLEIGH P-Code → Pre-LLVM Normalization → 
 
 #### `MicroEmulator` (Unicorn JIT)
 - Coalesced W^X mapping with ordered last-writer-wins `protect_ranges` (`"rwx"|"r-x"|"rw-"|"r--"|"---"`), 32-bit GDT `FS` TEB, `map_teb_peb`, and `noreturn` IAT halting via `lookup_win32_api`.
-- `break_on_pcs`, non-stopping `watch_pcs` (`BreakpointHit` GPR/`XMM` snapshots), `watch_write_ranges`, `stop_after_indirect_jumps`, and `CpuidMap` parity with concolic.
+- `break_on_pcs`, non-stopping `watch_pcs` (`BreakpointHit` GPR/`XMM` snapshots), `watch_write_ranges` (`mem_writes`), `watch_read_ranges` (`mem_reads`), `stop_after_indirect_jumps`, and `CpuidMap` parity with concolic.
 - `trace_truncated` signals the 250,000-entry `executed_pcs` cap; `record_trace=False` gives `<0.2s` VM layout discovery.
 
 #### IR Forensics & Project Discovery

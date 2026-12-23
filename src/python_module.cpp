@@ -992,26 +992,20 @@ NB_MODULE(_karyo_native, m) {
       .def_ro("code_size", &karyo::PatchedFunctionRecord::code_size)
       .def_ro("relocations_applied", &karyo::PatchedFunctionRecord::relocations_applied);
 
+  static const auto va_map = [](const auto& map, bool hex) {
+    nb::dict d;
+    for (const auto& [k, v] : map)
+      d[py_str_lossy(k)] = hex ? nb::cast(hex_str(v)) : nb::cast(v);
+    return d;
+  };
   nb::class_<karyo::PatchReport>(m, "PatchReport")
       .def_prop_ro("output_path", [](const karyo::PatchReport& r) { return py_str_lossy(r.output_path); })
       .def_ro("karyo_section_va", &karyo::PatchReport::karyo_section_va)
       .def_ro("karyo_section_size", &karyo::PatchReport::karyo_section_size)
       .def_ro("base_relocations_added", &karyo::PatchReport::base_relocations_added)
       .def_ro("functions", &karyo::PatchReport::functions)
-      .def_prop_ro("import_iat_vas",
-                   [](const karyo::PatchReport& r) {
-                     nb::dict d;
-                     for (const auto& [k, v] : r.import_iat_vas)
-                       d[py_str_lossy(k)] = v;
-                     return d;
-                   })
-      .def_prop_ro("import_thunk_vas",
-                   [](const karyo::PatchReport& r) {
-                     nb::dict d;
-                     for (const auto& [k, v] : r.import_thunk_vas)
-                       d[py_str_lossy(k)] = v;
-                     return d;
-                   })
+      .def_prop_ro("import_iat_vas", [](const karyo::PatchReport& r) { return va_map(r.import_iat_vas, false); })
+      .def_prop_ro("import_thunk_vas", [](const karyo::PatchReport& r) { return va_map(r.import_thunk_vas, false); })
       .def_ro("raw_patches_applied", &karyo::PatchReport::raw_patches_applied)
       .def_ro("import_rewrites_applied", &karyo::PatchReport::import_rewrites_applied)
       .def("to_dict", [](const karyo::PatchReport& r) {
@@ -1025,37 +1019,33 @@ NB_MODULE(_karyo_native, m) {
           fd["relocations_applied"] = f.relocations_applied;
           funcs.append(std::move(fd));
         }
-        nb::dict iat, thk;
-        for (const auto& [k, v] : r.import_iat_vas)
-          iat[py_str_lossy(k)] = hex_str(v);
-        for (const auto& [k, v] : r.import_thunk_vas)
-          thk[py_str_lossy(k)] = hex_str(v);
         nb::dict d;
         d["output_path"] = py_str_lossy(r.output_path);
         d["karyo_section_va"] = hex_str(r.karyo_section_va);
         d["karyo_section_size"] = r.karyo_section_size;
         d["base_relocations_added"] = r.base_relocations_added;
         d["functions"] = std::move(funcs);
-        d["import_iat_vas"] = std::move(iat);
-        d["import_thunk_vas"] = std::move(thk);
+        d["import_iat_vas"] = va_map(r.import_iat_vas, true);
+        d["import_thunk_vas"] = va_map(r.import_thunk_vas, true);
         d["raw_patches_applied"] = r.raw_patches_applied;
         d["import_rewrites_applied"] = r.import_rewrites_applied;
         return d;
       });
-
   nb::class_<karyo::PDataEntry>(m, "PDataEntry")
       .def_ro("start_va", &karyo::PDataEntry::start_va)
       .def_ro("end_va", &karyo::PDataEntry::end_va)
       .def_ro("unwind_va", &karyo::PDataEntry::unwind_va);
-
-  nb::class_<karyo::MemWriteEvent>(m, "MemWriteEvent")
-      .def_ro("step", &karyo::MemWriteEvent::step)
-      .def_ro("pc", &karyo::MemWriteEvent::pc)
-      .def_ro("addr", &karyo::MemWriteEvent::addr)
-      .def_ro("size", &karyo::MemWriteEvent::size)
-      .def_ro("value", &karyo::MemWriteEvent::value)
-      .def_ro("regs", &karyo::MemWriteEvent::regs);
-
+  auto bind_mem_event = [&]<typename T>(const char* name) {
+    nb::class_<T>(m, name)
+        .def_ro("step", &T::step)
+        .def_ro("pc", &T::pc)
+        .def_ro("addr", &T::addr)
+        .def_ro("size", &T::size)
+        .def_ro("value", &T::value)
+        .def_ro("regs", &T::regs);
+  };
+  bind_mem_event.template operator()<karyo::MemWriteEvent>("MemWriteEvent");
+  bind_mem_event.template operator()<karyo::MemReadEvent>("MemReadEvent");
   nb::class_<karyo::BreakpointHit>(m, "BreakpointHit")
       .def_ro("step", &karyo::BreakpointHit::step)
       .def_ro("pc", &karyo::BreakpointHit::pc)
@@ -1077,6 +1067,7 @@ NB_MODULE(_karyo_native, m) {
                      return d;
                    })
       .def_ro("mem_writes", &karyo::EmulationResult::mem_writes)
+      .def_ro("mem_reads", &karyo::EmulationResult::mem_reads)
       .def_ro("bp_hits", &karyo::EmulationResult::bp_hits)
       .def_ro("error", &karyo::EmulationResult::error)
       .def(
@@ -2226,7 +2217,9 @@ NB_MODULE(_karyo_native, m) {
              std::optional<std::vector<std::pair<karyo::VA, size_t>>> watch_ranges, size_t max_write_events,
              uint32_t stop_after_indirect_jumps, std::optional<std::vector<karyo::VA>> break_pcs,
              std::optional<std::vector<karyo::VA>> watch_pcs, size_t max_bp_hits, bool capture_write_regs,
-             nb::object input_case_obj, nb::object cpuid, nb::object protect_ranges) {
+             nb::object input_case_obj, nb::object cpuid, nb::object protect_ranges,
+             std::optional<std::vector<std::pair<karyo::VA, size_t>>> watch_read_ranges, size_t max_read_events,
+             bool capture_read_regs) {
             karyo::EmulationOptions opts;
             opts.initial_regs = parse_reg_map(regs);
             opts.stop_va = stop_va;
@@ -2239,11 +2232,14 @@ NB_MODULE(_karyo_native, m) {
             opts.stack_base_override = stack_base;
             if (watch_ranges) opts.watch_write_ranges = std::move(*watch_ranges);
             opts.max_write_events = max_write_events;
+            if (watch_read_ranges) opts.watch_read_ranges = std::move(*watch_read_ranges);
+            opts.max_read_events = max_read_events;
             opts.stop_after_indirect_jumps = stop_after_indirect_jumps;
             if (break_pcs) opts.break_on_pcs = std::move(*break_pcs);
             if (watch_pcs) opts.watch_pcs = std::move(*watch_pcs);
             opts.max_bp_hits = max_bp_hits;
             opts.capture_write_regs = capture_write_regs;
+            opts.capture_read_regs = capture_read_regs;
             opts.cpuid = parse_cpuid_map(cpuid, "cpuid");
             opts.protect_ranges = parse_protect_ranges(protect_ranges);
             std::optional<karyo::EmulationInputCase> ic;
@@ -2258,7 +2254,9 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("watch_write_ranges") = std::nullopt, nb::arg("max_write_events") = 4096,
           nb::arg("stop_after_indirect_jumps") = 0, nb::arg("break_on_pcs") = std::nullopt,
           nb::arg("watch_pcs") = std::nullopt, nb::arg("max_bp_hits") = 256, nb::arg("capture_write_regs") = false,
-          nb::arg("input_case") = nb::none(), nb::arg("cpuid") = nb::none(), nb::arg("protect_ranges") = nb::none())
+          nb::arg("input_case") = nb::none(), nb::arg("cpuid") = nb::none(), nb::arg("protect_ranges") = nb::none(),
+          nb::arg("watch_read_ranges") = std::nullopt, nb::arg("max_read_events") = 4096,
+          nb::arg("capture_read_regs") = false)
       .def(
           "explore_concolic",
           [](karyo::Project& p, nb::handle cfg, const karyo::OverlayMap* ov) {
