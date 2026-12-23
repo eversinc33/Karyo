@@ -140,7 +140,6 @@ StackCompactionResult compact_stack_frame_in_func(llvm::Function& fn, Arch arch,
   const uint64_t align_mask = ~(req_align - 1ULL);
 
   auto* i8_ty = llvm::Type::getInt8Ty(lctx);
-  auto* i64_ty = llvm::Type::getInt64Ty(lctx);
   auto* clob_fn = mod->getFunction(intrinsics::kClobberRange);
   const llvm::Function* entry_reg_fn = mod->getFunction(intrinsics::kEntryReg);
 
@@ -633,215 +632,301 @@ StackCompactionResult compact_stack_frame_in_func(llvm::Function& fn, Arch arch,
 
   ir::CfgReachabilityCache cfg_reach;
   const uint64_t max_align_mask = std::min<uint64_t>(stk_alloca->getAlign().value(), 16ULL);
+  bool has_zext_widening = false;
+  std::vector<std::pair<llvm::IntToPtrInst*, const llvm::Value*>> bounded_itp_load_ptrs;
+  llvm::DenseSet<const llvm::LoadInst*> itp_reloaded_pushed;
 
-  while (!int_work.empty()) {
-    auto [cur_i, cur_r] = std::move(int_work.back());
-    int_work.pop_back();
-    for (llvm::User* iu : cur_i->users()) {
-      auto* inst = llvm::dyn_cast<llvm::Instruction>(iu);
-      if (!inst) {
-        record_escape(std::nullopt);
-        continue;
-      }
-      if (inst->use_empty() && !inst->mayHaveSideEffects() && !inst->isTerminator()) continue;
+  do {
+    while (!int_work.empty()) {
+      auto [cur_i, cur_r] = std::move(int_work.back());
+      int_work.pop_back();
+      for (llvm::User* iu : cur_i->users()) {
+        auto* inst = llvm::dyn_cast<llvm::Instruction>(iu);
+        if (!inst) {
+          record_escape(std::nullopt);
+          continue;
+        }
+        if (inst->use_empty() && !inst->mayHaveSideEffects() && !inst->isTerminator()) continue;
 
-      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
-        IntRange out_r = std::nullopt;
-        if (cur_r.has_value() && bo->getType()->isIntegerTy() && try_bounded_range(*cur_r).has_value()) {
-          const unsigned bw = cur_r->getBitWidth();
-          const bool is_add_like =
-              bo->getOpcode() == llvm::Instruction::Add ||
-              (bo->getOpcode() == llvm::Instruction::Or && llvm::isa<llvm::PossiblyDisjointInst>(bo) &&
-               llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint());
-          if (is_add_like && !(bo->getOperand(0) == cur_i && bo->getOperand(1) == cur_i)) {
-            llvm::Value* other = (bo->getOperand(0) == cur_i) ? bo->getOperand(1) : bo->getOperand(0);
-            llvm::ConstantRange orng = ir::compute_value_range_native(other, dl, 8, nullptr, bo->getParent());
-            if (!orng.isEmptySet() && !orng.isFullSet()) {
-              if (orng.getBitWidth() != bw) orng = orng.sextOrTrunc(bw);
-              out_r = try_bounded_range(cur_r->add(orng));
-            }
-          } else if (bo->getOpcode() == llvm::Instruction::Sub && bo->getOperand(0) == cur_i &&
-                     bo->getOperand(1) != cur_i) {
-            llvm::ConstantRange orng =
-                ir::compute_value_range_native(bo->getOperand(1), dl, 8, nullptr, bo->getParent());
-            if (!orng.isEmptySet() && !orng.isFullSet()) {
-              if (orng.getBitWidth() != bw) orng = orng.sextOrTrunc(bw);
-              out_r = try_bounded_range(cur_r->sub(orng));
-            }
-          } else if (bo->getOpcode() == llvm::Instruction::And &&
-                     !(bo->getOperand(0) == cur_i && bo->getOperand(1) == cur_i) && bw <= 64) {
-            llvm::Value* other = (bo->getOperand(0) == cur_i) ? bo->getOperand(1) : bo->getOperand(0);
-            if (auto* mci = llvm::dyn_cast<llvm::ConstantInt>(other); mci && mci->getBitWidth() <= 64) {
-              const uint64_t all_ones = ir::low_mask_u64(bw);
-              const uint64_t m = mci->getZExtValue() & all_ones;
-              const uint64_t cleared = (~m) & all_ones;
-              if (cleared != 0 && cleared < max_align_mask && (cleared & (cleared + 1ULL)) == 0) {
-                const uint64_t lo = cur_r->getUnsignedMin().getZExtValue() & m;
-                const uint64_t hi = cur_r->getUnsignedMax().getZExtValue() & m;
-                if (lo <= hi && hi <= stk_size && hi < all_ones) {
-                  out_r = try_bounded_range(llvm::ConstantRange(llvm::APInt(bw, lo), llvm::APInt(bw, hi + 1ULL)));
+        if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+          IntRange out_r = std::nullopt;
+          if (cur_r.has_value() && bo->getType()->isIntegerTy() && try_bounded_range(*cur_r).has_value()) {
+            const unsigned bw = cur_r->getBitWidth();
+            const bool is_add_like =
+                bo->getOpcode() == llvm::Instruction::Add ||
+                (bo->getOpcode() == llvm::Instruction::Or && llvm::isa<llvm::PossiblyDisjointInst>(bo) &&
+                 llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint());
+            if (is_add_like && !(bo->getOperand(0) == cur_i && bo->getOperand(1) == cur_i)) {
+              llvm::Value* other = (bo->getOperand(0) == cur_i) ? bo->getOperand(1) : bo->getOperand(0);
+              llvm::ConstantRange orng = ir::compute_value_range_native(other, dl, 8, nullptr, bo->getParent());
+              if (!orng.isEmptySet() && !orng.isFullSet()) {
+                if (orng.getBitWidth() != bw) orng = orng.sextOrTrunc(bw);
+                out_r = try_bounded_range(cur_r->add(orng));
+              }
+            } else if (bo->getOpcode() == llvm::Instruction::Sub && bo->getOperand(0) == cur_i &&
+                       bo->getOperand(1) != cur_i) {
+              llvm::ConstantRange orng =
+                  ir::compute_value_range_native(bo->getOperand(1), dl, 8, nullptr, bo->getParent());
+              if (!orng.isEmptySet() && !orng.isFullSet()) {
+                if (orng.getBitWidth() != bw) orng = orng.sextOrTrunc(bw);
+                out_r = try_bounded_range(cur_r->sub(orng));
+              }
+            } else if (bo->getOpcode() == llvm::Instruction::And &&
+                       !(bo->getOperand(0) == cur_i && bo->getOperand(1) == cur_i) && bw <= 64) {
+              llvm::Value* other = (bo->getOperand(0) == cur_i) ? bo->getOperand(1) : bo->getOperand(0);
+              if (auto* mci = llvm::dyn_cast<llvm::ConstantInt>(other); mci && mci->getBitWidth() <= 64) {
+                const uint64_t all_ones = ir::low_mask_u64(bw);
+                const uint64_t m = mci->getZExtValue() & all_ones;
+                const uint64_t cleared = (~m) & all_ones;
+                if (cleared != 0 && cleared < max_align_mask && (cleared & (cleared + 1ULL)) == 0) {
+                  const uint64_t lo = cur_r->getUnsignedMin().getZExtValue() & m;
+                  const uint64_t hi = cur_r->getUnsignedMax().getZExtValue() & m;
+                  if (lo <= hi && hi <= stk_size && hi < all_ones) {
+                    out_r = try_bounded_range(llvm::ConstantRange(llvm::APInt(bw, lo), llvm::APInt(bw, hi + 1ULL)));
+                  }
                 }
               }
             }
           }
-        }
-        push_int(bo, out_r);
-      } else if (auto* ci = llvm::dyn_cast<llvm::CastInst>(inst)) {
-        auto opc = ci->getOpcode();
-        if (opc == llvm::Instruction::ZExt) {
-          IntRange out_r = std::nullopt;
-          if (cur_r.has_value() && ci->getSrcTy()->isIntegerTy() && ci->getDestTy()->isIntegerTy() &&
-              try_bounded_range(*cur_r).has_value()) {
-            const unsigned src_bw = ci->getSrcTy()->getIntegerBitWidth();
-            const unsigned dst_bw = ci->getDestTy()->getIntegerBitWidth();
-            if (cur_r->getBitWidth() == src_bw && src_bw == ptr_bits && dst_bw <= 64) {
-              out_r = try_bounded_range(cur_r->zeroExtend(dst_bw));
+          push_int(bo, out_r);
+        } else if (auto* ci = llvm::dyn_cast<llvm::CastInst>(inst)) {
+          auto opc = ci->getOpcode();
+          if (opc == llvm::Instruction::ZExt) {
+            IntRange out_r = std::nullopt;
+            if (cur_r.has_value() && ci->getSrcTy()->isIntegerTy() && ci->getDestTy()->isIntegerTy() &&
+                try_bounded_range(*cur_r).has_value()) {
+              const unsigned src_bw = ci->getSrcTy()->getIntegerBitWidth();
+              const unsigned dst_bw = ci->getDestTy()->getIntegerBitWidth();
+              if (cur_r->getBitWidth() == src_bw && src_bw == ptr_bits && dst_bw <= 64) {
+                out_r = try_bounded_range(cur_r->zeroExtend(dst_bw));
+                if (out_r.has_value() && dst_bw > src_bw) has_zext_widening = true;
+              }
             }
-          }
-          push_int(ci, out_r);
-        } else if (opc == llvm::Instruction::Trunc) {
-          IntRange out_r = std::nullopt;
-          if (cur_r.has_value() && ci->getSrcTy()->isIntegerTy() && ci->getDestTy()->isIntegerTy() &&
-              try_bounded_range(*cur_r).has_value()) {
-            const unsigned dst_bw = ci->getDestTy()->getIntegerBitWidth();
-            if (dst_bw == ptr_bits && cur_r->getBitWidth() > dst_bw) {
-              out_r = try_bounded_range(cur_r->truncate(dst_bw));
+            push_int(ci, out_r);
+          } else if (opc == llvm::Instruction::Trunc) {
+            IntRange out_r = std::nullopt;
+            if (cur_r.has_value() && ci->getSrcTy()->isIntegerTy() && ci->getDestTy()->isIntegerTy() &&
+                try_bounded_range(*cur_r).has_value()) {
+              const unsigned dst_bw = ci->getDestTy()->getIntegerBitWidth();
+              if (dst_bw == ptr_bits && cur_r->getBitWidth() > dst_bw) {
+                out_r = try_bounded_range(cur_r->truncate(dst_bw));
+              }
             }
-          }
-          push_int(ci, out_r);
-        } else if (opc == llvm::Instruction::SExt || opc == llvm::Instruction::BitCast) {
-          push_int(ci, std::nullopt);
-        } else if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ci)) {
-          bool direct_mem_only = true;
-          uint64_t max_access_bytes = 0;
-          llvm::SmallVector<std::pair<llvm::LoadInst*, uint64_t>, 4> local_itp_loads;
-          for (const llvm::User* pu : itp->users()) {
-            llvm::Type* access_ty = nullptr;
-            if (const auto* li = llvm::dyn_cast<llvm::LoadInst>(pu); li && li->getPointerOperand() == itp) {
-              access_ty = li->getType();
-            } else if (const auto* si = llvm::dyn_cast<llvm::StoreInst>(pu);
-                       si && si->getPointerOperand() == itp && si->getValueOperand() != itp) {
-              access_ty = si->getValueOperand()->getType();
+            push_int(ci, out_r);
+          } else if (opc == llvm::Instruction::SExt || opc == llvm::Instruction::BitCast) {
+            push_int(ci, std::nullopt);
+          } else if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ci)) {
+            bool direct_mem_only = true;
+            uint64_t max_access_bytes = 0;
+            llvm::SmallVector<std::pair<llvm::LoadInst*, uint64_t>, 4> local_itp_loads;
+            for (const llvm::User* pu : itp->users()) {
+              llvm::Type* access_ty = nullptr;
+              if (const auto* li = llvm::dyn_cast<llvm::LoadInst>(pu); li && li->getPointerOperand() == itp) {
+                access_ty = li->getType();
+              } else if (const auto* si = llvm::dyn_cast<llvm::StoreInst>(pu);
+                         si && si->getPointerOperand() == itp && si->getValueOperand() != itp) {
+                access_ty = si->getValueOperand()->getType();
+              } else {
+                direct_mem_only = false;
+                break;
+              }
+              const llvm::TypeSize tsz = dl.getTypeStoreSize(access_ty);
+              if (tsz.isScalable() || tsz.getFixedValue() == 0) {
+                direct_mem_only = false;
+                break;
+              }
+              const uint64_t abytes = tsz.getFixedValue();
+              max_access_bytes = std::max<uint64_t>(max_access_bytes, abytes);
+              if (auto* li = llvm::dyn_cast<llvm::LoadInst>(const_cast<llvm::User*>(pu))) {
+                local_itp_loads.emplace_back(li, abytes);
+              }
+            }
+            if (!direct_mem_only || !cur_r.has_value() || !try_bounded_range(*cur_r).has_value() ||
+                max_access_bytes > stk_size || cur_r->getUnsignedMax().getZExtValue() > stk_size - max_access_bytes) {
+              record_escape(std::nullopt, itp);
             } else {
-              direct_mem_only = false;
-              break;
+              has_real_escape = true;
+              const uint64_t rmin = cur_r->getUnsignedMin().getZExtValue();
+              const uint64_t rmax = cur_r->getUnsignedMax().getZExtValue();
+              esc_lo = std::min<uint64_t>(esc_lo, rmin);
+              esc_hi = std::max<uint64_t>(esc_hi, rmax + max_access_bytes);
+              for (const auto& [li, abytes] : local_itp_loads) {
+                itp_reads.push_back(ItpReadInfo{li, rmin, rmax + abytes});
+                itp_read_set.insert(li);
+              }
+              if (!local_itp_loads.empty()) {
+                bounded_itp_load_ptrs.emplace_back(itp, cur_i);
+              }
             }
-            const llvm::TypeSize tsz = dl.getTypeStoreSize(access_ty);
-            if (tsz.isScalable() || tsz.getFixedValue() == 0) {
-              direct_mem_only = false;
-              break;
-            }
-            const uint64_t abytes = tsz.getFixedValue();
-            max_access_bytes = std::max<uint64_t>(max_access_bytes, abytes);
-            if (auto* li = llvm::dyn_cast<llvm::LoadInst>(const_cast<llvm::User*>(pu))) {
-              local_itp_loads.emplace_back(li, abytes);
-            }
-          }
-          if (!direct_mem_only || !cur_r.has_value() || !try_bounded_range(*cur_r).has_value() ||
-              max_access_bytes > stk_size || cur_r->getUnsignedMax().getZExtValue() > stk_size - max_access_bytes) {
-            record_escape(std::nullopt, itp);
           } else {
-            has_real_escape = true;
-            const uint64_t rmin = cur_r->getUnsignedMin().getZExtValue();
-            const uint64_t rmax = cur_r->getUnsignedMax().getZExtValue();
-            esc_lo = std::min<uint64_t>(esc_lo, rmin);
-            esc_hi = std::max<uint64_t>(esc_hi, rmax + max_access_bytes);
-            for (const auto& [li, abytes] : local_itp_loads) {
-              itp_reads.push_back(ItpReadInfo{li, rmin, rmax + abytes});
-              itp_read_set.insert(li);
-            }
+            record_escape(std::nullopt, ci);
           }
-        } else {
-          record_escape(cur_r, ci);
-        }
-      } else if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(inst)) {
-        push_int(fr, cur_r);
-      } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(inst)) {
-        if (sel->getTrueValue() == cur_i || sel->getFalseValue() == cur_i) {
-          push_int(sel, cur_r);
-        } else {
-          push_int(sel, std::nullopt);
-        }
-      } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
-        push_int(phi, cur_r);
-      } else if (llvm::isa<llvm::ICmpInst>(inst)) {
-        continue;
-      } else if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(inst);
-                 ii && ii->doesNotAccessMemory() && !ii->getType()->isVoidTy()) {
-        push_int(ii, std::nullopt);
-      } else if (llvm::isa<llvm::ExtractValueInst>(inst)) {
-        push_int(inst, std::nullopt);
-      } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(inst)) {
-        if (si->getValueOperand() == cur_i) {
-          if (auto sit = const_store_idx_map.find(si); sit != const_store_idx_map.end()) {
-            if (si->isVolatile() || si->isAtomic()) {
-              record_escape(std::nullopt, si);
+        } else if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(inst)) {
+          push_int(fr, cur_r);
+        } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+          if (sel->getTrueValue() == cur_i || sel->getFalseValue() == cur_i) {
+            push_int(sel, cur_r);
+          } else {
+            push_int(sel, std::nullopt);
+          }
+        } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+          push_int(phi, cur_r);
+        } else if (llvm::isa<llvm::ICmpInst>(inst)) {
+          push_int(inst, std::nullopt);
+        } else if (llvm::isa<llvm::SwitchInst>(inst)) {
+          record_escape(std::nullopt, inst);
+        } else if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(inst);
+                   ii && ii->doesNotAccessMemory() && !ii->getType()->isVoidTy()) {
+          push_int(ii, std::nullopt);
+        } else if (llvm::isa<llvm::ExtractValueInst>(inst)) {
+          push_int(inst, std::nullopt);
+        } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+          if (si->getValueOperand() == cur_i) {
+            if (auto sit = const_store_idx_map.find(si); sit != const_store_idx_map.end()) {
+              if (si->isVolatile() || si->isAtomic()) {
+                record_escape(std::nullopt, si);
+                continue;
+              }
+              const MemAccess& ma = mem_accesses[sit->second];
+              auto ss_it = self_store_map.find(si);
+              if (ss_it == self_store_map.end()) {
+                self_store_map[si] = self_stores.size();
+                self_stores.push_back(SelfStore{si, ma.lo, ma.hi, cur_r});
+              } else {
+                IntRange& vr = self_stores[ss_it->second].val_range;
+                if (vr.has_value() && cur_r.has_value() && vr->getBitWidth() == cur_r->getBitWidth()) {
+                  vr = try_bounded_range(vr->unionWith(*cur_r));
+                } else {
+                  vr = std::nullopt;
+                }
+              }
+              for (size_t idx : mem_transfer_read_indices) {
+                const MemAccess& cand = mem_accesses[idx];
+                if ((!cand.is_const || (cand.lo < ma.hi && cand.hi > ma.lo)) &&
+                    cfg_reach.can_reach_inst(si, cand.inst)) {
+                  record_escape(std::nullopt, cand.inst);
+                }
+              }
+              bool slot_exact_only =
+                  cur_r.has_value() && try_bounded_range(*cur_r).has_value() && (ma.hi - ma.lo == ptr_bytes) &&
+                  si->getValueOperand()->getType()->isIntegerTy(ptr_bits) && cur_r->getBitWidth() == ptr_bits;
+              if (slot_exact_only) {
+                for (const MemAccess& w : mem_accesses) {
+                  if (w.kind == MemAccess::Kind::Load || w.kind == MemAccess::Kind::MemTransferRead) continue;
+                  if (w.lo >= w.hi) continue;
+                  const bool overlaps = !w.is_const || (w.lo < ma.hi && w.hi > ma.lo);
+                  if (!overlaps) continue;
+                  if (w.kind != MemAccess::Kind::Store || !w.is_const || w.lo != ma.lo || w.hi != ma.hi) {
+                    slot_exact_only = false;
+                    break;
+                  }
+                  auto* wst = llvm::cast<llvm::StoreInst>(w.inst);
+                  if (wst->isVolatile() || wst->isAtomic() ||
+                      !wst->getValueOperand()->getType()->isIntegerTy(ptr_bits)) {
+                    slot_exact_only = false;
+                    break;
+                  }
+                }
+              }
+              for (size_t idx : load_indices) {
+                const MemAccess& cand = mem_accesses[idx];
+                if ((!cand.is_const || (cand.lo < ma.hi && cand.hi > ma.lo)) &&
+                    cfg_reach.can_reach_inst(si, cand.inst)) {
+                  auto* cld = llvm::cast<llvm::LoadInst>(cand.inst);
+                  if (cld->isVolatile() || cld->isAtomic()) {
+                    record_escape(std::nullopt, cld);
+                    continue;
+                  }
+                  const bool exact_load = slot_exact_only && cand.is_const && cand.lo == ma.lo && cand.hi == ma.hi &&
+                                          cld->getType()->isIntegerTy(ptr_bits);
+                  if (exact_load) {
+                    push_int(cand.inst, cur_r);
+                    tracked_self_reloads.push_back(TrackedSelfReload{si, cand.inst, ma.lo, ma.hi});
+                  } else {
+                    push_int(cand.inst, std::nullopt);
+                  }
+                }
+              }
               continue;
             }
-            const MemAccess& ma = mem_accesses[sit->second];
-            auto ss_it = self_store_map.find(si);
-            if (ss_it == self_store_map.end()) {
-              self_store_map[si] = self_stores.size();
-              self_stores.push_back(SelfStore{si, ma.lo, ma.hi, cur_r});
-            } else {
-              IntRange& vr = self_stores[ss_it->second].val_range;
-              if (vr.has_value() && cur_r.has_value() && vr->getBitWidth() == cur_r->getBitWidth()) {
-                vr = try_bounded_range(vr->unionWith(*cur_r));
-              } else {
-                vr = std::nullopt;
-              }
-            }
-            for (size_t idx : mem_transfer_read_indices) {
-              const MemAccess& cand = mem_accesses[idx];
-              if ((!cand.is_const || (cand.lo < ma.hi && cand.hi > ma.lo)) && cfg_reach.can_reach_inst(si, cand.inst)) {
-                record_escape(std::nullopt, cand.inst);
-              }
-            }
-            bool slot_exact_only =
-                cur_r.has_value() && try_bounded_range(*cur_r).has_value() && (ma.hi - ma.lo == ptr_bytes) &&
-                si->getValueOperand()->getType()->isIntegerTy(ptr_bits) && cur_r->getBitWidth() == ptr_bits;
-            if (slot_exact_only) {
-              for (const MemAccess& w : mem_accesses) {
-                if (w.kind == MemAccess::Kind::Load || w.kind == MemAccess::Kind::MemTransferRead) continue;
-                if (w.lo >= w.hi) continue;
-                const bool overlaps = !w.is_const || (w.lo < ma.hi && w.hi > ma.lo);
-                if (!overlaps) continue;
-                if (w.kind != MemAccess::Kind::Store || !w.is_const || w.lo != ma.lo || w.hi != ma.hi) {
-                  slot_exact_only = false;
-                  break;
-                }
-                auto* wst = llvm::cast<llvm::StoreInst>(w.inst);
-                if (wst->isVolatile() || wst->isAtomic() || !wst->getValueOperand()->getType()->isIntegerTy(ptr_bits)) {
-                  slot_exact_only = false;
-                  break;
-                }
-              }
-            }
-            for (size_t idx : load_indices) {
-              const MemAccess& cand = mem_accesses[idx];
-              if ((!cand.is_const || (cand.lo < ma.hi && cand.hi > ma.lo)) && cfg_reach.can_reach_inst(si, cand.inst)) {
-                auto* cld = llvm::cast<llvm::LoadInst>(cand.inst);
-                if (cld->isVolatile() || cld->isAtomic()) {
-                  record_escape(std::nullopt, cld);
-                  continue;
-                }
-                const bool exact_load = slot_exact_only && cand.is_const && cand.lo == ma.lo && cand.hi == ma.hi &&
-                                        cld->getType()->isIntegerTy(ptr_bits);
-                if (exact_load) {
-                  push_int(cand.inst, cur_r);
-                  tracked_self_reloads.push_back(TrackedSelfReload{si, cand.inst, ma.lo, ma.hi});
-                } else {
-                  push_int(cand.inst, std::nullopt);
-                }
-              }
-            }
-            continue;
+          }
+          if (si->getValueOperand() == cur_i &&
+              (tracked_stk_mem_insts.contains(si) || llvm::isa<llvm::IntToPtrInst>(si->getPointerOperand()))) {
+            record_escape(std::nullopt, si);
+          } else {
+            record_escape(cur_r, si);
+          }
+        } else {
+          record_escape(cur_r, inst);
+        }
+      }
+    }
+    // Propagate SelfStore taint through overlapping IntToPtrInst loads so reloading a stored
+    // stack address via `inttoptr` cannot bypass downstream escape/ICmp/sub checks.
+    if (!has_unbounded_escape && !self_stores.empty() && !itp_reads.empty()) {
+      for (const ItpReadInfo& ir : itp_reads) {
+        if (itp_reloaded_pushed.contains(ir.ld)) continue;
+        for (const SelfStore& ss : self_stores) {
+          if (ss.slot_lo < ir.hi && ss.slot_hi > ir.lo && cfg_reach.can_reach_inst(ss.si, ir.ld)) {
+            itp_reloaded_pushed.insert(ir.ld);
+            push_int(ir.ld, std::nullopt);
+            break;
           }
         }
-        record_escape(cur_r, si);
-      } else {
-        record_escape(cur_r, inst);
       }
+    }
+  } while (!int_work.empty());
+
+  // Fail closed when any IntToPtrInst load consumes a Select/PHI/SelfStore value that may hold an
+  // untracked non-stack integer on some path (preserving non-IntToPtr mixed Select/SelfStore escapes).
+  if (!has_unbounded_escape && !bounded_itp_load_ptrs.empty()) {
+    llvm::DominatorTree DT(fn);
+    llvm::DenseSet<const llvm::Value*> may_be_non_stk;
+    std::vector<const llvm::Value*> mix_work;
+    auto mark_mixed = [&](const llvm::Value* v) {
+      if (v && may_be_non_stk.insert(v).second) mix_work.push_back(v);
+    };
+    for (const auto& [v, _] : int_seen) {
+      if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+        if (!int_seen.count(sel->getTrueValue()) || !int_seen.count(sel->getFalseValue())) mark_mixed(v);
+      } else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
+        for (const llvm::Use& inc : phi->incoming_values()) {
+          if (!int_seen.count(inc.get())) {
+            mark_mixed(v);
+            break;
+          }
+        }
+      }
+    }
+    for (const TrackedSelfReload& tsr : tracked_self_reloads) {
+      bool mixed = !DT.dominates(tsr.si, tsr.ld);
+      if (!mixed) {
+        for (const MemAccess& w : mem_accesses) {
+          if (w.kind != MemAccess::Kind::Store || w.lo >= w.hi) continue;
+          if (w.is_const && (w.hi <= tsr.slot_lo || w.lo >= tsr.slot_hi)) continue;
+          auto* wst = llvm::cast<llvm::StoreInst>(w.inst);
+          if (!int_seen.count(wst->getValueOperand())) {
+            mixed = true;
+            break;
+          }
+        }
+      }
+      if (mixed) mark_mixed(tsr.ld);
+    }
+    while (!mix_work.empty()) {
+      const llvm::Value* cur = mix_work.back();
+      mix_work.pop_back();
+      for (const llvm::User* usr : cur->users()) {
+        if (int_seen.count(usr) && !llvm::isa<llvm::IntToPtrInst>(usr)) mark_mixed(usr);
+        if (const auto* si = llvm::dyn_cast<llvm::StoreInst>(usr); si && si->getValueOperand() == cur) {
+          for (const TrackedSelfReload& tsr : tracked_self_reloads) {
+            if (tsr.si == si) mark_mixed(tsr.ld);
+          }
+        }
+      }
+    }
+    for (const auto& [itp, src_val] : bounded_itp_load_ptrs) {
+      if (may_be_non_stk.contains(src_val)) record_escape(std::nullopt, itp);
     }
   }
 
@@ -1112,6 +1197,11 @@ StackCompactionResult compact_stack_frame_in_func(llvm::Function& fn, Arch arch,
   }
 
   if (!converged || esc_lo >= esc_hi) return result;
+  if (has_zext_widening) {
+    for (const PtiRootInfo& pr : pti_roots) {
+      if (pr.is_const && pr.const_off < esc_lo) return result;
+    }
+  }
 
   // Fail closed if any exact-slot SelfStore reload inside `[esc_lo, esc_hi)` may be clobbered
   // by an untracked memory-writing call, store, atomic, or mem-intrinsic reaching the reload.
@@ -1269,9 +1359,11 @@ StackCompactionResult compact_stack_frame_in_func(llvm::Function& fn, Arch arch,
     zi->eraseFromParent();
   }
 
+  llvm::Type* esc_idx_ty = dl.getIndexType(esc_ai->getType());
   auto retarget_mem_access = [&](const MemAccess& ma, llvm::AllocaInst* ai, uint64_t base_off) {
     llvm::IRBuilder<> mb(ma.inst);
-    llvm::Value* gep = mb.CreateInBoundsGEP(i8_ty, ai, llvm::ConstantInt::get(i64_ty, ma.lo - base_off));
+    llvm::Value* gep =
+        mb.CreateInBoundsGEP(i8_ty, ai, llvm::ConstantInt::get(dl.getIndexType(ai->getType()), ma.lo - base_off));
     unsigned ptr_op = 0;
     if (ma.kind == MemAccess::Kind::Load) {
       ptr_op = llvm::LoadInst::getPointerOperandIndex();
@@ -1297,7 +1389,7 @@ StackCompactionResult compact_stack_frame_in_func(llvm::Function& fn, Arch arch,
 
   for (const DynGepInfo& dg : root_dyn_geps) {
     llvm::IRBuilder<> gb(dg.gep);
-    llvm::Type* idx_ty = dl.getIndexType(esc_ai->getType());
+    llvm::Type* idx_ty = esc_idx_ty;
     llvm::Value* idx = dg.dyn_idx;
     if (idx->getType()->getIntegerBitWidth() < idx_ty->getIntegerBitWidth()) {
       idx = gb.CreateSExt(idx, idx_ty);
@@ -1323,7 +1415,7 @@ StackCompactionResult compact_stack_frame_in_func(llvm::Function& fn, Arch arch,
     for (unsigned arm = 0; arm < 2; ++arm) {
       if (sinfo.arms[arm].is_const) {
         llvm::Value* gep =
-            sb.CreateInBoundsGEP(i8_ty, esc_ai, llvm::ConstantInt::get(i64_ty, sinfo.arms[arm].const_off - esc_lo));
+            sb.CreateInBoundsGEP(i8_ty, esc_ai, llvm::ConstantInt::get(esc_idx_ty, sinfo.arms[arm].const_off - esc_lo));
         sinfo.sel->setOperand(arm + 1, gep);
       }
     }
@@ -1332,7 +1424,7 @@ StackCompactionResult compact_stack_frame_in_func(llvm::Function& fn, Arch arch,
   for (const DirectPtrEscape& dpe : direct_ptr_escapes) {
     if (!dpe.is_const) continue;
     llvm::IRBuilder<> cb(dpe.ci);
-    llvm::Value* gep = cb.CreateInBoundsGEP(i8_ty, esc_ai, llvm::ConstantInt::get(i64_ty, dpe.const_off - esc_lo));
+    llvm::Value* gep = cb.CreateInBoundsGEP(i8_ty, esc_ai, llvm::ConstantInt::get(esc_idx_ty, dpe.const_off - esc_lo));
     dpe.ci->setOperand(dpe.op_idx, gep);
   }
 

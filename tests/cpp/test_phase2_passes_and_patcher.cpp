@@ -17945,6 +17945,300 @@ entry:
   }
 }
 
+TEST(Phase2PassesTest, CompactStackFramePtrToIntSoundness) {
+  auto expect_refuses = [](const std::string& label, const std::string& ir, karyo::Arch arch, karyo::VA entry_va) {
+    SCOPED_TRACE(label);
+    auto lm = karyo::LiftedModule::from_ir(ir, arch, entry_va);
+    ASSERT_NE(lm, nullptr);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_EQ(lm->compact_stack_frame(), 0u) << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("%karyo_cstack = alloca [128 x i8]"), std::string::npos) << out;
+    EXPECT_EQ(out.find("karyo_cstack_frame"), std::string::npos) << out;
+  };
+
+  // 1a. Disjoint-alloca range check (x86-64): shifting ptrtoint(%stk) by -80 breaks range check.
+  expect_refuses("x64_disjoint_alloca_range", R"(
+declare i64 @ext_sink(ptr)
+
+define i1 @disjoint_range_x64() {
+entry:
+  %karyo_cstack = alloca [128 x i8], align 16
+  %other = alloca [16 x i8], align 16
+  %gep80 = getelementptr inbounds i8, ptr %karyo_cstack, i64 80
+  %u = call i64 @ext_sink(ptr %gep80)
+  %p = ptrtoint ptr %karyo_cstack to i64
+  %o = ptrtoint ptr %other to i64
+  %diff = sub i64 %o, %p
+  %in_range = icmp ult i64 %diff, 128
+  ret i1 %in_range
+}
+)",
+                 karyo::Arch::X86_64, 0x140001000ULL);
+
+  // 1b. Disjoint-alloca range check (x86 32-bit).
+  expect_refuses("x86_disjoint_alloca_range", R"(
+declare i32 @ext_sink(ptr)
+
+define i1 @disjoint_range_x86() {
+entry:
+  %karyo_cstack = alloca [128 x i8], align 16
+  %other = alloca [16 x i8], align 16
+  %gep80 = getelementptr inbounds i8, ptr %karyo_cstack, i32 80
+  %u = call i32 @ext_sink(ptr %gep80)
+  %p = ptrtoint ptr %karyo_cstack to i32
+  %o = ptrtoint ptr %other to i32
+  %diff = sub i32 %o, %p
+  %in_range = icmp ult i32 %diff, 128
+  ret i1 %in_range
+}
+)",
+                 karyo::Arch::X86, 0x401000ULL);
+
+  // 2a. Integer null check on ptrtoint(%stk) (x86-64).
+  expect_refuses("x64_pti_eq_zero", R"(
+declare i64 @ext_sink(ptr)
+
+define i1 @pti_eq_zero_x64() {
+entry:
+  %karyo_cstack = alloca [128 x i8], align 16
+  %gep80 = getelementptr inbounds i8, ptr %karyo_cstack, i64 80
+  %u = call i64 @ext_sink(ptr %gep80)
+  %p = ptrtoint ptr %karyo_cstack to i64
+  %is_null = icmp eq i64 %p, 0
+  ret i1 %is_null
+}
+)",
+                 karyo::Arch::X86_64, 0x140001000ULL);
+
+  // 2b. Integer null check on ptrtoint(%stk) (x86 32-bit).
+  expect_refuses("x86_pti_eq_zero", R"(
+declare i32 @ext_sink(ptr)
+
+define i1 @pti_eq_zero_x86() {
+entry:
+  %karyo_cstack = alloca [128 x i8], align 16
+  %gep80 = getelementptr inbounds i8, ptr %karyo_cstack, i32 80
+  %u = call i32 @ext_sink(ptr %gep80)
+  %p = ptrtoint ptr %karyo_cstack to i32
+  %is_null = icmp eq i32 %p, 0
+  ret i1 %is_null
+}
+)",
+                 karyo::Arch::X86, 0x401000ULL);
+
+  // 2c. Unsigned-wrap ordering check: icmp ult ptrtoint(%stk), ptrtoint(%gep80).
+  expect_refuses("x64_pti_ult_gep80", R"(
+declare i64 @ext_sink(ptr)
+
+define i1 @pti_ult_gep80() {
+entry:
+  %karyo_cstack = alloca [128 x i8], align 16
+  %gep80 = getelementptr inbounds i8, ptr %karyo_cstack, i64 80
+  %u = call i64 @ext_sink(ptr %gep80)
+  %p = ptrtoint ptr %karyo_cstack to i64
+  %q = ptrtoint ptr %gep80 to i64
+  %lt = icmp ult i64 %p, %q
+  ret i1 %lt
+}
+)",
+                 karyo::Arch::X86_64, 0x140001000ULL);
+
+  // 3a. Alignment bit test: (ptrtoint(%stk) & 31) == 0.
+  expect_refuses("x64_pti_and_31", R"(
+declare i64 @ext_sink(ptr)
+
+define i1 @pti_align32() {
+entry:
+  %karyo_cstack = alloca [128 x i8], align 16
+  %gep80 = getelementptr inbounds i8, ptr %karyo_cstack, i64 80
+  %u = call i64 @ext_sink(ptr %gep80)
+  %p = ptrtoint ptr %karyo_cstack to i64
+  %m = and i64 %p, 31
+  %aligned = icmp eq i64 %m, 0
+  ret i1 %aligned
+}
+)",
+                 karyo::Arch::X86_64, 0x140001000ULL);
+
+  // 3b. Page/hash bit test: (ptrtoint(%stk) >> 12) == 0.
+  expect_refuses("x64_pti_lshr_12", R"(
+declare i64 @ext_sink(ptr)
+
+define i1 @pti_lshr12() {
+entry:
+  %karyo_cstack = alloca [128 x i8], align 16
+  %gep80 = getelementptr inbounds i8, ptr %karyo_cstack, i64 80
+  %u = call i64 @ext_sink(ptr %gep80)
+  %p = ptrtoint ptr %karyo_cstack to i64
+  %s = lshr i64 %p, 12
+  %z = icmp eq i64 %s, 0
+  ret i1 %z
+}
+)",
+                 karyo::Arch::X86_64, 0x140001000ULL);
+
+  // 4. Switch on ptrtoint(%stk) and floating-point cast observing address bits must fail closed.
+  expect_refuses("x64_pti_switch", R"(
+declare i64 @ext_sink(ptr)
+
+define i64 @pti_switch() {
+entry:
+  %karyo_cstack = alloca [128 x i8], align 16
+  %gep80 = getelementptr inbounds i8, ptr %karyo_cstack, i64 80
+  %u = call i64 @ext_sink(ptr %gep80)
+  %p = ptrtoint ptr %karyo_cstack to i64
+  switch i64 %p, label %nonzero [
+    i64 0, label %zero
+  ]
+zero:
+  ret i64 1
+nonzero:
+  ret i64 0
+}
+)",
+                 karyo::Arch::X86_64, 0x140001000ULL);
+
+  expect_refuses("x64_pti_uitofp", R"(
+declare i64 @ext_sink(ptr)
+
+define double @pti_uitofp() {
+entry:
+  %karyo_cstack = alloca [128 x i8], align 16
+  %gep80 = getelementptr inbounds i8, ptr %karyo_cstack, i64 80
+  %u = call i64 @ext_sink(ptr %gep80)
+  %p = ptrtoint ptr %karyo_cstack to i64
+  %f = uitofp i64 %p to double
+  ret double %f
+}
+)",
+                 karyo::Arch::X86_64, 0x140001000ULL);
+
+  // 5. Select mixing a tracked stack integer with an untracked integer fed to inttoptr load.
+  expect_refuses("x64_mixed_select_inttoptr", R"(
+define i64 @mixed_sel(i1 %c, i64 %ext) {
+entry:
+  %karyo_cstack = alloca [128 x i8], align 16
+  %p = ptrtoint ptr %karyo_cstack to i64
+  %s = select i1 %c, i64 %p, i64 %ext
+  %a = add i64 %s, 80
+  %itp = inttoptr i64 %a to ptr
+  %v = load i64, ptr %itp, align 8
+  ret i64 %v
+}
+)",
+                 karyo::Arch::X86_64, 0x140001000ULL);
+
+  // 5b. SelfStore reloaded via IntToPtrInst must propagate taint and fail closed.
+  expect_refuses("x64_selfstore_itp_reload", R"(
+define i64 @selfstore_itp_reload_miscompile() {
+entry:
+  %karyo_cstack = alloca [128 x i8], align 16
+  %priv = getelementptr inbounds i8, ptr %karyo_cstack, i64 16
+  store i64 42, ptr %priv, align 8
+  %gep80 = getelementptr inbounds i8, ptr %karyo_cstack, i64 80
+  %p = ptrtoint ptr %karyo_cstack to i64
+  %a = add i64 %p, 80
+  store i64 %a, ptr %gep80, align 8
+  %itp = inttoptr i64 %a to ptr
+  %v = load i64, ptr %itp, align 8
+  %back = sub i64 %v, 64
+  %itp2 = inttoptr i64 %back to ptr
+  %res = load i64, ptr %itp2, align 8
+  ret i64 %res
+}
+)",
+                 karyo::Arch::X86_64, 0x140001000ULL);
+
+  // 5c. Mixed tracked/untracked SelfStore slot reloaded into IntToPtrInst load must fail closed.
+  expect_refuses("x64_mixed_selfstore_itp_load", R"(
+define i64 @mixed_selfstore_slot(i1 %c, i64 %ext) {
+entry:
+  %karyo_cstack = alloca [128 x i8], align 16
+  %slot = getelementptr inbounds i8, ptr %karyo_cstack, i64 32
+  %p = ptrtoint ptr %karyo_cstack to i64
+  br i1 %c, label %t, label %f
+t:
+  store i64 %p, ptr %slot, align 8
+  br label %m
+f:
+  store i64 %ext, ptr %slot, align 8
+  br label %m
+m:
+  %s = load i64, ptr %slot, align 8
+  %a = add i64 %s, 80
+  %itp = inttoptr i64 %a to ptr
+  %v = load i64, ptr %itp, align 8
+  ret i64 %v
+}
+)",
+                 karyo::Arch::X86_64, 0x140001000ULL);
+
+  // 5d. x86-32 zext of ptrtoint(%stk) with negative delta (pr.const_off < esc_lo) must fail closed.
+  expect_refuses("x86_zext_neg_delta", R"(
+define i64 @zext_neg_delta_x86() {
+entry:
+  %karyo_cstack = alloca [128 x i8], align 16
+  %p = ptrtoint ptr %karyo_cstack to i32
+  %z = zext i32 %p to i64
+  %a = add i64 %z, 80
+  ret i64 %a
+}
+)",
+                 karyo::Arch::X86, 0x401000ULL);
+
+  // 5e. Storing a tracked stack integer via IntToPtrInst (or dynamic stack GEP) must fail closed.
+  expect_refuses("x64_itp_store_of_stack_ptr", R"(
+define i64 @itp_store_of_stack_ptr() {
+entry:
+  %karyo_cstack = alloca [128 x i8], align 16
+  %priv = getelementptr inbounds i8, ptr %karyo_cstack, i64 16
+  store i64 42, ptr %priv, align 8
+  %gep80 = getelementptr inbounds i8, ptr %karyo_cstack, i64 80
+  %p = ptrtoint ptr %karyo_cstack to i64
+  %a = add i64 %p, 80
+  %itp = inttoptr i64 %a to ptr
+  store i64 %a, ptr %itp, align 8
+  %v = load i64, ptr %gep80, align 8
+  %back = sub i64 %v, 64
+  %itp2 = inttoptr i64 %back to ptr
+  %res = load i64, ptr %itp2, align 8
+  ret i64 %res
+}
+)",
+                 karyo::Arch::X86_64, 0x140001000ULL);
+
+  // 6. Positive x86 32-bit compaction uses DataLayout index type (i32) for rewritten GEPs.
+  {
+    const std::string ir = R"(
+declare i32 @ext_sink(ptr)
+
+define i32 @compact_x86_idx_ty(i32 %a, i32 %b) {
+entry:
+  %karyo_cstack = alloca [128 x i8], align 16
+  %priv = getelementptr inbounds i8, ptr %karyo_cstack, i32 16
+  store i32 %a, ptr %priv, align 4
+  %esc = getelementptr inbounds i8, ptr %karyo_cstack, i32 80
+  store i32 %b, ptr %esc, align 4
+  %r = call i32 @ext_sink(ptr %esc)
+  %pv = load i32, ptr %priv, align 4
+  %sum = add i32 %r, %pv
+  ret i32 %sum
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86, 0x401000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(lm->compact_stack_frame(), 1u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("%karyo_cstack_frame = alloca ["), std::string::npos) << out;
+    EXPECT_EQ(out.find("getelementptr inbounds i8, ptr %karyo_cstack_frame, i64"), std::string::npos) << out;
+    EXPECT_EQ(out.find("getelementptr inbounds i8, ptr %karyo_cstack_priv, i64"), std::string::npos) << out;
+  }
+}
+
 TEST(Phase2PassesTest, ReplaceSymbolAddrIatArityAndCCNormalization) {
   // (a) Win64 `__karyo_iat_ZwClose` (1 arg) trims 4-arg indirect call, preserves `!karyo.va`,
   //     erases dead `inttoptr`, and declares exact 1-arg `dso_local` function.
