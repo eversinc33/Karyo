@@ -169,6 +169,8 @@ add_library(karyo_passes STATIC
   src/passes/opaque_predicate_pass.cpp
   src/passes/branch_comparison_pass.cpp
   src/passes/cfg_rewrite.cpp
+  src/passes/region_slice.cpp
+  src/passes/loop_invariants.cpp
   src/ir_verbs.cpp
   src/cobra_mba.cpp
 )
@@ -337,6 +339,7 @@ if(KARYO_BUILD_TESTS)
     tests/cpp/test_ir_diag_memory.cpp
     tests/cpp/test_ir_diag_loads.cpp
     tests/cpp/test_project_discovery.cpp
+    tests/cpp/test_region_slice_and_loop_invariants.cpp
   )
   add_dependencies(karyo_tests karyo_test_pass_plugin)
   target_compile_definitions(karyo_tests PRIVATE

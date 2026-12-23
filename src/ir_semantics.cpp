@@ -2113,4 +2113,17 @@ bool must_derive_from_alloca(const llvm::Value* val, const llvm::AllocaInst* bas
   return analyze_alloca_provenance(val, base_alloca, base_int, dl, opts).derived;
 }
 
+std::optional<std::pair<VA, VA>> read_image_bounds(const llvm::Module& mod) {
+  const auto* nmd = mod.getNamedMetadata(intrinsics::kMdImageBounds);
+  if (!nmd || nmd->getNumOperands() == 0) return std::nullopt;
+  const auto* node = nmd->getOperand(0);
+  if (!node || node->getNumOperands() < 2) return std::nullopt;
+  const auto* c0 = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(node->getOperand(0));
+  const auto* c1 = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(node->getOperand(1));
+  if (c0 && c1 && c1->getZExtValue() > c0->getZExtValue()) {
+    return std::make_pair(c0->getZExtValue(), c1->getZExtValue());
+  }
+  return std::nullopt;
+}
+
 }  // namespace karyo::ir

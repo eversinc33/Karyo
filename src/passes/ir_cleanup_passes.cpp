@@ -209,16 +209,6 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
 
   if (targets.empty()) return 0;
 
-  constexpr std::array<llvm::Attribute::AttrKind, 11> kAbiParamAttrs = {
-      llvm::Attribute::ByVal, llvm::Attribute::ByRef,     llvm::Attribute::StructRet,  llvm::Attribute::InReg,
-      llvm::Attribute::SExt,  llvm::Attribute::ZExt,      llvm::Attribute::InAlloca,   llvm::Attribute::Preallocated,
-      llvm::Attribute::Nest,  llvm::Attribute::SwiftSelf, llvm::Attribute::SwiftError,
-  };
-  constexpr std::array<llvm::Attribute::AttrKind, 3> kAbiRetAttrs = {
-      llvm::Attribute::SExt,
-      llvm::Attribute::ZExt,
-      llvm::Attribute::InReg,
-  };
   auto abi_attrs_match = [](const llvm::AttributeSet& a, const llvm::AttributeSet& b, auto kinds) -> bool {
     for (llvm::Attribute::AttrKind k : kinds) {
       if (a.hasAttribute(k) != b.hasAttribute(k)) return false;
@@ -260,7 +250,7 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
       if (callee_fn->getCallingConv() != ci->getCallingConv()) continue;
       llvm::FunctionType* decl_fty = callee_fn->getFunctionType();
       if (decl_fty->getReturnType() != call_fty->getReturnType()) continue;
-      if (!abi_attrs_match(callee_fn->getAttributes().getRetAttrs(), orig_attrs.getRetAttrs(), kAbiRetAttrs)) {
+      if (!abi_attrs_match(callee_fn->getAttributes().getRetAttrs(), orig_attrs.getRetAttrs(), ir::kAbiRetAttrs)) {
         continue;
       }
       unsigned n_decl = decl_fty->getNumParams();
@@ -269,7 +259,7 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
       for (unsigned i = 0; i < n_decl; ++i) {
         if (ci->getArgOperand(i)->getType() != decl_fty->getParamType(i) ||
             !abi_attrs_match(callee_fn->getAttributes().getParamAttrs(i), orig_attrs.getParamAttrs(i),
-                             kAbiParamAttrs)) {
+                             ir::kAbiParamAttrs)) {
           types_ok = false;
           break;
         }
@@ -284,7 +274,7 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
       callee_fn = llvm::Function::Create(call_fty, llvm::GlobalValue::ExternalLinkage, sub_name, &mod);
       callee_fn->setCallingConv(ci->getCallingConv());
       llvm::AttrBuilder ret_ab(ctx);
-      for (llvm::Attribute::AttrKind k : kAbiRetAttrs) {
+      for (llvm::Attribute::AttrKind k : ir::kAbiRetAttrs) {
         if (orig_attrs.getRetAttrs().hasAttribute(k)) {
           ret_ab.addAttribute(orig_attrs.getRetAttrs().getAttribute(k));
         }
@@ -293,7 +283,7 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
       for (unsigned i = 0; i < ci->arg_size(); ++i) {
         call_args.push_back(ci->getArgOperand(i));
         llvm::AttrBuilder param_ab(ctx);
-        for (llvm::Attribute::AttrKind k : kAbiParamAttrs) {
+        for (llvm::Attribute::AttrKind k : ir::kAbiParamAttrs) {
           if (orig_attrs.getParamAttrs(i).hasAttribute(k)) {
             param_ab.addAttribute(orig_attrs.getParamAttrs(i).getAttribute(k));
           }

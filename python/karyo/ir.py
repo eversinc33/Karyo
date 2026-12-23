@@ -345,6 +345,26 @@ class LiftedIR:
         """Return a workspace-detached deep copy in an independent LLVMContext."""
         return LiftedIR(self._handle.clone(), project=None, va=0)
 
+    def extract_region(
+        self,
+        blocks: Sequence[str],
+        *,
+        entry_block: str = "",
+        capture_live_outs: bool = True,
+    ) -> "LiftedIR":
+        """Extract a single-entry basic-block region into a workspace-detached `LiftedIR`."""
+        if isinstance(blocks, (str, bytes)):
+            raise TypeError("extract_region() expects a sequence of block names, not str or bytes")
+        return LiftedIR(
+            self._handle.extract_region(
+                [str(b) for b in blocks],
+                str(entry_block),
+                bool(capture_live_outs),
+            ),
+            project=None,
+            va=0,
+        )
+
     def link(
         self,
         other: "LiftedIR",
@@ -911,6 +931,34 @@ class LiftedIR:
     def compact_stack_frame(self) -> int:
         """Partition and compact escaped stack-frame allocas into tight frame + private allocas."""
         count = int(self._handle.compact_stack_frame())
+        if count > 0:
+            self._sync_workspace()
+        return count
+
+    def prove_loop_invariants(
+        self,
+        pipeline: Union[str, PassSpec, Sequence[Union[str, PassSpec]]] = "",
+        *,
+        overlay: Optional[OverlayMap] = None,
+        max_loop_blocks: int = 16,
+        max_iters: int = 8,
+    ) -> int:
+        """Prove inductive natural-loop header PHI invariants via greatest-fixpoint region probes."""
+        if isinstance(pipeline, str):
+            pipe_str = pipeline
+        elif isinstance(pipeline, PassSpec):
+            pipe_str = pipeline.to_pipeline_token()
+        else:
+            pipe_str = format_pipeline(pipeline)
+        ov_handle = overlay._handle if overlay is not None else None
+        count = int(
+            self._handle.prove_loop_invariants(
+                pipe_str,
+                ov_handle,
+                int(max_loop_blocks),
+                int(max_iters),
+            )
+        )
         if count > 0:
             self._sync_workspace()
         return count

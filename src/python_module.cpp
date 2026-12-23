@@ -2014,6 +2014,27 @@ NB_MODULE(_karyo_native, m) {
       .def("stub_open_sites_for_preview", &karyo::LiftedModule::stub_open_sites_for_preview,
            nb::arg("zero_clobber_regs") = false)
       .def(
+          "extract_region",
+          [](const karyo::LiftedModule& mod, const std::vector<std::string>& block_names,
+             const std::string& entry_block, bool capture_live_outs) {
+            std::unique_ptr<karyo::LiftedModule> sliced;
+            {
+              nb::gil_scoped_release rel;
+              sliced = mod.extract_region(block_names, entry_block, capture_live_outs);
+            }
+            return std::shared_ptr<karyo::LiftedModule>(std::move(sliced));
+          },
+          nb::arg("block_names"), nb::arg("entry_block") = "", nb::arg("capture_live_outs") = true)
+      .def(
+          "prove_loop_invariants",
+          [](karyo::LiftedModule& mod, const std::string& pipeline, const karyo::OverlayMap* ov,
+             uint32_t max_loop_blocks, uint32_t max_iters) {
+            nb::gil_scoped_release rel;
+            return mod.prove_loop_invariants(pipeline, ov, max_loop_blocks, max_iters);
+          },
+          nb::arg("pipeline") = "", nb::arg("overlay").none() = nullptr, nb::arg("max_loop_blocks") = 16,
+          nb::arg("max_iters") = 8)
+      .def(
           "run_passes",
           [](karyo::LiftedModule& mod, const std::string& pipe, const karyo::OverlayMap* ov) {
             nb::gil_scoped_release rel;

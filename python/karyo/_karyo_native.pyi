@@ -704,6 +704,19 @@ class LiftedModule:
     def strip_dead_timing(self) -> int: ...
     def strip_site_bundles(self) -> int: ...
     def stub_open_sites_for_preview(self, zero_clobber_regs: bool = False) -> int: ...
+    def extract_region(
+        self,
+        block_names: Sequence[str],
+        entry_block: str = "",
+        capture_live_outs: bool = True,
+    ) -> LiftedModule: ...
+    def prove_loop_invariants(
+        self,
+        pipeline: str = "",
+        overlay: Optional[OverlayMap] = None,
+        max_loop_blocks: int = 16,
+        max_iters: int = 8,
+    ) -> int: ...
     def run_passes(self, pipeline: str, overlay: Optional[OverlayMap] = None) -> IRMetrics: ...
 
 

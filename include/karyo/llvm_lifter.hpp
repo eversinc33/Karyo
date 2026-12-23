@@ -138,7 +138,7 @@ class LiftedModule {
   static std::unique_ptr<LiftedModule> from_ir_like(const LiftedModule& orig, const std::string& ir_text);
 
   /// Runs an LLVM New PassManager pipeline string (e.g. "mem2reg,instcombine,gvn,dce" or "default<O2>").
-  /// Also recognizes the 26 Karyo helper passes registered in `include/karyo/llvm_passes.hpp`
+  /// Also recognizes the 27 Karyo helper passes registered in `include/karyo/llvm_passes.hpp`
   /// (with optional `<key=val;...>` parameters on supported passes):
   ///   "overlay_fold<trust_const=0|1>", "fold_luts<max_combos=N;trust_const=0|1>", "stack_promote",
   ///   "partial_reg_cleanup", "path_specialize<max_hops=N;max_iters=N>", "mba_simplify", "branch_cond_prop",
@@ -148,7 +148,8 @@ class LiftedModule {
   ///   "cleanup_split_phis", "forward_alloca_loads", "dead_alloca_stores", "dead_alloca",
   ///   "localize_stack_frame", "compact_stack_frame", "scalarize_allocas<max_bytes=N;assume_isolated_slots=0|1>",
   ///   "prune_dead_clobber_ranges", "prune_covered_switches", "canonicalize_constant_calls", "strip_dead_timing",
-  ///   "strip_site_bundles", "stub_open_sites_for_preview<zero_clobber_regs=0|1>".
+  ///   "strip_site_bundles", "stub_open_sites_for_preview<zero_clobber_regs=0|1>",
+  ///   "prove_loop_invariants<max_loop_blocks=N;max_iters=N>".
   IRMetrics run_passes(const std::string& pipeline, const OverlayMap* overlay = nullptr);
 
   IRMetrics metrics() const;
@@ -195,6 +196,17 @@ class LiftedModule {
   /// `@karyo.intrinsic.clobber_reg.*` calls) with preview-only external stubs, tagging the module
   /// with `!karyo.preview_stubbed` so production COFF codegen and binary patching refuse it.
   uint32_t stub_open_sites_for_preview(bool zero_clobber_regs = false);
+
+  /// Extracts a single-entry basic-block region of the primary defined function into an independent
+  /// `LiftedModule`, promoting live-ins to conservative parameters and optionally anchoring live-outs.
+  std::unique_ptr<LiftedModule> extract_region(const std::vector<std::string>& block_names,
+                                               const std::string& entry_block = "",
+                                               bool capture_live_outs = true) const;
+
+  /// Proves inductive natural-loop header PHI invariants via greatest-fixpoint single-iteration
+  /// region probes and replaces each proven invariant PHI with its entry value.
+  uint32_t prove_loop_invariants(const std::string& pipeline = "", const OverlayMap* overlay = nullptr,
+                                 uint32_t max_loop_blocks = 16, uint32_t max_iters = 8);
 
   /// Exact lockstep boolean-domain cone evaluator over `{0, 1}` leaves (scalar & `<2 x iN>`).
   std::optional<std::vector<uint64_t>> eval_boolean_cone(uint32_t bb_index, uint32_t inst_index, bool strict_01 = true,

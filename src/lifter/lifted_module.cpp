@@ -65,15 +65,9 @@ namespace karyo {
 namespace {
 
 void restore_image_bounds_from_metadata(const llvm::Module& mod, VA& image_base, VA& image_end) {
-  auto* nmd = mod.getNamedMetadata(intrinsics::kMdImageBounds);
-  if (!nmd || nmd->getNumOperands() == 0) return;
-  auto* node = nmd->getOperand(0);
-  if (!node || node->getNumOperands() < 2) return;
-  auto* c0 = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(node->getOperand(0));
-  auto* c1 = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(node->getOperand(1));
-  if (c0 && c1 && c1->getZExtValue() > c0->getZExtValue()) {
-    image_base = c0->getZExtValue();
-    image_end = c1->getZExtValue();
+  if (auto bounds = ir::read_image_bounds(mod)) {
+    image_base = bounds->first;
+    image_end = bounds->second;
   }
 }
 
@@ -371,32 +365,17 @@ void validate_fn_compatibility(const llvm::Function& a, const llvm::Function& b)
   if (a.getAddressSpace() != b.getAddressSpace()) {
     throw std::runtime_error("LiftedModule::link: program address space mismatch for '@" + a.getName().str() + "'");
   }
-  constexpr std::array<llvm::Attribute::AttrKind, 11> kAbiParamAttrs = {
-      llvm::Attribute::ByVal, llvm::Attribute::ByRef,     llvm::Attribute::StructRet,  llvm::Attribute::InReg,
-      llvm::Attribute::SExt,  llvm::Attribute::ZExt,      llvm::Attribute::InAlloca,   llvm::Attribute::Preallocated,
-      llvm::Attribute::Nest,  llvm::Attribute::SwiftSelf, llvm::Attribute::SwiftError,
-  };
-  constexpr std::array<llvm::Attribute::AttrKind, 3> kAbiRetAttrs = {
-      llvm::Attribute::SExt,
-      llvm::Attribute::ZExt,
-      llvm::Attribute::InReg,
-  };
   const llvm::AttributeList a_attrs = a.getAttributes();
   const llvm::AttributeList b_attrs = b.getAttributes();
-  if (!abi_attr_sets_match(a_attrs.getRetAttrs(), b_attrs.getRetAttrs(), kAbiRetAttrs)) {
+  if (!abi_attr_sets_match(a_attrs.getRetAttrs(), b_attrs.getRetAttrs(), ir::kAbiRetAttrs)) {
     throw std::runtime_error("LiftedModule::link: ABI return attribute mismatch for '@" + a.getName().str() + "'");
   }
   for (unsigned i = 0; i < a.arg_size(); ++i) {
-    if (!abi_attr_sets_match(a_attrs.getParamAttrs(i), b_attrs.getParamAttrs(i), kAbiParamAttrs)) {
+    if (!abi_attr_sets_match(a_attrs.getParamAttrs(i), b_attrs.getParamAttrs(i), ir::kAbiParamAttrs)) {
       throw std::runtime_error("LiftedModule::link: ABI parameter attribute mismatch on parameter " +
                                std::to_string(i) + " of '@" + a.getName().str() + "'");
     }
   }
-}
-
-llvm::StringRef normalize_extern_sym_name(llvm::StringRef sym) {
-  if (!sym.empty() && sym.front() == '\x01') return sym.drop_front(1);
-  return sym;
 }
 
 template <typename Fn>
@@ -592,7 +571,7 @@ void LiftedModule::link(const LiftedModule& other, bool internalize, bool always
   std::map<std::string, std::pair<std::string, VA>> merged_extern_syms;
   auto collect_extern_syms = [&](const llvm::Module& m) {
     for_each_extern_sym(m, [&](llvm::StringRef sym, VA va) {
-      const std::string norm = normalize_extern_sym_name(sym).str();
+      const std::string norm = ir::normalize_extern_sym_name(sym).str();
       auto [it, inserted] = merged_extern_syms.emplace(norm, std::make_pair(sym.str(), va));
       if (!inserted && it->second.second != va) {
         throw std::runtime_error("LiftedModule::link: conflicting !karyo.extern_syms VA for '@" + norm + "'");
@@ -980,6 +959,63 @@ uint32_t LiftedModule::stub_open_sites_for_preview(bool zero_clobber_regs) {
     std::string err;
     if (!verify(&err)) {
       throw std::runtime_error("IR verification failed after stub_open_sites_for_preview: " + err);
+    }
+  }
+  return count;
+}
+
+std::unique_ptr<LiftedModule> LiftedModule::extract_region(const std::vector<std::string>& block_names,
+                                                           const std::string& entry_block,
+                                                           bool capture_live_outs) const {
+  if (!mod_) {
+    throw std::runtime_error("LiftedModule::extract_region: null llvm::Module");
+  }
+  const llvm::Function* target_fn = nullptr;
+  if (!func_name_.empty()) {
+    if (const llvm::Function* f = mod_->getFunction(func_name_); f && !f->isDeclaration() && !f->empty()) {
+      target_fn = f;
+    }
+  }
+  if (!target_fn) {
+    for (const llvm::Function& f : *mod_) {
+      if (!f.isDeclaration() && !f.empty() && f.hasFnAttribute(intrinsics::kAttrEntryFunc)) {
+        target_fn = &f;
+        break;
+      }
+    }
+  }
+  if (!target_fn) {
+    for (const llvm::Function& f : *mod_) {
+      if (!f.isDeclaration() && !f.empty()) {
+        target_fn = &f;
+        break;
+      }
+    }
+  }
+  if (!target_fn) {
+    throw std::invalid_argument("LiftedModule::extract_region: module has no non-empty defined function");
+  }
+  passes::RegionSliceOptions opts;
+  opts.capture_live_outs = capture_live_outs;
+  passes::RegionSliceResult res = passes::extract_block_region(*target_fn, arch_, entry_va_, image_base_, image_end_,
+                                                               block_names, entry_block, opts);
+  return std::move(res.module);
+}
+
+uint32_t LiftedModule::prove_loop_invariants(const std::string& pipeline, const OverlayMap* overlay,
+                                             uint32_t max_loop_blocks, uint32_t max_iters) {
+  if (!mod_) {
+    throw std::runtime_error("LiftedModule::prove_loop_invariants: null llvm::Module");
+  }
+  passes::LoopInvariantOptions opts;
+  opts.probe_pipeline = pipeline;
+  opts.max_loop_blocks = max_loop_blocks;
+  opts.max_iters = max_iters;
+  uint32_t count = passes::prove_loop_invariants(*mod_, arch_, overlay, opts);
+  if (count > 0) {
+    std::string err;
+    if (!verify(&err)) {
+      throw std::runtime_error("IR verification failed after prove_loop_invariants: " + err);
     }
   }
   return count;

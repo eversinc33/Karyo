@@ -5,6 +5,8 @@
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/StringRef.h>
+#include <llvm/IR/Attributes.h>
 #include <llvm/IR/CallingConv.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DataLayout.h>
@@ -15,6 +17,7 @@
 #include <llvm/Support/Casting.h>
 #include <llvm/Support/KnownBits.h>
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
@@ -31,6 +34,7 @@ class ExtractValueInst;
 class Function;
 class Instruction;
 class IntrinsicInst;
+class Module;
 class Value;
 }  // namespace llvm
 
@@ -505,5 +509,28 @@ AllocaProvenancePlan analyze_alloca_provenance(const llvm::Value* val, const llv
 /// `ptrtoint` `base_int`) on every control-flow arm, without base cancellation or mixed non-base arms.
 bool must_derive_from_alloca(const llvm::Value* val, const llvm::AllocaInst* base_alloca, const llvm::Value* base_int,
                              const llvm::DataLayout& dl, const AllocaProvenanceOptions& opts = {});
+
+/// ABI-significant parameter attributes preserved across conservative linking, symbolization, and slicing.
+inline constexpr std::array<llvm::Attribute::AttrKind, 11> kAbiParamAttrs = {
+    llvm::Attribute::ByVal, llvm::Attribute::ByRef,     llvm::Attribute::StructRet,  llvm::Attribute::InReg,
+    llvm::Attribute::SExt,  llvm::Attribute::ZExt,      llvm::Attribute::InAlloca,   llvm::Attribute::Preallocated,
+    llvm::Attribute::Nest,  llvm::Attribute::SwiftSelf, llvm::Attribute::SwiftError,
+};
+
+/// ABI-significant return attributes preserved across conservative linking, symbolization, and slicing.
+inline constexpr std::array<llvm::Attribute::AttrKind, 3> kAbiRetAttrs = {
+    llvm::Attribute::SExt,
+    llvm::Attribute::ZExt,
+    llvm::Attribute::InReg,
+};
+
+/// Strips a leading `\x01` LLVM literal-mangling prefix from an external symbol name if present.
+inline llvm::StringRef normalize_extern_sym_name(llvm::StringRef sym) {
+  if (!sym.empty() && sym.front() == '\x01') return sym.drop_front(1);
+  return sym;
+}
+
+/// Reads authoritative `[image_base, image_end)` bounds from `!karyo.image_bounds` named metadata if valid.
+std::optional<std::pair<VA, VA>> read_image_bounds(const llvm::Module& mod);
 
 }  // namespace karyo::ir

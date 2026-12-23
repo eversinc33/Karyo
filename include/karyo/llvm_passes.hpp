@@ -13,6 +13,7 @@
 #include <llvm/Passes/PassBuilder.h>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -20,10 +21,12 @@
 
 namespace llvm {
 class AllocaInst;
+class BasicBlock;
 class Function;
 class IRBuilderBase;
 class LoadInst;
 class SwitchInst;
+class Value;
 }  // namespace llvm
 
 namespace karyo {
@@ -201,6 +204,51 @@ uint32_t stub_open_sites_for_preview(llvm::Module& mod, bool zero_clobber_regs =
 /// Clones a `LoadInst` or `StoreInst` targeting `new_ptr`, preserving alignment, atomicity,
 /// volatility, and metadata (and replacing uses for loads).
 bool clone_mem_inst_with_ptr(llvm::Instruction* mem_inst, llvm::Value* new_ptr, llvm::IRBuilderBase& B);
+
+/// Configuration for extracting an isolated single-entry basic-block region into a standalone module.
+struct RegionSliceOptions {
+  std::string func_name;
+  bool capture_live_outs = true;
+};
+
+/// Describes one live-in parameter synthesized on an extracted region function.
+struct RegionLiveIn {
+  uint32_t arg_index = 0;
+  std::string arg_name;
+  const llvm::Value* orig_value = nullptr;
+};
+
+/// Result of extracting a single-entry basic-block region via `extract_block_region`.
+struct RegionSliceResult {
+  std::unique_ptr<LiftedModule> module;
+  std::vector<RegionLiveIn> live_ins;
+  std::optional<uint32_t> entry_edge_arg_index;
+};
+
+/// Extracts a single-entry basic-block region of `src_fn` into an independent `LiftedModule`
+/// without mutating `src_fn`, promoting live-in SSA values to conservative parameters,
+/// remapping external globals/callees, and optionally anchoring live-out values on exit stubs.
+RegionSliceResult extract_block_region(const llvm::Function& src_fn, Arch arch, VA entry_va, VA image_lo, VA image_hi,
+                                       llvm::ArrayRef<const llvm::BasicBlock*> blocks,
+                                       const llvm::BasicBlock* entry_bb = nullptr, const RegionSliceOptions& opts = {});
+
+/// String-named overload of `extract_block_region` resolving blocks by display name or slot.
+RegionSliceResult extract_block_region(const llvm::Function& src_fn, Arch arch, VA entry_va, VA image_lo, VA image_hi,
+                                       const std::vector<std::string>& block_names, const std::string& entry_block = "",
+                                       const RegionSliceOptions& opts = {});
+
+/// Options configuring the greatest-fixpoint Hoare loop-invariant prover (`prove_loop_invariants`).
+struct LoopInvariantOptions {
+  std::string probe_pipeline;
+  uint32_t max_loop_blocks = 16;
+  uint32_t max_iters = 8;
+  uint32_t max_function_rounds = 4;
+};
+
+/// Proves inductive natural-loop header PHI invariants via greatest-fixpoint single-iteration
+/// region probes and replaces each proven invariant PHI with its entry value.
+uint32_t prove_loop_invariants(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr,
+                               const LoopInvariantOptions& opts = {});
 
 }  // namespace passes
 
@@ -478,6 +526,24 @@ struct StubOpenSitesForPreviewPass : llvm::PassInfoMixin<StubOpenSitesForPreview
   }
 };
 
+struct ProveLoopInvariantsPass : llvm::PassInfoMixin<ProveLoopInvariantsPass> {
+  Arch arch = Arch::X86_64;
+  const OverlayMap* overlay = nullptr;
+  uint32_t max_loop_blocks = 16;
+  uint32_t max_iters = 8;
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    passes::LoopInvariantOptions opts;
+    opts.max_loop_blocks = max_loop_blocks;
+    opts.max_iters = max_iters;
+    if (passes::prove_loop_invariants(mod, arch, overlay, opts) == 0) {
+      return llvm::PreservedAnalyses::all();
+    }
+    llvm::PreservedAnalyses pa;
+    pa.preserveSet<llvm::CFGAnalyses>();
+    return pa;
+  }
+};
+
 namespace detail {
 
 inline bool parse_pass_params(llvm::StringRef name, llvm::StringRef& base_out,
@@ -519,7 +585,7 @@ inline bool is_karyo_pass_name(llvm::StringRef name) {
          base == "localize_stack_frame" || base == "compact_stack_frame" || base == "scalarize_allocas" ||
          base == "prune_dead_clobber_ranges" || base == "prune_covered_switches" ||
          base == "canonicalize_constant_calls" || base == "strip_dead_timing" || base == "strip_site_bundles" ||
-         base == "stub_open_sites_for_preview";
+         base == "stub_open_sites_for_preview" || base == "prove_loop_invariants";
 }
 
 /// Register all Karyo `PassInfoMixin` passes on an LLVM `PassBuilder` so they compose natively
@@ -766,6 +832,20 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
           } else {
             return false;
           }
+        } else {
+          return false;
+        }
+      }
+      mpm.addPass(std::move(pass));
+      return true;
+    }
+    if (base == "prove_loop_invariants") {
+      ProveLoopInvariantsPass pass{{}, arch, overlay};
+      for (const auto& [k, v] : params) {
+        if (k == "max_loop_blocks") {
+          if (v.getAsInteger(10, pass.max_loop_blocks) || pass.max_loop_blocks == 0) return false;
+        } else if (k == "max_iters") {
+          if (v.getAsInteger(10, pass.max_iters) || pass.max_iters == 0) return false;
         } else {
           return false;
         }
