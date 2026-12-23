@@ -151,7 +151,10 @@ add_library(karyo_passes STATIC
   src/lifter/coff_codegen.cpp
   src/lifter/llvm_lifter.cpp
   src/llvm_passes.cpp
-  src/passes/memory_passes.cpp
+  src/passes/overlay_fold.cpp
+  src/passes/stack_arena_promote.cpp
+  src/passes/forward_alloca_loads.cpp
+  src/passes/dead_alloca_stores.cpp
   src/passes/fold_luts.cpp
   src/passes/fold_luts_fusion.cpp
   src/passes/localize_stack_frame.cpp
@@ -159,7 +162,10 @@ add_library(karyo_passes STATIC
   src/passes/reg_phi_passes.cpp
   src/passes/path_specialize.cpp
   src/passes/mba_simplify.cpp
+  src/passes/mba_split_limbs_and_ivs.cpp
   src/passes/branch_cond_prop.cpp
+  src/passes/branch_cond_prop_cones.cpp
+  src/passes/branch_cond_prop_cfg.cpp
   src/passes/dead_alloca.cpp
   src/passes/finite_set_prop.cpp
   src/passes/cone_eval.cpp
@@ -230,6 +236,7 @@ add_library(karyo_concolic STATIC
   src/concolic/eval_lift.cpp
   src/concolic/state.cpp
   src/concolic/post_opt.cpp
+  src/concolic/site_probe.cpp
   src/concolic/explorer.cpp
 )
 target_link_libraries(karyo_concolic
