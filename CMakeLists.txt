@@ -154,6 +154,7 @@ add_library(karyo_passes STATIC
   src/passes/fold_luts.cpp
   src/passes/fold_luts_fusion.cpp
   src/passes/localize_stack_frame.cpp
+  src/passes/compact_stack_frame.cpp
   src/passes/reg_phi_passes.cpp
   src/passes/path_specialize.cpp
   src/passes/mba_simplify.cpp

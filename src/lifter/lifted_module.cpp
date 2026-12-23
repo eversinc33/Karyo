@@ -2,6 +2,7 @@
 
 #include <karyo/intrinsics.hpp>
 #include <karyo/llvm_lifter.hpp>
+#include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/AsmParser/Parser.h>
@@ -936,6 +937,17 @@ std::vector<VA> LiftedModule::external_call_targets() const {
   }
   std::sort(targets.begin(), targets.end());
   return targets;
+}
+
+uint32_t LiftedModule::compact_stack_frame() {
+  uint32_t count = passes::compact_stack_frame(*mod_, arch_);
+  if (count > 0) {
+    std::string err;
+    if (!verify(&err)) {
+      throw std::runtime_error("IR verification failed after compact_stack_frame: " + err);
+    }
+  }
+  return count;
 }
 
 }  // namespace karyo

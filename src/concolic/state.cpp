@@ -192,12 +192,6 @@ llvm::Type* resolve_call_ret_ty(Arch arch, uint32_t ret_bits, llvm::LLVMContext&
   return (arch == Arch::X86 && ret_bits == 64) ? static_cast<llvm::Type*>(llvm::Type::getInt64Ty(ctx)) : iptr_ty;
 }
 
-int x86_cc_reg_arg_count(llvm::CallingConv::ID cc) {
-  if (cc == llvm::CallingConv::X86_ThisCall) return 1;
-  if (cc == llvm::CallingConv::X86_FastCall) return 2;
-  return 0;
-}
-
 bool is_x86_callee_cleanup_cc(llvm::CallingConv::ID cc) {
   return cc == llvm::CallingConv::X86_StdCall || cc == llvm::CallingConv::X86_ThisCall ||
          cc == llvm::CallingConv::X86_FastCall;

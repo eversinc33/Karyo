@@ -5,6 +5,7 @@
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/IR/CallingConv.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/InstrTypes.h>
@@ -41,6 +42,13 @@ inline constexpr unsigned kLocalAS = 0;
 /// Masks `va` to 32 bits when `arch == Arch::X86`.
 inline constexpr VA mask_va(uint64_t va, Arch arch) {
   return (arch == Arch::X86) ? (va & 0xFFFFFFFFULL) : va;
+}
+
+/// Number of register-passed arguments for x86-32 calling conventions (`thiscall` = 1, `fastcall` = 2, others = 0).
+inline constexpr int x86_cc_reg_arg_count(llvm::CallingConv::ID cc) {
+  if (cc == llvm::CallingConv::X86_ThisCall) return 1;
+  if (cc == llvm::CallingConv::X86_FastCall) return 2;
+  return 0;
 }
 
 /// Returns `true` iff `bo` carries poison-generating flags (`nsw`, `nuw`, `exact`, or `disjoint`)

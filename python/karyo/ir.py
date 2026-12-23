@@ -361,7 +361,10 @@ class LiftedIR:
 
     def apply_pass(self, fn: Callable[[str], str]) -> "LiftedIR":
         """Apply a Python IR transform `(ir_text: str) -> str` in-place and sync workspace."""
-        new_ir_text = fn(self.text)
+        old_ir_text = self.text
+        new_ir_text = fn(old_ir_text)
+        if new_ir_text == old_ir_text:
+            return self
         new_handle = _native.LiftedModule.from_ir_like(self._handle, new_ir_text)
         ok, err = new_handle.verify()
         if not ok:
@@ -897,6 +900,13 @@ class LiftedIR:
             self._sync_workspace()
         return count
 
+    def compact_stack_frame(self) -> int:
+        """Partition and compact escaped stack-frame allocas into tight frame + private allocas."""
+        count = int(self._handle.compact_stack_frame())
+        if count > 0:
+            self._sync_workspace()
+        return count
+
     def run_passes(
         self,
         pipeline: Union[str, PassSpec, CustomPass, Iterable[Union[str, PassSpec, CustomPass]]],
@@ -926,6 +936,7 @@ class LiftedIR:
                 if chunk:
                     self._handle.run_passes(format_pipeline(chunk), ov_handle)
                     chunk.clear()
+                    self._sync_workspace()
                 self.apply_pass(p.fn)
             else:
                 chunk.append(p)

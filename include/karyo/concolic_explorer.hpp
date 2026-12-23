@@ -475,6 +475,12 @@ struct ConcolicResumeOptions {
   std::unordered_map<std::string, std::vector<VA>> site_targets_by_name;
   std::unordered_set<uint64_t> prune_dead_sites;
   std::optional<ConcolicOptions> updated_options;
+  /// When true (default), probe `resume_module` and a fast clone of `last_raw_lift_` to recover
+  /// constant `RSP`, opt-in symbolic GPRs (`recover_regs`), and local-stack key slots before
+  /// injecting planned targets. Set false (e.g. on cycle-closing rounds) to skip all IR state
+  /// recovery probing while still honoring `site_targets`, `prune_dead_sites`, and `resume_module`
+  /// target harvesting.
+  bool probe_resume_ir_state = true;
 };
 
 struct ConcolicNodeInfo {

@@ -1944,6 +1944,7 @@ NB_MODULE(_karyo_native, m) {
            [](karyo::LiftedModule& mod) { return karyo::passes::fold_flag_compares(mod.module()); })
       .def("localize_stack_frame",
            [](karyo::LiftedModule& mod) { return karyo::passes::localize_stack_frame(mod.module(), mod.arch()); })
+      .def("compact_stack_frame", &karyo::LiftedModule::compact_stack_frame)
       .def(
           "simplify_mba_cobra",
           [](karyo::LiftedModule& mod, bool verify_smt, uint32_t max_vars, uint32_t min_ast_size,
@@ -2251,11 +2252,13 @@ NB_MODULE(_karyo_native, m) {
           "resume_concolic",
           [](karyo::Project& p, const NativeSession& sess, nb::object cfg,
              std::shared_ptr<karyo::LiftedModule> resume_module, nb::object site_targets_obj,
-             std::optional<std::unordered_set<uint64_t>> prune_dead_sites, const karyo::OverlayMap* ov) {
+             std::optional<std::unordered_set<uint64_t>> prune_dead_sites, const karyo::OverlayMap* ov,
+             bool probe_resume_ir_state) {
             if (!sess.ptr) throw std::runtime_error("Invalid or null ConcolicSession");
             PyCallbackSlotGuard slot_guard;
             karyo::ConcolicResumeOptions ropts;
             ropts.resume_module = std::move(resume_module);
+            ropts.probe_resume_ir_state = probe_resume_ir_state;
             if (!site_targets_obj.is_none()) {
               for (auto [k, v] : nb::cast<nb::dict>(site_targets_obj)) {
                 std::vector<karyo::VA> tgts;
@@ -2286,7 +2289,7 @@ NB_MODULE(_karyo_native, m) {
           },
           nb::arg("session"), nb::arg("config") = nb::none(), nb::arg("resume_module").none() = nullptr,
           nb::arg("site_targets") = nb::none(), nb::arg("prune_dead_sites") = std::nullopt,
-          nb::arg("overlay").none() = nullptr)
+          nb::arg("overlay").none() = nullptr, nb::arg("probe_resume_ir_state") = true)
       .def(
           "iat_callee_effects",
           [](const karyo::Project& p, nb::object arities_obj, nb::object scan_thunk_ranges_obj, bool scan_thunks,

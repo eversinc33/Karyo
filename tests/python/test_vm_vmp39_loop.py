@@ -1128,7 +1128,7 @@ _REF_LOOP_IR = """
 target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-pc-windows-msvc"
 
-define i64 @sub_140001000(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+define i64 @sub_140001000(i64 %rcx) {
 entry:
   %a1 = trunc i64 %rcx to i32
   br label %loop

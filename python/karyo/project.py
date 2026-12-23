@@ -405,6 +405,7 @@ class Project:
         site_targets: Optional[Dict[Any, Sequence[int]]] = None,
         prune_dead_sites: Optional[Iterable[int]] = None,
         overlay: Optional[OverlayMap] = None,
+        probe_resume_ir_state: bool = True,
     ) -> ConcolicResult:
         ov_handle = overlay._handle if overlay is not None else None
         eff_cfg = config if config is not None else default_config
@@ -415,6 +416,7 @@ class Project:
             {k: [int(x) for x in v] for k, v in site_targets.items()} if site_targets is not None else None,
             {int(x) for x in prune_dead_sites} if prune_dead_sites is not None else None,
             ov_handle,
+            bool(probe_resume_ir_state),
         )
         return self._build_concolic_result(rep, config=eff_cfg, va=va)
 

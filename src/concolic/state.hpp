@@ -1,6 +1,7 @@
 #pragma once
 
 #include <karyo/concolic_explorer.hpp>
+#include <karyo/ir_semantics.hpp>
 #include <karyo/pcode_lowering.hpp>
 
 #include <llvm/IR/CallingConv.h>
@@ -59,7 +60,7 @@ struct CachedBlock {
 llvm::Type* resolve_call_ret_ty(Arch arch, uint32_t ret_bits, llvm::LLVMContext& ctx, llvm::Type* iptr_ty);
 
 /// Returns the number of register arguments (`ECX`/`EDX`) for an x86 LLVM calling convention.
-int x86_cc_reg_arg_count(llvm::CallingConv::ID cc);
+using ir::x86_cc_reg_arg_count;
 
 /// Returns true iff `cc` is an x86-32 callee-cleanup calling convention (`stdcall`/`thiscall`/`fastcall`).
 bool is_x86_callee_cleanup_cc(llvm::CallingConv::ID cc);

@@ -1763,7 +1763,7 @@ def test_concolic_symbolic_div_idiv_guarded_and_matches_lifter(tmp_path: Path) -
     pe_a = tmp_path / "sym_udiv.exe"
     pe_a.write_bytes(build_pe64_three_sections(bytes(text_a), b"\x00" * 64, b"\x00" * 0x200))
     proj_a = karyo.create(pe_a, tmp_path / "sym_udiv_ws", discover_functions=False)
-    res_a = proj_a.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=2))
+    res_a = proj_a.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=4))
     ok, err = res_a.ir.verify()
     assert ok, err
     ir_a = res_a.ir.text
@@ -1786,7 +1786,7 @@ def test_concolic_symbolic_div_idiv_guarded_and_matches_lifter(tmp_path: Path) -
     pe_b = tmp_path / "sym_sdiv.exe"
     pe_b.write_bytes(build_pe64_three_sections(bytes(text_b), b"\x00" * 64, b"\x00" * 0x200))
     proj_b = karyo.create(pe_b, tmp_path / "sym_sdiv_ws", discover_functions=False)
-    res_b = proj_b.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=2))
+    res_b = proj_b.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=4))
     ok, err = res_b.ir.verify()
     assert ok, err
     ir_b = res_b.ir.text
@@ -1810,7 +1810,7 @@ def test_concolic_symbolic_div_idiv_guarded_and_matches_lifter(tmp_path: Path) -
     pe_c = tmp_path / "sym_sdiv_neg1.exe"
     pe_c.write_bytes(build_pe64_three_sections(bytes(text_c), b"\x00" * 64, b"\x00" * 0x200))
     proj_c = karyo.create(pe_c, tmp_path / "sym_sdiv_neg1_ws", discover_functions=False)
-    res_c = proj_c.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=2))
+    res_c = proj_c.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=4))
     ok, err = res_c.ir.verify()
     assert ok, err
     ir_c = res_c.ir.text
@@ -1853,7 +1853,7 @@ def test_shr_by_one_sets_of_to_pre_shift_msb_and_matches_unicorn(tmp_path: Path)
         pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
         proj = karyo.create(pe_path, tmp_path / f"{name}_ws", discover_functions=False)
 
-        res = proj.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=1))
+        res = proj.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=4))
         ok, err = res.ir.verify()
         assert ok, f"{name}: {err}"
         assert "ret i64 0" not in res.ir.text, f"{name} collapsed OF to constant 0:\n{res.ir.text}"

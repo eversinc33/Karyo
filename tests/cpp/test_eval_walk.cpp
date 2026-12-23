@@ -8879,3 +8879,104 @@ entry:
     EXPECT_EQ(out.find("zext nneg"), std::string::npos) << out;
   }
 }
+
+TEST(EvalWalkTest, Win64EntryParamTrimmingWhenNumArgsLessThanFour) {
+  const VA base = 0x140001000ULL;
+
+  // (a) `num_args = 0`: `mov eax, 42; ret` -> 0-arg signature `()`, valid COFF emission.
+  {
+    const std::vector<uint8_t> text = {0xB8, 42, 0, 0, 0, 0xC3};
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.func_name = "fn_zero_args";
+    opts.num_args = 0;
+    auto rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string err;
+    ASSERT_TRUE(rep.module->verify(&err)) << err;
+    auto* fn = rep.module->module().getFunction("fn_zero_args");
+    ASSERT_NE(fn, nullptr);
+    EXPECT_EQ(fn->arg_size(), 0u) << rep.module->to_ir_string();
+    auto coff = rep.module->emit_coff_object();
+    EXPECT_FALSE(coff.empty());
+  }
+
+  // (b) `num_args = 1` with live read of non-arg `r8`: emits 1-arg `(i64 %rcx)` and reads `r8` via `entry_reg`.
+  {
+    const std::vector<uint8_t> text_r8 = {
+        0x4A, 0x8D, 0x04, 0x01,  // lea rax, [rcx + r8]
+        0xC3,                    // ret
+    };
+    WalkHarness h(build_pe64(text_r8, {}));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.func_name = "fn_one_arg_with_r8";
+    opts.num_args = 1;
+    opts.symbolic_non_arg_regs = true;
+    auto rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string err;
+    ASSERT_TRUE(rep.module->verify(&err)) << err;
+    auto* fn = rep.module->module().getFunction("fn_one_arg_with_r8");
+    ASSERT_NE(fn, nullptr);
+    ASSERT_EQ(fn->arg_size(), 1u) << rep.module->to_ir_string();
+    EXPECT_EQ(fn->getArg(0)->getName(), "rcx");
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_NE(ir.find(karyo::intrinsics::kEntryReg), std::string::npos) << ir;
+  }
+
+  // (c) `num_args = 2`: `lea rax, [rcx + rdx]; ret` -> `(i64 %rcx, i64 %rdx)` and valid COFF emission.
+  {
+    const std::vector<uint8_t> text = {0x48, 0x8D, 0x04, 0x11, 0xC3};  // lea rax, [rcx + rdx]; ret
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.func_name = "fn_two_args";
+    opts.num_args = 2;
+    auto rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string err;
+    ASSERT_TRUE(rep.module->verify(&err)) << err;
+    auto* fn = rep.module->module().getFunction("fn_two_args");
+    ASSERT_NE(fn, nullptr);
+    ASSERT_EQ(fn->arg_size(), 2u) << rep.module->to_ir_string();
+    EXPECT_EQ(fn->getArg(0)->getName(), "rcx");
+    EXPECT_EQ(fn->getArg(1)->getName(), "rdx");
+    auto coff = rep.module->emit_coff_object();
+    EXPECT_FALSE(coff.empty());
+  }
+
+  // (d) `num_args = 3`, `4`, `6`, and non-empty `symbolic_regs` with `num_args = 1`.
+  {
+    const std::vector<uint8_t> text = {0x48, 0x89, 0xC8, 0xC3};  // mov rax, rcx; ret
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+
+    for (auto [nargs, expect_params] : std::vector<std::pair<uint32_t, unsigned>>{{3, 3}, {4, 4}, {6, 4}}) {
+      ConcolicOptions opts;
+      opts.entry_va = base;
+      opts.func_name = "fn_n_" + std::to_string(nargs);
+      opts.num_args = nargs;
+      auto rep = ex.explore(h.ov, opts);
+      ASSERT_NE(rep.module, nullptr);
+      auto* fn = rep.module->module().getFunction(opts.func_name);
+      ASSERT_NE(fn, nullptr);
+      EXPECT_EQ(fn->arg_size(), expect_params) << "num_args=" << nargs;
+    }
+
+    ConcolicOptions sym_opts;
+    sym_opts.entry_va = base;
+    sym_opts.func_name = "fn_sym_regs";
+    sym_opts.num_args = 1;
+    sym_opts.symbolic_regs = {"r8"};
+    auto rep = ex.explore(h.ov, sym_opts);
+    ASSERT_NE(rep.module, nullptr);
+    auto* fn = rep.module->module().getFunction("fn_sym_regs");
+    ASSERT_NE(fn, nullptr);
+    EXPECT_EQ(fn->arg_size(), 4u) << rep.module->to_ir_string();
+  }
+}

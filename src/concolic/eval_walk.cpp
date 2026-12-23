@@ -192,8 +192,9 @@ void EvalWalk::seed_entry_state(EvalState& out_state, WalkPathMeta& out_meta) {
     }
   }
 
-  const uint32_t fn_arg_count =
-      (env_.arch() == Arch::X86_64) ? 4u : ((opts.num_args == 0 && opts.symbolic_regs.empty()) ? 0u : 2u);
+  const uint32_t fn_arg_count = (env_.arch() == Arch::X86_64)
+                                    ? (opts.symbolic_regs.empty() ? std::min<uint32_t>(opts.num_args, 4u) : 4u)
+                                    : ((opts.num_args == 0 && opts.symbolic_regs.empty()) ? 0u : 2u);
 
   std::unordered_set<std::string> explicit_init_or_arg;
   for (const auto& [rname, _] : opts.initial_regs) {

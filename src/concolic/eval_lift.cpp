@@ -617,7 +617,9 @@ class DirectSsaLifter {
     const auto& opts = env_.opts();
     llvm::FunctionType* fty = nullptr;
     if (arch_ == Arch::X86_64) {
-      fty = llvm::FunctionType::get(iptr_ty_, {iptr_ty_, iptr_ty_, iptr_ty_, iptr_ty_}, false);
+      const uint32_t win64_argc = opts.symbolic_regs.empty() ? std::min<uint32_t>(opts.num_args, 4u) : 4u;
+      std::vector<llvm::Type*> param_tys(win64_argc, iptr_ty_);
+      fty = llvm::FunctionType::get(iptr_ty_, param_tys, false);
     } else if (opts.num_args == 0 && opts.symbolic_regs.empty()) {
       fty = llvm::FunctionType::get(iptr_ty_, {}, false);
     } else {
@@ -626,10 +628,10 @@ class DirectSsaLifter {
     fn_ = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, func_name_, *mod_);
     fn_->addFnAttr(intrinsics::kAttrEntryFunc);
     if (arch_ == Arch::X86_64) {
-      fn_->getArg(0)->setName("rcx");
-      fn_->getArg(1)->setName("rdx");
-      fn_->getArg(2)->setName("r8");
-      fn_->getArg(3)->setName("r9");
+      static constexpr const char* kWin64ArgNames[4] = {"rcx", "rdx", "r8", "r9"};
+      for (unsigned ai = 0; ai < fn_->arg_size() && ai < 4; ++ai) {
+        fn_->getArg(ai)->setName(kWin64ArgNames[ai]);
+      }
     } else if (fn_->arg_size() == 2) {
       fn_->setCallingConv(llvm::CallingConv::X86_FastCall);
       fn_->addParamAttr(0, llvm::Attribute::InReg);

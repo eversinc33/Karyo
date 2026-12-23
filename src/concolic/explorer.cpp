@@ -1672,35 +1672,40 @@ class ExplorerSession {
     // Recover constant RSP (and opt-in constant GPRs via `recover_regs` / shadow-stack slots)
     // from `"karyo.rsp"` / `"karyo.regs"` operand bundles and reaching stack stores: first from
     // caller-supplied `resume_module` (if it retains internal site bundles), then via a fast
-    // coalesced clone pass on `last_raw_lift_`.
-    std::unordered_set<uint64_t> gpr_probe_sids;
-    std::unordered_map<uint64_t, std::vector<VA>> planned_targets_by_sid;
-    bool want_mem_recovery = false;
-    for (uint64_t sid : pending_rsp_sids) {
-      if (env_->opts().indirect.recover_regs) {
-        gpr_probe_sids.insert(sid);
+    // coalesced clone pass on `last_raw_lift_`. Skipped when `probe_resume_ir_state` is false.
+    if (resume_opts.probe_resume_ir_state) {
+      std::unordered_set<uint64_t> gpr_probe_sids;
+      std::unordered_map<uint64_t, std::vector<VA>> planned_targets_by_sid;
+      bool want_mem_recovery = false;
+      for (uint64_t sid : pending_rsp_sids) {
+        if (env_->opts().indirect.recover_regs) {
+          gpr_probe_sids.insert(sid);
+        }
+        if (!want_mem_recovery) {
+          if (const WalkNode* sn = walk_->find_site_node(sid); sn && sn->term.open_site) {
+            if (site_needs_mem_recovery(*sn->term.open_site)) {
+              want_mem_recovery = true;
+            }
+          }
+        }
+        if (auto pit = planned.find(sid); pit != planned.end()) {
+          planned_targets_by_sid[sid] = pit->second.targets;
+        }
       }
-      if (!want_mem_recovery) {
-        if (const WalkNode* sn = walk_->find_site_node(sid); sn && sn->term.open_site) {
-          if (site_needs_mem_recovery(*sn->term.open_site)) {
-            want_mem_recovery = true;
+      const FrozenSiteSnapshotMap frozen_snaps = snapshot_open_sites(pending_rsp_sids);
+      if ((env_->opts().indirect.recover_rsp_on_resume || !gpr_probe_sids.empty() || want_mem_recovery) &&
+          resume_opts.resume_module && !pending_rsp_sids.empty()) {
+        for (const llvm::Function& cfn : resume_opts.resume_module->module()) {
+          if (!cfn.isDeclaration()) {
+            probe_site_state_from_func(cfn, pending_rsp_sids, last_bname_to_site_id_,
+                                       gpr_probe_sids.empty() ? nullptr : &gpr_probe_sids, &planned_targets_by_sid,
+                                       &frozen_snaps);
           }
         }
       }
-      if (auto pit = planned.find(sid); pit != planned.end()) {
-        planned_targets_by_sid[sid] = pit->second.targets;
-      }
+      recover_constant_state_for_sites(pending_rsp_sids, gpr_probe_sids, pruned_any, &planned_targets_by_sid,
+                                       &frozen_snaps);
     }
-    if ((env_->opts().indirect.recover_rsp_on_resume || !gpr_probe_sids.empty() || want_mem_recovery) &&
-        resume_opts.resume_module && !pending_rsp_sids.empty()) {
-      for (const llvm::Function& cfn : resume_opts.resume_module->module()) {
-        if (!cfn.isDeclaration()) {
-          probe_site_state_from_func(cfn, pending_rsp_sids, last_bname_to_site_id_,
-                                     gpr_probe_sids.empty() ? nullptr : &gpr_probe_sids, &planned_targets_by_sid);
-        }
-      }
-    }
-    recover_constant_state_for_sites(pending_rsp_sids, gpr_probe_sids, pruned_any, &planned_targets_by_sid);
 
     // Inject planned targets (recording ancestors for cycle-closing switch preservation).
     std::vector<PendingCycleSwitch> pending_cycles;
@@ -1715,7 +1720,7 @@ class ExplorerSession {
     if (any_expanded || walk_->has_pending_work()) {
       walk_->continue_run();
       finalize_pending_cycles(pending_cycles);
-      run_indirect_refinement_rounds();
+      run_indirect_refinement_rounds(/*allow_state_recovery=*/resume_opts.probe_resume_ir_state);
     }
     return build_report(std::move(self_sess));
   }
@@ -1727,6 +1732,34 @@ class ExplorerSession {
     std::unordered_set<uint32_t> ancestors;
     std::vector<uint32_t> added_case_nodes;
   };
+
+  struct FrozenSiteSnapshot {
+    EvalState state;
+    WalkPathMeta meta;
+  };
+  using FrozenSiteSnapshotMap = std::unordered_map<uint64_t, FrozenSiteSnapshot>;
+
+  FrozenSiteSnapshotMap snapshot_open_sites(const std::unordered_set<uint64_t>& sids) const {
+    FrozenSiteSnapshotMap out;
+    out.reserve(sids.size());
+    for (uint64_t sid : sids) {
+      if (const WalkNode* sn = walk_->find_site_node(sid); sn && sn->term.open_site) {
+        out.emplace(sid, FrozenSiteSnapshot{sn->term.open_site->state_snapshot, sn->term.open_site->meta_snapshot});
+      }
+    }
+    return out;
+  }
+
+  FrozenSiteSnapshotMap snapshot_all_open_sites() const {
+    FrozenSiteSnapshotMap out;
+    for (const WalkNode& wn : walk_->nodes()) {
+      if (!wn.dead && wn.term.open_site) {
+        out.emplace(wn.term.open_site->site_id,
+                    FrozenSiteSnapshot{wn.term.open_site->state_snapshot, wn.term.open_site->meta_snapshot});
+      }
+    }
+    return out;
+  }
 
   bool targets_valid_for_site(const WalkOpenIndirect& site, const std::vector<VA>& targets) const {
     if (targets.empty()) return false;
@@ -1844,11 +1877,11 @@ class ExplorerSession {
     return false;
   }
 
-  void probe_site_state_from_func(
-      const llvm::Function& cfn, const std::unordered_set<uint64_t>& probe_sids,
-      const std::unordered_map<std::string, uint64_t>& bname_to_sid,
-      const std::unordered_set<uint64_t>* gpr_probe_sids = nullptr,
-      const std::unordered_map<uint64_t, std::vector<VA>>* planned_targets_by_sid = nullptr) {
+  void probe_site_state_from_func(const llvm::Function& cfn, const std::unordered_set<uint64_t>& probe_sids,
+                                  const std::unordered_map<std::string, uint64_t>& bname_to_sid,
+                                  const std::unordered_set<uint64_t>* gpr_probe_sids = nullptr,
+                                  const std::unordered_map<uint64_t, std::vector<VA>>* planned_targets_by_sid = nullptr,
+                                  const FrozenSiteSnapshotMap* frozen_snapshots = nullptr) {
     if (probe_sids.empty() || cfn.empty()) return;
 
     const llvm::DataLayout& cdl = cfn.getParent()->getDataLayout();
@@ -2525,12 +2558,13 @@ class ExplorerSession {
       }
     }
 
+    std::map<uint64_t, std::pair<VA, bool>> valid_site_rsp;
     for (const auto& [sid, entry] : probed_rsp) {
       if (!entry.valid || !entry.val.has_value() || entry.seen_count != site_instance_count[sid]) continue;
       if (entry.val->second && !env_->is_local_stack_va(entry.val->first)) continue;
       const WalkNode* sn = walk_->find_site_node(sid);
       if (sn && sn->term.open_site && !sn->term.open_site->state_snapshot.read_known_reg(sp_off, pb).has_value()) {
-        walk_->recover_site_rsp(sid, entry.val->first, entry.val->second);
+        valid_site_rsp.emplace(sid, *entry.val);
       }
     }
 
@@ -2596,85 +2630,6 @@ class ExplorerSession {
       return it->second;
     };
 
-    auto build_eff_regs = [&](const WalkOpenIndirect& site, uint64_t sid,
-                              std::optional<VA> target_va) -> std::unordered_map<uint32_t, VA> {
-      std::unordered_map<uint32_t, VA> eff_regs;
-      for (const auto& cr : env_->layout().compact_regs()) {
-        if (cr.size != pb) continue;
-        if (auto kv = site.state_snapshot.read_known_reg(cr.compact_off, pb)) {
-          eff_regs[cr.compact_off] = *kv;
-        }
-      }
-      if (auto sit = valid_site_regs.find(sid); sit != valid_site_regs.end()) {
-        for (const auto& [coff, pr] : sit->second) {
-          eff_regs.try_emplace(coff, pr.first);
-        }
-      }
-      if (target_va.has_value()) {
-        if (auto oit = site.per_case_recovered_regs.find(*target_va); oit != site.per_case_recovered_regs.end()) {
-          for (const auto& ov : oit->second) {
-            eff_regs[ov.compact_off] = ov.value;
-          }
-        }
-        if (auto cit = valid_case_regs.find({sid, *target_va}); cit != valid_case_regs.end()) {
-          for (const auto& [coff, pr] : cit->second) {
-            if (!site.state_snapshot.read_known_reg(coff, pb).has_value()) {
-              eff_regs[coff] = pr.first;
-            }
-          }
-        }
-      }
-      return eff_regs;
-    };
-
-    struct EffRegStateView final : public ConcolicStateView {
-      const EvalStateView& base;
-      const EvalRegLayout& layout;
-      const std::unordered_map<uint32_t, VA>& eff_regs;
-      const std::map<VA, uint8_t>* eff_mem;
-      uint32_t ptr_bytes;
-      EffRegStateView(const EvalStateView& b, const EvalRegLayout& l, const std::unordered_map<uint32_t, VA>& er,
-                      const std::map<VA, uint8_t>* em, uint32_t p)
-          : base(b), layout(l), eff_regs(er), eff_mem(em), ptr_bytes(p) {}
-      std::optional<uint64_t> read_reg(const std::string& name) const override {
-        if (auto loc = layout.find_reg(name)) {
-          if (loc->second == ptr_bytes) {
-            if (auto it = eff_regs.find(loc->first); it != eff_regs.end()) return it->second;
-          } else if (loc->second > 0 && loc->second < ptr_bytes) {
-            for (const auto& [coff, val] : eff_regs) {
-              if (loc->first >= coff && loc->first + loc->second <= coff + ptr_bytes) {
-                const uint32_t shift = (loc->first - coff) * 8u;
-                const uint64_t mask = (loc->second >= 8u) ? ~uint64_t{0} : ((uint64_t{1} << (loc->second * 8u)) - 1u);
-                return (val >> shift) & mask;
-              }
-            }
-          }
-        }
-        return base.read_reg(name);
-      }
-      std::optional<uint64_t> read_mem(VA va, uint32_t size) const override {
-        if (size == 0 || size > 8 || std::numeric_limits<VA>::max() - va < size - 1) {
-          return base.read_mem(va, size);
-        }
-        if (!eff_mem || eff_mem->empty()) {
-          return base.read_mem(va, size);
-        }
-        uint64_t val = 0;
-        for (uint32_t k = 0; k < size; ++k) {
-          uint8_t byte_val = 0;
-          if (auto b = base.read_mem(va + k, 1)) {
-            byte_val = static_cast<uint8_t>(*b & 0xFFu);
-          } else if (auto it = eff_mem->find(va + k); it != eff_mem->end()) {
-            byte_val = it->second;
-          } else {
-            return std::nullopt;
-          }
-          val |= static_cast<uint64_t>(byte_val) << (k * 8u);
-        }
-        return val;
-      }
-    };
-
     std::optional<uint32_t> vpc_reg_coff;
     if (const auto& vpc_expr = env_->opts().node_key.vpc_expr; vpc_expr && vpc_expr->kind == StateExprKind::Reg) {
       if (auto loc = env_->layout().find_reg(vpc_expr->reg_name); loc && loc->second == pb) {
@@ -2682,20 +2637,31 @@ class ExplorerSession {
       }
     }
 
-    auto collect_compat_ancs = [&](const WalkOpenIndirect& site, const std::unordered_set<uint32_t>& ancestors,
-                                   VA target_va, const std::unordered_map<uint32_t, VA>& eff_regs,
-                                   const std::map<VA, uint8_t>* eff_mem) -> std::vector<uint32_t> {
+    // Evaluate ancestor compatibility strictly against untouched pre-probe `state_snapshot`
+    // (using `frozen_snapshots` across sequential probe passes) so tentatively-probed constants
+    // from earlier passes or the current pass can never conflict with `anc.key.base` and vacate
+    // `compat` (which would bypass the cycle-closing invariant guard).
+    auto collect_compat_ancs = [&](uint64_t sid, const WalkOpenIndirect& site,
+                                   const std::unordered_set<uint32_t>& ancestors,
+                                   VA target_va) -> std::vector<uint32_t> {
       std::vector<uint32_t> compat;
       const auto& nk = env_->opts().node_key;
-      EvalStateView base_view(site.state_snapshot, site.meta_snapshot, env_->overlay(), env_->layout(), env_->opts(),
-                              env_->arenas(), 0);
-      EffRegStateView eff_view(base_view, env_->layout(), eff_regs, eff_mem, pb);
-      const VA target_vpc = nk.vpc_expr ? eff_view.eval(*nk.vpc_expr).value_or(0) : 0;
-      std::vector<std::optional<uint64_t>> eff_key_vals;
+      const EvalState* snap_state = &site.state_snapshot;
+      const WalkPathMeta* snap_meta = &site.meta_snapshot;
+      if (frozen_snapshots) {
+        if (auto fit = frozen_snapshots->find(sid); fit != frozen_snapshots->end()) {
+          snap_state = &fit->second.state;
+          snap_meta = &fit->second.meta;
+        }
+      }
+      EvalStateView base_view(*snap_state, *snap_meta, env_->overlay(), env_->layout(), env_->opts(), env_->arenas(),
+                              0);
+      const VA target_vpc = nk.vpc_expr ? base_view.eval(*nk.vpc_expr).value_or(0) : 0;
+      std::vector<std::optional<uint64_t>> base_key_vals;
       if (!nk.key_exprs.empty()) {
-        eff_key_vals.reserve(nk.key_exprs.size());
+        base_key_vals.reserve(nk.key_exprs.size());
         for (const auto& ke : nk.key_exprs) {
-          eff_key_vals.push_back(ke ? eff_view.eval(*ke) : std::nullopt);
+          base_key_vals.push_back(ke ? base_view.eval(*ke) : std::nullopt);
         }
       }
       const auto& nodes = walk_->nodes();
@@ -2708,14 +2674,14 @@ class ExplorerSession {
         }
         bool conflict = false;
         for (const auto& [rcoff, rval] : anc.key.base.reg_range_vals) {
-          if (auto it = eff_regs.find(rcoff); it != eff_regs.end() && it->second != rval) {
+          if (auto kv = snap_state->read_known_reg(rcoff, pb); kv && *kv != rval) {
             conflict = true;
             break;
           }
         }
-        if (!conflict && !eff_key_vals.empty()) {
+        if (!conflict && !base_key_vals.empty()) {
           for (const auto& [kidx, kval] : anc.key.base.key_expr_vals) {
-            if (kidx < eff_key_vals.size() && eff_key_vals[kidx].has_value() && *eff_key_vals[kidx] != kval) {
+            if (kidx < base_key_vals.size() && base_key_vals[kidx].has_value() && *base_key_vals[kidx] != kval) {
               conflict = true;
               break;
             }
@@ -2769,10 +2735,36 @@ class ExplorerSession {
     };
 
     std::set<uint64_t> state_recovery_sids;
+    for (const auto& [sid, _] : valid_site_rsp)
+      state_recovery_sids.insert(sid);
     for (const auto& [sid, _] : valid_site_regs)
       state_recovery_sids.insert(sid);
     for (const auto& [sid, _] : valid_site_mem)
       state_recovery_sids.insert(sid);
+
+    // Precompute compatible cycle ancestors from untouched pre-recovery snapshots before any
+    // `recover_site_*` call mutates `site.state_snapshot`.
+    std::map<std::pair<uint64_t, VA>, std::vector<uint32_t>> compat_by_site_target;
+    auto precompute_compat = [&](uint64_t sid, VA target_va) {
+      if (compat_by_site_target.contains({sid, target_va})) return;
+      const WalkNode* sn = walk_->find_site_node(sid);
+      if (!sn || !sn->term.open_site) return;
+      const std::unordered_set<uint32_t>& ancestors = get_ancestors(sid, sn->id);
+      compat_by_site_target.emplace(std::make_pair(sid, target_va),
+                                    collect_compat_ancs(sid, *sn->term.open_site, ancestors, target_va));
+    };
+    if (planned_targets_by_sid) {
+      for (uint64_t sid : state_recovery_sids) {
+        if (auto tit = planned_targets_by_sid->find(sid); tit != planned_targets_by_sid->end()) {
+          for (VA tva : tit->second) {
+            precompute_compat(sid, tva);
+          }
+        }
+      }
+    }
+    for (const auto& [key, _] : valid_case_regs) {
+      precompute_compat(key.first, key.second);
+    }
 
     for (uint64_t sid : state_recovery_sids) {
       const WalkNode* sn = walk_->find_site_node(sid);
@@ -2781,18 +2773,23 @@ class ExplorerSession {
       if (auto mit = valid_site_mem.find(sid); mit != valid_site_mem.end()) {
         eff_mem = &mit->second;
       }
-      const std::unordered_set<uint32_t>& ancestors = get_ancestors(sid, sn->id);
       bool any_target_compat = false;
       std::vector<uint32_t> all_compat_ancs;
       if (planned_targets_by_sid) {
         if (auto tit = planned_targets_by_sid->find(sid); tit != planned_targets_by_sid->end()) {
           for (VA tva : tit->second) {
-            auto eff_regs = build_eff_regs(*sn->term.open_site, sid, tva);
-            auto compat = collect_compat_ancs(*sn->term.open_site, ancestors, tva, eff_regs, eff_mem);
-            if (!compat.empty()) {
+            if (auto cit = compat_by_site_target.find({sid, tva});
+                cit != compat_by_site_target.end() && !cit->second.empty()) {
               any_target_compat = true;
-              all_compat_ancs.insert(all_compat_ancs.end(), compat.begin(), compat.end());
+              all_compat_ancs.insert(all_compat_ancs.end(), cit->second.begin(), cit->second.end());
             }
+          }
+        }
+      }
+      if (auto sp_it = valid_site_rsp.find(sid); sp_it != valid_site_rsp.end()) {
+        if (!any_target_compat || matches_compat_anc_invariant_reg(all_compat_ancs, sp_off, sp_it->second.first)) {
+          if (!sn->term.open_site->state_snapshot.read_known_reg(sp_off, pb).has_value()) {
+            walk_->recover_site_rsp(sid, sp_it->second.first, sp_it->second.second);
           }
         }
       }
@@ -2843,15 +2840,10 @@ class ExplorerSession {
       const auto [sid, target_va] = key;
       const WalkNode* sn = walk_->find_site_node(sid);
       if (!sn || !sn->term.open_site) continue;
-      const std::map<VA, uint8_t>* eff_mem = nullptr;
-      if (auto mit = valid_site_mem.find(sid); mit != valid_site_mem.end()) {
-        eff_mem = &mit->second;
-      }
-      const std::unordered_set<uint32_t>& ancestors = get_ancestors(sid, sn->id);
-      auto eff_regs = build_eff_regs(*sn->term.open_site, sid, target_va);
-      auto compat = collect_compat_ancs(*sn->term.open_site, ancestors, target_va, eff_regs, eff_mem);
+      auto cit = compat_by_site_target.find({sid, target_va});
+      const std::vector<uint32_t>* compat = (cit != compat_by_site_target.end()) ? &cit->second : nullptr;
       for (const auto& [coff, pr] : case_regs_vec) {
-        if (!compat.empty() && !matches_compat_anc_invariant_reg(compat, coff, pr.first)) {
+        if (compat && !compat->empty() && !matches_compat_anc_invariant_reg(*compat, coff, pr.first)) {
           continue;
         }
         if (!sn->term.open_site->state_snapshot.read_known_reg(coff, pb).has_value()) {
@@ -2863,7 +2855,8 @@ class ExplorerSession {
 
   void recover_constant_state_for_sites(
       const std::unordered_set<uint64_t>& candidate_sids, const std::unordered_set<uint64_t>& gpr_candidate_sids,
-      bool force_relift, const std::unordered_map<uint64_t, std::vector<VA>>* planned_targets_by_sid = nullptr) {
+      bool force_relift, const std::unordered_map<uint64_t, std::vector<VA>>* planned_targets_by_sid = nullptr,
+      const FrozenSiteSnapshotMap* caller_frozen = nullptr) {
     const bool want_rsp = env_->opts().indirect.recover_rsp_on_resume;
     const bool want_gprs = env_->opts().indirect.recover_regs && !gpr_candidate_sids.empty();
     const bool has_mem_keys = has_mem_key_exprs();
@@ -2885,6 +2878,13 @@ class ExplorerSession {
       if (needs_gpr) active_gpr_sids.insert(sid);
     }
     if (probe_sids.empty()) return;
+
+    std::optional<FrozenSiteSnapshotMap> local_frozen;
+    const FrozenSiteSnapshotMap* frozen_ptr = caller_frozen;
+    if (!frozen_ptr) {
+      local_frozen = snapshot_open_sites(probe_sids);
+      frozen_ptr = &*local_frozen;
+    }
 
     if (!last_raw_lift_ || !last_raw_lift_->module || force_relift) {
       last_raw_lift_ = lift_eval_walk(*walk_, fname_, /*attach_site_bundles=*/true);
@@ -2913,7 +2913,8 @@ class ExplorerSession {
     }
 
     probe_site_state_from_func(*cfn, probe_sids, last_bname_to_site_id_,
-                               active_gpr_sids.empty() ? nullptr : &active_gpr_sids, planned_targets_by_sid);
+                               active_gpr_sids.empty() ? nullptr : &active_gpr_sids, planned_targets_by_sid,
+                               frozen_ptr);
 
     if (env_->opts().indirect.refine_fold_luts && has_const_overlay_region(env_->overlay()) && has_as1_int_load(*cfn)) {
       bool needs_lut_probe = !active_gpr_sids.empty();
@@ -2938,7 +2939,8 @@ class ExplorerSession {
             run_lut_clone_opt(*lut_cloned, *lut_cfn, env_->arch(), env_->overlay(),
                               /*allow_alloca_fwd=*/!lut_anchored);
             probe_site_state_from_func(*lut_cfn, probe_sids, last_bname_to_site_id_,
-                                       active_gpr_sids.empty() ? nullptr : &active_gpr_sids, planned_targets_by_sid);
+                                       active_gpr_sids.empty() ? nullptr : &active_gpr_sids, planned_targets_by_sid,
+                                       frozen_ptr);
           } else {
             hit_refine_block_cap_ = true;
           }
@@ -2956,7 +2958,7 @@ class ExplorerSession {
     return false;
   }
 
-  void run_indirect_refinement_rounds() {
+  void run_indirect_refinement_rounds(bool allow_state_recovery = true) {
     const auto& ind = env_->opts().indirect;
     if (ind.max_rounds == 0 || (!ind.finite_domain && !ind.use_smt)) return;
 
@@ -2964,6 +2966,9 @@ class ExplorerSession {
       if (!has_auto_resolvable_open_site() || walk_->nodes_emitted() >= env_->opts().budgets.max_nodes) {
         break;
       }
+
+      const FrozenSiteSnapshotMap round_frozen_snaps =
+          allow_state_recovery ? snapshot_all_open_sites() : FrozenSiteSnapshotMap{};
 
       EvalLiftResult lifted = lift_eval_walk(*walk_, fname_, /*attach_site_bundles=*/true);
       llvm::Module& raw_mod = lifted.module->module();
@@ -3056,7 +3061,7 @@ class ExplorerSession {
             if (ind.refine_fold_luts && has_const_overlay_region(env_->overlay()) && has_as1_int_load(*cfn) &&
                 (resolved_by_sid.empty() || any_unresolved || (ind.recover_regs && !resolved_by_sid.empty()))) {
               // Probe fast-resolved sites on `*cfn` before replacing `opt_cloned` with the LUT clone.
-              if (!resolved_by_sid.empty()) {
+              if (allow_state_recovery && !resolved_by_sid.empty()) {
                 std::unordered_set<uint64_t> fast_sids;
                 std::unordered_set<uint64_t> fast_gpr_sids;
                 std::unordered_map<uint64_t, std::vector<VA>> fast_planned;
@@ -3066,7 +3071,8 @@ class ExplorerSession {
                   fast_planned[sid] = vas;
                 }
                 probe_site_state_from_func(*cfn, fast_sids, bname_to_sid,
-                                           fast_gpr_sids.empty() ? nullptr : &fast_gpr_sids, &fast_planned);
+                                           fast_gpr_sids.empty() ? nullptr : &fast_gpr_sids, &fast_planned,
+                                           &round_frozen_snaps);
               }
               auto lut_cloned = llvm::CloneModule(raw_mod);
               if (auto* lut_cfn = lut_cloned->getFunction(fname_)) {
@@ -3108,7 +3114,7 @@ class ExplorerSession {
         }
       }
 
-      if (!resolved_by_sid.empty() && opt_cfn) {
+      if (allow_state_recovery && !resolved_by_sid.empty() && opt_cfn) {
         std::unordered_set<uint64_t> resolved_sids;
         std::unordered_set<uint64_t> gpr_sids;
         std::unordered_map<uint64_t, std::vector<VA>> planned_targets_by_sid;
@@ -3121,7 +3127,7 @@ class ExplorerSession {
           planned_targets_by_sid[sid] = vas;
         }
         probe_site_state_from_func(*opt_cfn, resolved_sids, bname_to_sid, gpr_sids.empty() ? nullptr : &gpr_sids,
-                                   &planned_targets_by_sid);
+                                   &planned_targets_by_sid, &round_frozen_snaps);
       }
 
       std::vector<PendingCycleSwitch> round_cycles;

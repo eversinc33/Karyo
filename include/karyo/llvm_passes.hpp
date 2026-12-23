@@ -9,6 +9,7 @@
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringRef.h>
 #include <llvm/IR/PassManager.h>
+#include <llvm/IR/ValueHandle.h>
 #include <llvm/Passes/PassBuilder.h>
 
 #include <cstdint>
@@ -18,6 +19,8 @@
 #include <vector>
 
 namespace llvm {
+class AllocaInst;
+class Function;
 class IRBuilderBase;
 class LoadInst;
 class SwitchInst;
@@ -64,6 +67,32 @@ uint32_t eliminate_dead_allocas(llvm::Module& mod);
 /// Rewrites surviving synthetic concolic stack VAs (recorded in `!karyo.local_frame`)
 /// and frame-derived `addrspace(1)` accesses onto a local `addrspace(0)` stack frame alloca.
 uint32_t localize_stack_frame(llvm::Module& mod, Arch arch);
+
+/// Configuration for single-function stack-frame compaction (`compact_stack_frame_in_func`).
+struct StackCompactionOptions {
+  std::string target_alloca_name;
+  std::optional<VA> arena_base;
+  std::optional<VA> stack_top;
+  const std::vector<llvm::WeakVH>* call_ret_push_stores = nullptr;
+};
+
+/// Result of single-function stack-frame compaction (`compact_stack_frame_in_func`).
+struct StackCompactionResult {
+  bool changed = false;
+  llvm::AllocaInst* new_frame_alloca = nullptr;
+  uint64_t esc_lo = 0;
+  uint64_t esc_sz = 0;
+};
+
+/// Partitions and compacts a static byte-array stack-frame alloca in `fn` into a tight escaped
+/// frame (`%karyo_cstack_frame`) and an unescaped private slice (`%karyo_cstack_priv`), eliding
+/// dead self-stores and dead call return-address pushes while failing closed on unbounded escapes.
+StackCompactionResult compact_stack_frame_in_func(llvm::Function& fn, Arch arch,
+                                                  const StackCompactionOptions& opts = {});
+
+/// Runs stack-frame compaction across all defined functions in `mod`, honoring and updating
+/// `!karyo.local_frame` metadata (module-level or per-function) when present.
+uint32_t compact_stack_frame(llvm::Module& mod, Arch arch);
 
 /// Rewrites `addrspace(1)` loads/stores in `fn` whose pointer is provably derived from `base_alloca`
 /// into `addrspace(0)` GEPs off `base_alloca`, returning the number of rewritten instructions.
@@ -355,6 +384,16 @@ struct LocalizeStackFramePass : llvm::PassInfoMixin<LocalizeStackFramePass> {
   }
 };
 
+struct CompactStackFramePass : llvm::PassInfoMixin<CompactStackFramePass> {
+  Arch arch = Arch::X86_64;
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::compact_stack_frame(mod, arch) == 0) return llvm::PreservedAnalyses::all();
+    llvm::PreservedAnalyses pa;
+    pa.preserveSet<llvm::CFGAnalyses>();
+    return pa;
+  }
+};
+
 struct ScalarizeAllocasPass : llvm::PassInfoMixin<ScalarizeAllocasPass> {
   uint64_t max_bytes = 128;
   bool assume_isolated_slots = false;
@@ -448,9 +487,9 @@ inline bool is_karyo_pass_name(llvm::StringRef name) {
          base == "finite_set_prop" || base == "flag_compare_fold" || base == "cobra_mba" || base == "smt_opaque_pred" ||
          base == "smt_branch_cmp" || base == "smt_indirect_br" || base == "cleanup_split_phis" ||
          base == "forward_alloca_loads" || base == "dead_alloca_stores" || base == "dead_alloca" ||
-         base == "localize_stack_frame" || base == "scalarize_allocas" || base == "prune_dead_clobber_ranges" ||
-         base == "prune_covered_switches" || base == "canonicalize_constant_calls" || base == "strip_dead_timing" ||
-         base == "strip_site_bundles";
+         base == "localize_stack_frame" || base == "compact_stack_frame" || base == "scalarize_allocas" ||
+         base == "prune_dead_clobber_ranges" || base == "prune_covered_switches" ||
+         base == "canonicalize_constant_calls" || base == "strip_dead_timing" || base == "strip_site_bundles";
 }
 
 /// Register all Karyo `PassInfoMixin` passes on an LLVM `PassBuilder` so they compose natively
@@ -634,6 +673,11 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
     if (base == "localize_stack_frame") {
       if (!params.empty()) return false;
       mpm.addPass(LocalizeStackFramePass{{}, arch});
+      return true;
+    }
+    if (base == "compact_stack_frame") {
+      if (!params.empty()) return false;
+      mpm.addPass(CompactStackFramePass{{}, arch});
       return true;
     }
     if (base == "scalarize_allocas") {

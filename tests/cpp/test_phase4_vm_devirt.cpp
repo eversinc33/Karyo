@@ -1234,11 +1234,15 @@ TEST(Phase4VMDevirtTest, ResumeRecoversShadowStackVmContextSlots) {
   karyo::Disassembler dis64(karyo::Arch::X86_64);
   karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
 
-  // 1. Shared VM handler keyed by `[r12 + 0x10]`: opaque predicate temporarily symbolizes `r12`
-  // before writing selector `0x5555666677778888` to `[r12 + 0x10]` and jumping indirectly back
-  // into the same shared handler. After optimizing `r1.module` with `keep_site_bundles = true`,
-  // `resume(resume_module=...)` recovers BOTH `R12` and `[r12 + 0x10]`, avoiding a fake self-loop.
-  {
+  // 1a. Shared VM handler keyed by `(rsi, [r12 + 0x10])`: phase1 advances VPC `rsi += 8`,
+  // opaque predicate temporarily symbolizes `r12` before writing selector `0x5555666677778888`
+  // to `[r12 + 0x10]` and jumping indirectly back into the same shared handler. Because pre-recovery
+  // `rsi` already distinguishes phase2 from phase1's ancestor, `resume(resume_module=...)` recovers
+  // BOTH `R12` and `[r12 + 0x10]` in a single round.
+  // 1b. When `rsi` is unchanged (`0x140002000`), pre-recovery state cannot rule out a cycle back
+  // to the phase1 ancestor; the tightened cycle-probe guard conservatively withholds the disagreeing
+  // `[r12 + 0x10]` while still recovering invariant `R12`, and `prune_dead_sites` closes the dead arm.
+  for (bool advance_vpc : {true, false}) {
     std::vector<uint8_t> text(0x180, 0xCC);
     {
       std::vector<uint8_t> entry;
@@ -1281,6 +1285,9 @@ TEST(Phase4VMDevirtTest, ResumeRecoversShadowStackVmContextSlots) {
       // phase1:
       const size_t phase1_off = handler.size();
       handler[je_disp] = static_cast<uint8_t>(phase1_off - (je_disp + 1));
+      if (advance_vpc) {
+        emit({0x48, 0x83, 0xC6, 0x08});  // add rsi, 8
+      }
       emit({0x48, 0x89, 0xC8});        // mov rax, rcx
       emit({0x48, 0x0F, 0xAF, 0xC1});  // imul rax, rcx
       emit({0xA8, 0x02});              // test al, 2
@@ -1330,9 +1337,25 @@ TEST(Phase4VMDevirtTest, ResumeRecoversShadowStackVmContextSlots) {
     ro.site_targets[r1.jump_indirect_sites[0].site_id] = {0x140001080ULL};
     auto r2 = ex.resume(ov, r1.session, ro);
     ASSERT_NE(r2.module, nullptr);
-    EXPECT_TRUE(r2.jump_indirect_sites.empty());
     const std::string ir2 = r2.module->to_ir_string();
     EXPECT_NE(ir2.find("ret i64 " + std::to_string(0x5555666677778888ULL)), std::string::npos) << ir2;
+    if (advance_vpc) {
+      EXPECT_TRUE(r2.jump_indirect_sites.empty());
+    } else {
+      // Tightened cycle-probe guard withheld disagreeing `[r12 + 0x10]`, so the dead `je phase1`
+      // branch was walked in `r2` and folded away in `r2.module`; pruning dead sites closes cleanly.
+      EXPECT_FALSE(r2.jump_indirect_sites.empty());
+      karyo::ConcolicResumeOptions ro_prune;
+      ro_prune.resume_module = std::move(r2.module);
+      for (const auto& s : r2.jump_indirect_sites) {
+        ro_prune.prune_dead_sites.insert(s.site_id);
+      }
+      auto r3 = ex.resume(ov, r2.session, ro_prune);
+      ASSERT_NE(r3.module, nullptr);
+      EXPECT_TRUE(r3.jump_indirect_sites.empty());
+      const std::string ir3 = r3.module->to_ir_string();
+      EXPECT_NE(ir3.find("ret i64 " + std::to_string(0x5555666677778888ULL)), std::string::npos) << ir3;
+    }
   }
 
   // 2. Negative soundness test: entry-block zero-`memset` must NOT fabricate `0` for unwritten local
@@ -2124,4 +2147,358 @@ TEST(ConcolicSoundnessTest, ResumePlan2DoesNotHijackSiblingSiteSharingInsnVa) {
                   "(i64 5368713312, i64 5368713232)\n"
                   "  unreachable\n"
                   "}\n");
+}
+
+TEST(Phase4VMDevirtTest, CycleProbeGuardRejectsIter0KeyConflictAndProbeOptOut) {
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
+
+  // Part 1: End-to-end adversarial cycle-probe guard regression:
+  // Ancestor `anc` at `0x140001080` has `vpc = rsi = 0x140002000`, `key_exprs[0] = r10 = 0`,
+  // and `anc.entry_state[rbx] = 0`. On iteration 0, `0x140001080` sets `rbx = 777` and updates
+  // `rsi` (`vpc`) and `r10` (`key_exprs[0]`), then passes through an opaque predicate `(rcx*rcx) & 2`
+  // whose dead arm perturbs `rsi`, `r10`, and `rbx` so all three are UNKNOWN in `site.state_snapshot`
+  // at `jmp rdx`. After `smt_opaque_pred` folds away the dead arm, `resume_module` carries iteration-0
+  // constants `(rsi = 0x140002008, r10 = 1, rbx = 777)`. When resuming `site_targets = {0x140001080}`,
+  // pre-recovery `site.state_snapshot` cannot disqualify `anc`, so the tightened cycle guard MUST keep
+  // `anc` in `compat` and reject `rbx = 777` (keeping both `ret i64 777` and `ret i64 999` alive in
+  // `post_opt.level = None`, rather than poisoning `site.state_snapshot` with `rbx = 777`!).
+  for (bool use_vpc_conflict : {true, false}) {
+    std::vector<uint8_t> text(0x180, 0xCC);
+    {
+      std::vector<uint8_t> entry;
+      auto emit = [&](std::initializer_list<uint8_t> b) { entry.insert(entry.end(), b); };
+      auto emit_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i)
+          entry.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+      };
+      emit({0x31, 0xDB});        // xor ebx, ebx (rbx = 0)
+      emit({0x45, 0x31, 0xD2});  // xor r10d, r10d (r10 = 0)
+      emit({0x48, 0xBE});        // movabs rsi, 0x140002000
+      emit_u64(0x140002000ULL);
+      emit({0xE9, 0, 0, 0, 0});  // jmp 0x140001080
+      const int32_t rel = static_cast<int32_t>(0x80) - static_cast<int32_t>(entry.size());
+      std::memcpy(entry.data() + entry.size() - 4, &rel, 4);
+      ASSERT_LT(entry.size(), 0x80u);
+      std::copy(entry.begin(), entry.end(), text.begin());
+    }
+    {
+      std::vector<uint8_t> handler;
+      auto emit = [&](std::initializer_list<uint8_t> b) { handler.insert(handler.end(), b); };
+      // 0x140001080:
+      //   test rbx, rbx; jz iter0
+      //   cmp rbx, 777; je ret_777
+      //   mov eax, 999; ret
+      // ret_777:
+      //   mov eax, 777; ret
+      // iter0:
+      //   xor r8d, r8d
+      //   mov rax, rcx; imul rax, rcx; test al, 2; jz join_bb
+      //   mov r8d, 16; jmp join_bb
+      // join_bb:               (both arms share identical NodeKey so they merge into 1 site!)
+      //   mov ebx, 777; add rbx, r8
+      //   if (use_vpc_conflict) { add rsi, 8; add rsi, r8; } else { add r10, 1; add r10, r8; }
+      //   jmp rdx
+      emit({0x48, 0x85, 0xDB});  // test rbx, rbx
+      emit({0x74, 0x00});        // jz iter0
+      const size_t jz_iter0 = handler.size() - 1;
+      emit({0x48, 0x81, 0xFB, 0x09, 0x03, 0x00, 0x00});  // cmp rbx, 777
+      emit({0x74, 0x00});                                // je ret_777
+      const size_t je_777 = handler.size() - 1;
+      emit({0xB8, 0xE7, 0x03, 0x00, 0x00});  // mov eax, 999
+      emit({0xC3});                          // ret
+      const size_t off_777 = handler.size();
+      handler[je_777] = static_cast<uint8_t>(off_777 - (je_777 + 1));
+      emit({0xB8, 0x09, 0x03, 0x00, 0x00});  // mov eax, 777
+      emit({0xC3});                          // ret
+      const size_t off_iter0 = handler.size();
+      handler[jz_iter0] = static_cast<uint8_t>(off_iter0 - (jz_iter0 + 1));
+      emit({0x45, 0x31, 0xC0});        // xor r8d, r8d
+      emit({0x48, 0x89, 0xC8});        // mov rax, rcx
+      emit({0x48, 0x0F, 0xAF, 0xC1});  // imul rax, rcx
+      emit({0xA8, 0x02});              // test al, 2
+      emit({0x74, 0x00});              // jz join_bb
+      const size_t jz_join = handler.size() - 1;
+      emit({0x41, 0xB8, 0x10, 0x00, 0x00, 0x00});  // mov r8d, 16 (dead arm)
+      emit({0xEB, 0x00});                          // jmp join_bb
+      const size_t off_join = handler.size();
+      handler[jz_join] = static_cast<uint8_t>(off_join - (jz_join + 1));
+      emit({0xBB, 0x09, 0x03, 0x00, 0x00});  // mov ebx, 777
+      emit({0x4C, 0x01, 0xC3});              // add rbx, r8
+      if (use_vpc_conflict) {
+        emit({0x48, 0x83, 0xC6, 0x08});  // add rsi, 8
+        emit({0x4C, 0x01, 0xC6});        // add rsi, r8
+      } else {
+        emit({0x49, 0x83, 0xC2, 0x01});  // add r10, 1
+        emit({0x4D, 0x01, 0xC2});        // add r10, r8
+      }
+      emit({0xFF, 0xE2});  // jmp rdx
+      ASSERT_LT(handler.size(), 0x100u);
+      std::copy(handler.begin(), handler.end(), text.begin() + 0x80);
+    }
+
+    auto pe = build_vm_pe64(text, {0});
+    auto img = karyo::PEImage::load_bytes(pe, "cycle_probe_guard.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "cycle_guard_fn";
+    opts.num_args = 2;
+    opts.budgets.max_node_splits = 0;
+    opts.node_key.vpc_expr = karyo::StateExpr::make_reg("rsi");
+    opts.node_key.key_exprs = {karyo::StateExpr::make_reg("r10")};
+    opts.indirect.max_rounds = 0;
+    opts.indirect.recover_regs = true;
+    opts.indirect.recover_rsp_on_resume = true;
+    opts.post_opt.level = karyo::ConcolicOptLevel::RegsOnly;
+    opts.post_opt.keep_site_bundles = true;
+
+    auto r1 = ex.explore(ov, opts);
+    ASSERT_NE(r1.module, nullptr);
+    ASSERT_EQ(r1.jump_indirect_sites.size(), 1u);
+    const uint64_t sid = r1.jump_indirect_sites[0].site_id;
+    r1.module->run_passes("smt_opaque_pred,function(simplifycfg,instcombine<max-iterations=4>,adce)");
+
+    karyo::ConcolicOptions opts_none = opts;
+    opts_none.post_opt.level = karyo::ConcolicOptLevel::None;
+    karyo::ConcolicResumeOptions ro;
+    ro.resume_module = std::move(r1.module);
+    ro.updated_options = opts_none;
+    ro.site_targets[sid] = {0x140001080ULL};
+    auto r2 = ex.resume(ov, r1.session, ro);
+    ASSERT_NE(r2.module, nullptr);
+    const std::string ir2 = r2.module->to_ir_string();
+    // If tentatively-probed `rsi` or `r10` had vacated `compat`, `rbx = 777` would have been stamped
+    // onto `site.state_snapshot`, eliminating the `ret i64 999` arm in raw lifted IR!
+    EXPECT_NE(ir2.find("ret i64 777"), std::string::npos) << ir2;
+    EXPECT_NE(ir2.find("ret i64 999"), std::string::npos) << ir2;
+  }
+
+  // Part 2: `probe_resume_ir_state = false` skips IR state recovery while still harvesting folded
+  // targets from `resume_module` (and honoring `site_targets` / `prune_dead_sites`).
+  {
+    std::vector<uint8_t> text(0x180, 0xCC);
+    {
+      // 0x140001000:
+      //   mov r12d, 0x1234
+      //   mov rax, rcx; imul rax, rcx; test al, 2; jz join_bb
+      //   add r12, 0x10; jmp join_bb
+      // join_bb:
+      //   jmp rdx
+      std::vector<uint8_t> entry;
+      auto emit = [&](std::initializer_list<uint8_t> b) { entry.insert(entry.end(), b); };
+      emit({0x41, 0xBC, 0x34, 0x12, 0x00, 0x00});  // mov r12d, 0x1234
+      emit({0x48, 0x89, 0xC8});                    // mov rax, rcx
+      emit({0x48, 0x0F, 0xAF, 0xC1});              // imul rax, rcx
+      emit({0xA8, 0x02});                          // test al, 2
+      emit({0x74, 0x00});                          // jz join_bb
+      const size_t jz_disp = entry.size() - 1;
+      emit({0x49, 0x83, 0xC4, 0x10});  // add r12, 0x10 (dead arm)
+      emit({0xEB, 0x00});              // jmp join_bb
+      const size_t join_off = entry.size();
+      entry[jz_disp] = static_cast<uint8_t>(join_off - (jz_disp + 1));
+      emit({0xFF, 0xE2});  // jmp rdx
+      ASSERT_LT(entry.size(), 0x80u);
+      std::copy(entry.begin(), entry.end(), text.begin());
+    }
+    {
+      // 0x140001080: cmp r12, 0x1234; je ret_111; mov eax, 222; ret; ret_111: mov eax, 111; ret
+      std::vector<uint8_t> handler;
+      auto emit = [&](std::initializer_list<uint8_t> b) { handler.insert(handler.end(), b); };
+      emit({0x49, 0x81, 0xFC, 0x34, 0x12, 0x00, 0x00});  // cmp r12, 0x1234
+      emit({0x74, 0x06});                                // je +6 -> ret_111
+      emit({0xB8, 222, 0, 0, 0});                        // mov eax, 222
+      emit({0xC3});                                      // ret
+      emit({0xB8, 111, 0, 0, 0});                        // mov eax, 111
+      emit({0xC3});                                      // ret
+      std::copy(handler.begin(), handler.end(), text.begin() + 0x80);
+    }
+
+    auto pe = build_vm_pe64(text, {0});
+    auto img = karyo::PEImage::load_bytes(pe, "probe_opt_out.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+
+    auto run_case = [&](bool probe_state) -> std::string {
+      karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+      karyo::ConcolicOptions opts;
+      opts.entry_va = 0x140001000ULL;
+      opts.func_name = "probe_opt_out_fn";
+      opts.num_args = 2;
+      opts.budgets.max_node_splits = 0;
+      opts.indirect.max_rounds = 0;
+      opts.indirect.recover_regs = true;
+      opts.indirect.recover_rsp_on_resume = true;
+      opts.post_opt.level = karyo::ConcolicOptLevel::None;
+      opts.post_opt.keep_site_bundles = true;
+
+      auto r1 = ex.explore(ov, opts);
+      EXPECT_EQ(r1.jump_indirect_sites.size(), 1u);
+      r1.module->run_passes("smt_opaque_pred,function(simplifycfg,instcombine<max-iterations=4>,adce)");
+
+      // Rewrite `@karyo.jump_indirect` arg0 in `r1.module` to constant `0x140001080` so `resume_module`
+      // supplies BOTH the folded target AND the constant `"karyo.regs"` bundle for `r12`.
+      auto* rfn = r1.module->module().getFunction("probe_opt_out_fn");
+      EXPECT_NE(rfn, nullptr);
+      auto* i64_ty = llvm::Type::getInt64Ty(r1.module->module().getContext());
+      for (llvm::BasicBlock& bb : *rfn) {
+        for (llvm::Instruction& inst : bb) {
+          if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst);
+              ci && ci->getCalledFunction() && ci->getCalledFunction()->getName() == karyo::intrinsics::kJumpIndirect) {
+            ci->setArgOperand(0, llvm::ConstantInt::get(i64_ty, 0x140001080ULL));
+          }
+        }
+      }
+
+      karyo::ConcolicOptions opts_none = opts;
+      opts_none.post_opt.level = karyo::ConcolicOptLevel::None;
+      karyo::ConcolicResumeOptions ro;
+      ro.resume_module = std::move(r1.module);
+      ro.updated_options = opts_none;
+      ro.probe_resume_ir_state = probe_state;
+      auto r2 = ex.resume(ov, r1.session, ro);
+      EXPECT_NE(r2.module, nullptr);
+      EXPECT_TRUE(r2.jump_indirect_sites.empty());
+      return r2.module ? r2.module->to_ir_string() : "";
+    };
+
+    const std::string ir_probed = run_case(/*probe_state=*/true);
+    EXPECT_NE(ir_probed.find("ret i64 111"), std::string::npos) << ir_probed;
+    EXPECT_EQ(ir_probed.find("ret i64 222"), std::string::npos) << ir_probed;
+
+    const std::string ir_skipped = run_case(/*probe_state=*/false);
+    EXPECT_NE(ir_skipped.find("ret i64 111"), std::string::npos) << ir_skipped;
+    EXPECT_NE(ir_skipped.find("ret i64 222"), std::string::npos) << ir_skipped;
+  }
+
+  // Part 3: Adversarial sequential-probe regression:
+  // Ancestor `anc` at `0x140001080` has memory key `key_exprs[0] = [r12 + 0x10] == 0`,
+  // `anc.entry_state[r12] == stack_top - 0x80`, `anc.entry_state[rbx] == 0`.
+  // On iteration 0, `[rsp + 0x10]` (`[stack_top - 0x70]`) is concretely written to `1` in
+  // `site.state_snapshot`, while `r12` (invariant `stack_top - 0x80` on iter 0) is symbolized by an
+  // opaque predicate and `rbx` (`777` on iter 0, NOT in `anc.entry_state`) is left symbolic in
+  // `resume_module` while `last_raw_lift_` clone also sees `rbx = 777` (or vice versa):
+  // Call 1 (`resume_module`) recovering invariant `r12` MUST NOT mutate the compatibility snapshot
+  // seen by Call 2 (`recover_constant_state_for_sites`), which otherwise would see `[r12+0x10] == 1 != 0`,
+  // vacate `compat`, and poison `site.state_snapshot` with `rbx = 777`!
+  {
+    std::vector<uint8_t> text(0x180, 0xCC);
+    {
+      std::vector<uint8_t> entry;
+      auto emit = [&](std::initializer_list<uint8_t> b) { entry.insert(entry.end(), b); };
+      emit({0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00});              // sub rsp, 0x80
+      emit({0x49, 0x89, 0xE4});                                      // mov r12, rsp
+      emit({0x31, 0xDB});                                            // xor ebx, ebx (rbx = 0)
+      emit({0x49, 0xC7, 0x44, 0x24, 0x10, 0x00, 0x00, 0x00, 0x00});  // mov qword ptr [r12 + 0x10], 0
+      emit({0xE9, 0, 0, 0, 0});                                      // jmp 0x140001080
+      const int32_t rel = static_cast<int32_t>(0x80) - static_cast<int32_t>(entry.size());
+      std::memcpy(entry.data() + entry.size() - 4, &rel, 4);
+      ASSERT_LT(entry.size(), 0x80u);
+      std::copy(entry.begin(), entry.end(), text.begin());
+    }
+    {
+      std::vector<uint8_t> handler;
+      auto emit = [&](std::initializer_list<uint8_t> b) { handler.insert(handler.end(), b); };
+      // 0x140001080:
+      //   test rbx, rbx; jz iter0
+      //   cmp rbx, 777; je ret_777
+      //   mov eax, 999; add rsp, 0x80; ret
+      // ret_777:
+      //   mov eax, 777; add rsp, 0x80; ret
+      // iter0:
+      //   mov qword ptr [rsp + 0x10], 1   ; KNOWN in site.state_snapshot!
+      //   xor r8d, r8d
+      //   mov rax, rcx; imul rax, rcx; test al, 2; jz join_bb
+      //   mov r8d, 16; jmp join_bb
+      // join_bb:
+      //   add r12, r8                      ; symbolic in site.state_snapshot, folds to stack_top-0x80 in resume_ir!
+      //   mov ebx, 777; add rbx, r8        ; symbolic in site.state_snapshot, folds to 777!
+      //   jmp rdx
+      emit({0x48, 0x85, 0xDB});  // test rbx, rbx
+      emit({0x74, 0x00});        // jz iter0
+      const size_t jz_iter0 = handler.size() - 1;
+      emit({0x48, 0x81, 0xFB, 0x09, 0x03, 0x00, 0x00});  // cmp rbx, 777
+      emit({0x74, 0x00});                                // je ret_777
+      const size_t je_777 = handler.size() - 1;
+      emit({0xB8, 0xE7, 0x03, 0x00, 0x00});              // mov eax, 999
+      emit({0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00});  // add rsp, 0x80
+      emit({0xC3});                                      // ret
+      const size_t off_777 = handler.size();
+      handler[je_777] = static_cast<uint8_t>(off_777 - (je_777 + 1));
+      emit({0xB8, 0x09, 0x03, 0x00, 0x00});              // mov eax, 777
+      emit({0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00});  // add rsp, 0x80
+      emit({0xC3});                                      // ret
+      const size_t off_iter0 = handler.size();
+      handler[jz_iter0] = static_cast<uint8_t>(off_iter0 - (jz_iter0 + 1));
+      emit({0x48, 0xC7, 0x44, 0x24, 0x10, 0x01, 0x00, 0x00, 0x00});  // mov qword ptr [rsp + 0x10], 1
+      emit({0x45, 0x31, 0xC0});                                      // xor r8d, r8d
+      emit({0x48, 0x89, 0xC8});                                      // mov rax, rcx
+      emit({0x48, 0x0F, 0xAF, 0xC1});                                // imul rax, rcx
+      emit({0xA8, 0x02});                                            // test al, 2
+      emit({0x74, 0x00});                                            // jz join_bb
+      const size_t jz_join = handler.size() - 1;
+      emit({0x41, 0xB8, 0x10, 0x00, 0x00, 0x00});  // mov r8d, 16 (dead arm)
+      emit({0xEB, 0x00});                          // jmp join_bb
+      const size_t off_join = handler.size();
+      handler[jz_join] = static_cast<uint8_t>(off_join - (jz_join + 1));
+      emit({0x4D, 0x01, 0xC4});              // add r12, r8
+      emit({0xBB, 0x09, 0x03, 0x00, 0x00});  // mov ebx, 777
+      emit({0x4C, 0x01, 0xC3});              // add rbx, r8
+      emit({0xFF, 0xE2});                    // jmp rdx
+      ASSERT_LT(handler.size(), 0x100u);
+      std::copy(handler.begin(), handler.end(), text.begin() + 0x80);
+    }
+
+    auto pe = build_vm_pe64(text, {0});
+    auto img = karyo::PEImage::load_bytes(pe, "seq_probe_guard.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "seq_probe_fn";
+    opts.num_args = 2;
+    opts.budgets.max_node_splits = 0;
+    opts.node_key.key_exprs = {karyo::StateExpr::make_mem(
+        karyo::StateExpr::make_bin(karyo::StateExprKind::Add, karyo::StateExpr::make_reg("r12"),
+                                   karyo::StateExpr::make_const(0x10)),
+        8)};
+    opts.indirect.max_rounds = 0;
+    opts.indirect.recover_regs = true;
+    opts.indirect.recover_rsp_on_resume = true;
+    opts.post_opt.level = karyo::ConcolicOptLevel::None;
+    opts.post_opt.keep_site_bundles = true;
+
+    auto r1 = ex.explore(ov, opts);
+    ASSERT_NE(r1.module, nullptr);
+    ASSERT_EQ(r1.jump_indirect_sites.size(), 1u);
+    const uint64_t sid = r1.jump_indirect_sites[0].site_id;
+    // Clone `r1.module` and simplify it to produce `resume_module` with constant `r12` and `rbx = 777`.
+    r1.module->run_passes("smt_opaque_pred,function(simplifycfg,instcombine<max-iterations=4>,adce)");
+
+    // Add a second defined function to `resume_module` (identical clone) so `resume()` invokes
+    // `probe_site_state_from_func` TWICE in sequence on `resume_module`!
+    // Pass 1 recovers invariant `r12` (matching `anc.entry_state[r12]`); Pass 2 MUST still see the
+    // frozen pre-probe snapshot (where `r12` was unknown) and MUST NOT vacate `compat` to stamp `rbx = 777`!
+    std::string ir_single = r1.module->to_ir_string();
+    auto copy_lm = karyo::LiftedModule::from_ir(ir_single, karyo::Arch::X86_64, opts.entry_va);
+    ASSERT_NE(copy_lm, nullptr);
+    auto* cloned_fn = copy_lm->module().getFunction("seq_probe_fn");
+    ASSERT_NE(cloned_fn, nullptr);
+    cloned_fn->setName("seq_probe_fn_pass2");
+    r1.module->link(*copy_lm);
+
+    karyo::ConcolicOptions opts_none = opts;
+    opts_none.post_opt.level = karyo::ConcolicOptLevel::None;
+    karyo::ConcolicResumeOptions ro;
+    ro.resume_module = std::move(r1.module);
+    ro.updated_options = opts_none;
+    ro.site_targets[sid] = {0x140001080ULL};
+    auto r2 = ex.resume(ov, r1.session, ro);
+    ASSERT_NE(r2.module, nullptr);
+    const std::string ir2 = r2.module->to_ir_string();
+    EXPECT_NE(ir2.find("ret i64 777"), std::string::npos) << ir2;
+    EXPECT_NE(ir2.find("ret i64 999"), std::string::npos) << ir2;
+  }
 }

@@ -414,6 +414,7 @@ class ConcolicSession:
         site_targets: Optional[Dict[Union[int, str], Sequence[int]]] = None,
         prune_dead_sites: Optional[Iterable[int]] = None,
         overlay: Optional["OverlayMap"] = None,
+        probe_resume_ir_state: bool = True,
     ) -> "ConcolicResult":
         if self._consumed:
             raise ValueError("ConcolicSession has already been consumed by a prior resume()")
@@ -428,6 +429,7 @@ class ConcolicSession:
             site_targets=site_targets,
             prune_dead_sites=prune_dead_sites,
             overlay=overlay,
+            probe_resume_ir_state=probe_resume_ir_state,
         )
         self._consumed = True
         return res
@@ -477,6 +479,7 @@ class ConcolicResult:
         site_targets: Optional[Dict[Union[int, str], Sequence[int]]] = None,
         prune_dead_sites: Optional[Iterable[int]] = None,
         overlay: Optional["OverlayMap"] = None,
+        probe_resume_ir_state: bool = True,
     ) -> "ConcolicResult":
         if self.session is None:
             raise ValueError("ConcolicResult does not carry an active ConcolicSession")
@@ -486,6 +489,7 @@ class ConcolicResult:
             site_targets=site_targets,
             prune_dead_sites=prune_dead_sites,
             overlay=overlay,
+            probe_resume_ir_state=probe_resume_ir_state,
         )
 
 

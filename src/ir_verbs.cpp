@@ -3,6 +3,7 @@
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
+#include <karyo/win32_abi_db.hpp>
 
 #include "passes/cfg_rewrite.hpp"
 
@@ -100,6 +101,17 @@ std::string value_display_name(const llvm::Value* v, llvm::ModuleSlotTracker& ms
 std::string strip_leading_at(const std::string& s) {
   if (!s.empty() && s[0] == '@') return s.substr(1);
   return s;
+}
+
+constexpr unsigned kMaxKnownApiArity = 32;
+
+bool has_incompatible_call_param_abi_attr(const llvm::AttributeList& attrs, unsigned arg_idx) {
+  return attrs.hasParamAttr(arg_idx, llvm::Attribute::ByVal) ||
+         attrs.hasParamAttr(arg_idx, llvm::Attribute::StructRet) ||
+         attrs.hasParamAttr(arg_idx, llvm::Attribute::InAlloca) ||
+         attrs.hasParamAttr(arg_idx, llvm::Attribute::Preallocated) ||
+         attrs.hasParamAttr(arg_idx, llvm::Attribute::SwiftSelf) ||
+         attrs.hasParamAttr(arg_idx, llvm::Attribute::SwiftError);
 }
 
 bool is_value_op(IRTransactionOpKind kind) {
@@ -352,7 +364,7 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
   std::vector<std::vector<llvm::Instruction*>> bb_insts(bbs.size());
   std::vector<bool> bb_indexed(bbs.size(), false);
 
-  std::vector<llvm::WeakVH> resolved_insts;
+  std::vector<llvm::WeakTrackingVH> resolved_insts;
   resolved_insts.reserve(ops.size());
 
   std::unordered_map<llvm::Instruction*, size_t> value_op_idx;
@@ -538,7 +550,7 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
 
   for (size_t idx = 0; idx < ops.size(); ++idx) {
     const IRTransactionOp& op = ops[idx];
-    auto* I = llvm::dyn_cast_or_null<llvm::Instruction>(resolved_insts[idx]);
+    auto* I = llvm::dyn_cast_or_null<llvm::Instruction>(static_cast<llvm::Value*>(resolved_insts[idx]));
     if (!I) continue;
 
     switch (op.kind) {
@@ -570,20 +582,223 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
       }
       case IRTransactionOpKind::ReplaceSymbolAddr: {
         if (!value_replaced.insert(I).second) break;
-        std::string sym_name = strip_leading_at(op.str_arg1);
-        llvm::GlobalValue* sym_gv = mod_->getNamedValue(sym_name);
-        if (!sym_gv) {
-          auto* fty = llvm::FunctionType::get(I->getType(), /*isVarArg=*/true);
+        const std::string sym_name = strip_leading_at(op.str_arg1);
+        const unsigned ptr_bits = arch_ptr_size(arch_) * 8u;
+        llvm::Type* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits);
+
+        std::optional<Win32ApiSig> known_sig;
+        llvm::CallingConv::ID target_cc = llvm::CallingConv::C;
+        unsigned target_arity = 0;
+        if (I->getType() == iptr_ty && sym_name.starts_with(intrinsics::kSymIatPrefix) &&
+            sym_name.size() > intrinsics::kSymIatPrefix.size()) {
+          const std::string_view api_name = std::string_view(sym_name).substr(intrinsics::kSymIatPrefix.size());
+          if (auto sig = lookup_win32_api(api_name);
+              sig && sig->has_known_arity() && !(arch_ == Arch::X86 && sig->is_x64_only)) {
+            bool arity_valid = true;
+            if (arch_ == Arch::X86) {
+              if (sig->is_fastcall) {
+                target_cc = llvm::CallingConv::X86_FastCall;
+                const uint32_t pop_bytes = sig->x86_stdcall_pop_bytes();
+                if ((pop_bytes % 4u) != 0) {
+                  arity_valid = false;
+                } else if (pop_bytes > 0) {
+                  target_arity = 2u + pop_bytes / 4u;
+                } else if (sig->num_args <= 2u) {
+                  target_arity = sig->num_args;
+                } else {
+                  arity_valid = false;
+                }
+              } else if (sig->is_stdcall) {
+                target_cc = llvm::CallingConv::X86_StdCall;
+                const uint32_t pop_bytes = sig->x86_stdcall_pop_bytes();
+                if ((pop_bytes % 4u) != 0) {
+                  arity_valid = false;
+                } else {
+                  target_arity = pop_bytes / 4u;
+                }
+              } else {
+                target_cc = llvm::CallingConv::C;
+                if (sig->stack_bytes > 0) {
+                  if ((sig->stack_bytes % 4u) != 0) {
+                    arity_valid = false;
+                  } else {
+                    target_arity = sig->stack_bytes / 4u;
+                  }
+                } else {
+                  target_arity = sig->num_args;
+                }
+              }
+            } else {
+              target_cc = llvm::CallingConv::C;
+              target_arity = sig->num_args;
+            }
+            if (arity_valid && target_arity <= kMaxKnownApiArity) {
+              known_sig = *sig;
+            }
+          }
+        }
+
+        auto create_known_iat_decl = [&]() -> llvm::Function* {
+          std::vector<llvm::Type*> param_tys(target_arity, iptr_ty);
+          auto* fty = llvm::FunctionType::get(iptr_ty, param_tys, /*isVarArg=*/false);
           auto* sym_fn = llvm::Function::Create(fty, llvm::GlobalValue::ExternalLinkage, sym_name, mod_.get());
           sym_fn->setDSOLocal(true);
-          sym_gv = sym_fn;
+          if (arch_ == Arch::X86 && target_cc != llvm::CallingConv::C) {
+            sym_fn->setCallingConv(target_cc);
+            if (target_cc == llvm::CallingConv::X86_FastCall) {
+              const unsigned reg_n = std::min<unsigned>(target_arity, 2u);
+              for (unsigned a = 0; a < reg_n; ++a) {
+                sym_fn->addParamAttr(a, llvm::Attribute::InReg);
+              }
+            }
+          }
+          if (known_sig->is_noreturn) {
+            sym_fn->setDoesNotReturn();
+          }
+          return sym_fn;
+        };
+
+        llvm::GlobalValue* sym_gv = mod_->getNamedValue(sym_name);
+        llvm::Function* direct_callee = nullptr;
+        if (!sym_gv) {
+          if (known_sig) {
+            llvm::Function* sym_fn = create_known_iat_decl();
+            sym_gv = sym_fn;
+            direct_callee = sym_fn;
+          } else {
+            auto* fty = llvm::FunctionType::get(I->getType(), /*isVarArg=*/true);
+            auto* sym_fn = llvm::Function::Create(fty, llvm::GlobalValue::ExternalLinkage, sym_name, mod_.get());
+            sym_fn->setDSOLocal(true);
+            sym_gv = sym_fn;
+          }
+        } else if (known_sig) {
+          if (auto* existing_fn = llvm::dyn_cast<llvm::Function>(sym_gv)) {
+            if (existing_fn->isDeclaration() && existing_fn->isVarArg() && existing_fn->use_empty() &&
+                existing_fn->getReturnType() == iptr_ty) {
+              existing_fn->eraseFromParent();
+              llvm::Function* sym_fn = create_known_iat_decl();
+              sym_gv = sym_fn;
+              direct_callee = sym_fn;
+            } else if (!existing_fn->isVarArg() && existing_fn->getReturnType() == iptr_ty &&
+                       existing_fn->arg_size() == target_arity && existing_fn->getCallingConv() == target_cc) {
+              bool params_ok = true;
+              const llvm::AttributeList fn_attrs = existing_fn->getAttributes();
+              for (unsigned a = 0; a < existing_fn->arg_size(); ++a) {
+                if (existing_fn->getArg(a)->getType() != iptr_ty) {
+                  params_ok = false;
+                  break;
+                }
+                const bool expect_inreg =
+                    (arch_ == Arch::X86 && target_cc == llvm::CallingConv::X86_FastCall && a < 2u);
+                if (existing_fn->hasParamAttribute(a, llvm::Attribute::InReg) != expect_inreg ||
+                    has_incompatible_call_param_abi_attr(fn_attrs, a)) {
+                  params_ok = false;
+                  break;
+                }
+              }
+              if (params_ok) {
+                direct_callee = existing_fn;
+              }
+            } else if (existing_fn->isVarArg() && existing_fn->getReturnType() == iptr_ty &&
+                       existing_fn->arg_size() == 0 && (arch_ == Arch::X86_64 || target_cc == llvm::CallingConv::C) &&
+                       existing_fn->getCallingConv() == target_cc) {
+              direct_callee = existing_fn;
+            }
+          }
         }
-        llvm::IRBuilder<> B(I);
-        llvm::Value* pti = B.CreatePtrToInt(sym_gv, I->getType());
-        if (auto* pti_i = llvm::dyn_cast<llvm::Instruction>(pti)) {
-          pti_i->takeName(I);
+
+        if (direct_callee && known_sig) {
+          const unsigned va_md_kind = ctx_->getMDKindID(intrinsics::kMdVa);
+          llvm::SmallVector<llvm::IntToPtrInst*, 8> itp_users;
+          for (llvm::User* u : I->users()) {
+            if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(u);
+                itp && itp->getAddressSpace() == ir::kLocalAS && itp->getSrcTy() == iptr_ty) {
+              itp_users.push_back(itp);
+            }
+          }
+          for (llvm::IntToPtrInst* itp : itp_users) {
+            llvm::SmallVector<llvm::CallInst*, 8> eligible_calls;
+            for (llvm::Use& u : itp->uses()) {
+              auto* ci = llvm::dyn_cast<llvm::CallInst>(u.getUser());
+              if (!ci || ci == I || !ci->isCallee(&u) || ci->getCalledFunction() != nullptr ||
+                  ci->hasOperandBundles() || ci->isMustTailCall() || ci->getType() != iptr_ty ||
+                  ci->arg_size() < target_arity) {
+                continue;
+              }
+              if (arch_ == Arch::X86) {
+                if (ir::x86_cc_reg_arg_count(target_cc) != ir::x86_cc_reg_arg_count(ci->getCallingConv())) {
+                  continue;
+                }
+              } else if (ci->getCallingConv() != llvm::CallingConv::C) {
+                continue;
+              }
+              bool args_ok = true;
+              const llvm::AttributeList call_attrs = ci->getAttributes();
+              for (unsigned a = 0; a < target_arity; ++a) {
+                if (ci->getArgOperand(a)->getType() != iptr_ty) {
+                  args_ok = false;
+                  break;
+                }
+                const bool expect_inreg =
+                    (arch_ == Arch::X86 && target_cc == llvm::CallingConv::X86_FastCall && a < 2u);
+                if (ci->paramHasAttr(a, llvm::Attribute::InReg) != expect_inreg ||
+                    has_incompatible_call_param_abi_attr(call_attrs, a)) {
+                  args_ok = false;
+                  break;
+                }
+              }
+              if (args_ok) {
+                eligible_calls.push_back(ci);
+              }
+            }
+            for (llvm::CallInst* ci : eligible_calls) {
+              llvm::IRBuilder<> CB(ci);
+              llvm::SmallVector<llvm::Value*, 8> trimmed_args;
+              trimmed_args.reserve(target_arity);
+              for (unsigned a = 0; a < target_arity; ++a) {
+                trimmed_args.push_back(ci->getArgOperand(a));
+              }
+              llvm::CallInst* new_ci = CB.CreateCall(direct_callee, trimmed_args);
+              new_ci->takeName(ci);
+              new_ci->setTailCallKind(ci->getTailCallKind());
+              if (arch_ == Arch::X86 && target_cc != llvm::CallingConv::C) {
+                new_ci->setCallingConv(target_cc);
+                if (target_cc == llvm::CallingConv::X86_FastCall) {
+                  const unsigned reg_n = std::min<unsigned>(target_arity, 2u);
+                  for (unsigned a = 0; a < reg_n; ++a) {
+                    new_ci->addParamAttr(a, llvm::Attribute::InReg);
+                  }
+                }
+              } else if (direct_callee->getCallingConv() != llvm::CallingConv::C) {
+                new_ci->setCallingConv(direct_callee->getCallingConv());
+              }
+              if (known_sig->is_noreturn || direct_callee->doesNotReturn()) {
+                new_ci->setDoesNotReturn();
+              }
+              if (auto* va_md = ci->getMetadata(va_md_kind)) {
+                new_ci->setMetadata(va_md_kind, va_md);
+              }
+              ci->replaceAllUsesWith(new_ci);
+              ci->eraseFromParent();
+            }
+            if (itp->use_empty()) {
+              itp->eraseFromParent();
+            }
+          }
         }
-        I->replaceAllUsesWith(pti);
+
+        if (!I->use_empty()) {
+          llvm::Instruction* insert_pt = I;
+          if (llvm::isa<llvm::PHINode>(I)) {
+            insert_pt = &*I->getParent()->getFirstInsertionPt();
+          }
+          llvm::IRBuilder<> B(insert_pt);
+          llvm::Value* pti = B.CreatePtrToInt(sym_gv, I->getType());
+          if (auto* pti_i = llvm::dyn_cast<llvm::Instruction>(pti)) {
+            pti_i->takeName(I);
+          }
+          I->replaceAllUsesWith(pti);
+        }
         if (op.erase_if_unused && !I->isTerminator()) {
           if (llvm::isa<llvm::CallInst>(I)) {
             I->eraseFromParent();
