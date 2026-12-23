@@ -1,8 +1,9 @@
-#pragma once
+#include <karyo/alloca_analysis.hpp>
 
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
+#include <karyo/types.hpp>
 
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
@@ -18,6 +19,8 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/Metadata.h>
+#include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/Support/KnownBits.h>
 
@@ -32,41 +35,24 @@
 #include <utility>
 #include <vector>
 
-namespace karyo::passes {
+namespace karyo::ir {
 
-struct AllocaAnalysisOptions {
-  bool require_constant_offsets = true;
-  bool allow_clobber_range = false;
-  bool allow_phi_select = false;
-  bool allow_mixed_phi_select = false;
-  bool allow_mem_transfer = false;
-  bool check_access_in_bounds = true;
-};
+namespace {
 
-struct AllocaByteUse {
-  llvm::Instruction* inst = nullptr;
-  uint64_t offset = 0;
-  uint64_t size = 0;
-  bool has_const_offset = false;
-};
+bool get_md_u64(const llvm::MDOperand& op, uint64_t& out) {
+  if (const auto* cam = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(op.get())) {
+    if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cam->getValue()); ci && ci->getBitWidth() <= 64) {
+      out = ci->getZExtValue();
+      return true;
+    }
+  }
+  return false;
+}
 
-struct AllocaSummary {
-  llvm::AllocaInst* alloca_inst = nullptr;
-  uint64_t alloc_bytes = 0;
-  bool escaped = false;
-  std::vector<llvm::Value*> ptr_values;
-  std::vector<llvm::Instruction*> ptr_ops;
-  std::vector<AllocaByteUse> loads;
-  std::vector<AllocaByteUse> stores;
-  std::vector<AllocaByteUse> memsets;
-  std::vector<AllocaByteUse> clobber_ranges;
-  std::vector<llvm::Instruction*> lifetimes;
-  std::vector<llvm::Instruction*> mem_transfers;
-};
+}  // namespace
 
-/// Analyzes pointer uses of a static `AllocaInst` and classifies escape status and byte-range accesses.
-inline AllocaSummary analyze_static_alloca(llvm::AllocaInst* ai, const llvm::DataLayout& dl,
-                                           const AllocaAnalysisOptions& opts = {}) {
+AllocaSummary analyze_static_alloca(llvm::AllocaInst* ai, const llvm::DataLayout& dl,
+                                    const AllocaAnalysisOptions& opts) {
   AllocaSummary summary;
   summary.alloca_inst = ai;
   if (!ai || !ai->isStaticAlloca()) {
@@ -82,7 +68,7 @@ inline AllocaSummary analyze_static_alloca(llvm::AllocaInst* ai, const llvm::Dat
   summary.alloc_bytes = asz->getFixedValue();
 
   auto resolve_const_off = [&](llvm::Value* ptr, uint64_t& out_off) -> bool {
-    llvm::APInt off = ir::gep_offset_apint(dl, ptr);
+    llvm::APInt off = gep_offset_apint(dl, ptr);
     llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(dl, off, /*AllowNonInbounds=*/true);
     if (base != ai) return false;
     if (off.getBitWidth() > 64 && !off.isSignedIntN(64)) return false;
@@ -113,7 +99,7 @@ inline AllocaSummary analyze_static_alloca(llvm::AllocaInst* ai, const llvm::Dat
           break;
         }
         if (opts.require_constant_offsets) {
-          llvm::APInt gap = ir::gep_offset_apint(dl, gep);
+          llvm::APInt gap = gep_offset_apint(dl, gep);
           if (!gep->accumulateConstantOffset(dl, gap)) {
             summary.escaped = true;
             break;
@@ -297,9 +283,7 @@ inline AllocaSummary analyze_static_alloca(llvm::AllocaInst* ai, const llvm::Dat
   return summary;
 }
 
-/// Returns a byte-size when `ty` is a non-scalable scalar integer or fixed vector up to 16 bytes,
-/// or 0 otherwise (treating stores of larger/aggregate types conservatively as escaping).
-inline unsigned alloca_forwardable_store_bytes(const llvm::Type* ty, const llvm::DataLayout& dl) {
+unsigned alloca_forwardable_store_bytes(const llvm::Type* ty, const llvm::DataLayout& dl) {
   if (!ty) return 0;
   if (const auto* it = llvm::dyn_cast<llvm::IntegerType>(ty)) {
     if ((it->getBitWidth() % 8) == 0 && it->getBitWidth() > 0 && it->getBitWidth() <= 128) {
@@ -321,17 +305,7 @@ inline unsigned alloca_forwardable_store_bytes(const llvm::Type* ty, const llvm:
   return 0;
 }
 
-inline bool checked_add_i64(int64_t a, int64_t b, int64_t& out) {
-  if ((b > 0 && a > std::numeric_limits<int64_t>::max() - b) ||
-      (b < 0 && a < std::numeric_limits<int64_t>::min() - b)) {
-    return false;
-  }
-  out = a + b;
-  return true;
-}
-
-inline bool alloca_range_in_index_bounds(const llvm::AllocaInst* ai, int64_t off, uint64_t len,
-                                         const llvm::DataLayout& dl) {
+bool alloca_range_in_index_bounds(const llvm::AllocaInst* ai, int64_t off, uint64_t len, const llvm::DataLayout& dl) {
   if (off < 0) return false;
   if (len > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - static_cast<uint64_t>(off)) return false;
   const unsigned idx_bits = dl.getIndexTypeSizeInBits(ai->getType());
@@ -343,10 +317,7 @@ inline bool alloca_range_in_index_bounds(const llvm::AllocaInst* ai, int64_t off
   return true;
 }
 
-/// Returns true if static `AllocaInst` `ai` is referenced by any `lifetime.start`/`lifetime.end`
-/// intrinsic, or if the enclosing function contains any lifetime intrinsic whose pointer argument
-/// cannot be proven to belong to a distinct `AllocaInst`.
-inline bool alloca_has_lifetime_intrinsics(const llvm::AllocaInst* ai) {
+bool alloca_has_lifetime_intrinsics(const llvm::AllocaInst* ai) {
   if (!ai || !ai->getFunction()) return true;
   llvm::SmallVector<const llvm::Value*, 16> work{ai};
   llvm::DenseSet<const llvm::Value*> seen;
@@ -378,12 +349,9 @@ inline bool alloca_has_lifetime_intrinsics(const llvm::AllocaInst* ai) {
   return false;
 }
 
-/// Accumulates the signed/modular byte-offset range of `gep` into `acc` (of width `W`).
-/// Returns `false` on unsupported aggregate indices, overflow, or unbounded/full ranges.
-inline bool accumulate_gep_byte_range(const llvm::GEPOperator* gep, const llvm::DataLayout& dl, unsigned W,
-                                      const llvm::BasicBlock* ctx_bb, llvm::ConstantRange& acc,
-                                      const llvm::Instruction* strict_ctx_inst = nullptr,
-                                      const llvm::DominatorTree* strict_dt = nullptr) {
+bool accumulate_gep_byte_range(const llvm::GEPOperator* gep, const llvm::DataLayout& dl, unsigned W,
+                               const llvm::BasicBlock* ctx_bb, llvm::ConstantRange& acc,
+                               const llvm::Instruction* strict_ctx_inst, const llvm::DominatorTree* strict_dt) {
   if (!gep || W == 0 || W > 64) return false;
   const uint64_t signed_limit = (W == 64) ? (uint64_t{1} << 63) : (uint64_t{1} << (W - 1));
   for (llvm::gep_type_iterator gti = llvm::gep_type_begin(gep), gte = llvm::gep_type_end(gep); gti != gte; ++gti) {
@@ -430,7 +398,7 @@ inline bool accumulate_gep_byte_range(const llvm::GEPOperator* gep, const llvm::
     }
     const bool strict_noundef = (strict_ctx_inst != nullptr && strict_dt != nullptr);
     llvm::ConstantRange r =
-        ir::compute_value_range_native(const_cast<llvm::Value*>(idx), dl, 8, nullptr, safe_ctx_bb, strict_noundef);
+        compute_value_range_native(const_cast<llvm::Value*>(idx), dl, 8, nullptr, safe_ctx_bb, strict_noundef);
     if (r.isEmptySet() || r.isFullSet()) return false;
     r = r.sextOrTrunc(W);
     if (r.isEmptySet() || r.isFullSet()) return false;
@@ -442,15 +410,9 @@ inline bool accumulate_gep_byte_range(const llvm::GEPOperator* gep, const llvm::
   return true;
 }
 
-/// Computes a conservative non-negative byte interval `[out_lo, out_hi_excl)` within static
-/// alloca `uai` that may be accessed by an `access_sz`-byte memory operation through `ptr`.
-/// Uses exact pointer-index-width `ConstantRange` arithmetic across GEP chains without peeling
-/// `freeze` or crossing address spaces. Returns `true` when bounded (with `out_lo == out_hi_excl == 0`
-/// if the access is strictly at negative offsets before byte 0); returns `false` on unbounded or
-/// wrapping ranges.
-inline bool resolve_alloca_gep_byte_range(const llvm::Value* ptr, const llvm::AllocaInst* uai,
-                                          const llvm::DataLayout& dl, uint64_t access_sz, int64_t& out_lo,
-                                          int64_t& out_hi_excl, const llvm::BasicBlock* ctx_bb = nullptr) {
+bool resolve_alloca_gep_byte_range(const llvm::Value* ptr, const llvm::AllocaInst* uai, const llvm::DataLayout& dl,
+                                   uint64_t access_sz, int64_t& out_lo, int64_t& out_hi_excl,
+                                   const llvm::BasicBlock* ctx_bb) {
   if (!ptr || !uai || !ptr->getType()->isPointerTy() || !uai->isStaticAlloca()) return false;
   if (access_sz == 0 || access_sz > 4096) return false;
   const unsigned W = dl.getIndexTypeSizeInBits(uai->getType());
@@ -506,11 +468,8 @@ inline bool resolve_alloca_gep_byte_range(const llvm::Value* ptr, const llvm::Al
   return true;
 }
 
-/// Returns true iff `inst` is an equality `ICmpInst` comparing `ai` (or an in-bounds constant
-/// offset within `ai`, optionally via a single full-width `ptrtoint`) against null/zero when
-/// null pointers are invalid in `ai`'s address space.
-inline bool is_pure_non_escaping_alloca_null_check(const llvm::Instruction* inst, const llvm::AllocaInst* ai,
-                                                   const llvm::DataLayout& dl) {
+bool is_pure_non_escaping_alloca_null_check(const llvm::Instruction* inst, const llvm::AllocaInst* ai,
+                                            const llvm::DataLayout& dl) {
   if (!inst || !ai || !ai->isStaticAlloca() || !ai->getFunction()) return false;
   if (llvm::NullPointerIsDefined(ai->getFunction(), ai->getAddressSpace())) return false;
   std::optional<llvm::TypeSize> asz = ai->getAllocationSize(dl);
@@ -539,13 +498,13 @@ inline bool is_pure_non_escaping_alloca_null_check(const llvm::Instruction* inst
   }
 
   if (other->getType()->isIntegerTy()) {
-    if (!ir::is_full_width_ptrtoint(other, dl)) return false;
+    if (!is_full_width_ptrtoint(other, dl)) return false;
     other = llvm::cast<llvm::PtrToIntOperator>(other)->getPointerOperand();
   }
   if (!other->getType()->isPointerTy()) return false;
   if (other->getType()->getPointerAddressSpace() != ai->getAddressSpace()) return false;
 
-  llvm::APInt off = ir::gep_offset_apint(dl, other);
+  llvm::APInt off = gep_offset_apint(dl, other);
   const llvm::Value* base = other->stripAndAccumulateConstantOffsets(dl, off, /*AllowNonInbounds=*/true);
   if (base != ai) return false;
   if (off.getBitWidth() == 0 || (off.getBitWidth() > 64 && !off.isSignedIntN(64))) return false;
@@ -554,11 +513,63 @@ inline bool is_pure_non_escaping_alloca_null_check(const llvm::Instruction* inst
   return alloca_range_in_index_bounds(ai, soff, 1, dl);
 }
 
-/// Collects flow-sensitive escape instructions for `ai` (tracking pointer derivations as well as
-/// `ptrtoint` values spilled back into `ai` and reloaded later along reachable CFG paths).
-/// If a non-instruction / ConstantExpr use escapes globally, `ai` itself is included in the set.
-inline std::unordered_set<llvm::Instruction*> collect_alloca_escape_points(
-    llvm::AllocaInst* ai, const llvm::DataLayout& dl, ir::CfgReachabilityCache* cfg_reach_cache = nullptr) {
+AllocaEscapeClass classify_alloca_ptr_escapes(llvm::AllocaInst* ai, const llvm::DataLayout& dl) {
+  if (!ai) return AllocaEscapeClass::DirectEscaped;
+  bool saw_ptrtoint = false;
+  std::vector<llvm::Value*> work{ai};
+  llvm::DenseSet<llvm::Value*> seen;
+  seen.insert(ai);
+
+  while (!work.empty()) {
+    llvm::Value* cur = work.back();
+    work.pop_back();
+    for (llvm::Use& u : cur->uses()) {
+      llvm::User* usr = u.getUser();
+      if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
+        if (gep->getPointerOperand() != cur || u.getOperandNo() != 0) return AllocaEscapeClass::DirectEscaped;
+        if (seen.insert(gep).second) work.push_back(gep);
+      } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
+        if (seen.insert(bc).second) work.push_back(bc);
+      } else if (auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastInst>(usr)) {
+        if (asc->getSrcAddressSpace() != asc->getDestAddressSpace()) return AllocaEscapeClass::DirectEscaped;
+        if (seen.insert(asc).second) work.push_back(asc);
+      } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(usr)) {
+        if (u.getOperandNo() == 0 || !sel->getCondition()->getType()->isIntegerTy(1)) {
+          return AllocaEscapeClass::DirectEscaped;
+        }
+        if (seen.insert(sel).second) work.push_back(sel);
+      } else if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(usr)) {
+        if (ld->isVolatile() || ld->isAtomic() || ld->getPointerOperand() != cur) {
+          return AllocaEscapeClass::DirectEscaped;
+        }
+      } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(usr)) {
+        if (st->isVolatile() || st->isAtomic() || st->getPointerOperand() != cur || st->getValueOperand() == cur) {
+          return AllocaEscapeClass::DirectEscaped;
+        }
+      } else if (auto* ms = llvm::dyn_cast<llvm::MemSetInst>(usr)) {
+        if (ms->isVolatile() || ms->getRawDest() != cur || u.getOperandNo() != 0) {
+          return AllocaEscapeClass::DirectEscaped;
+        }
+      } else if (auto* call = llvm::dyn_cast<llvm::CallInst>(usr)) {
+        llvm::Function* cal_f = call->getCalledFunction();
+        if (!(cal_f && cal_f->getName() == intrinsics::kClobberRange && call->arg_size() >= 2 &&
+              call->getArgOperand(0) == cur && u.getOperandNo() == 0)) {
+          return AllocaEscapeClass::DirectEscaped;
+        }
+      } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(usr)) {
+        if (!is_pure_non_escaping_alloca_null_check(ic, ai, dl)) return AllocaEscapeClass::DirectEscaped;
+      } else if (llvm::isa<llvm::PtrToIntInst>(usr)) {
+        saw_ptrtoint = true;
+      } else {
+        return AllocaEscapeClass::DirectEscaped;
+      }
+    }
+  }
+  return saw_ptrtoint ? AllocaEscapeClass::PtrToIntOnly : AllocaEscapeClass::Unescaped;
+}
+
+std::unordered_set<llvm::Instruction*> collect_alloca_escape_points(llvm::AllocaInst* ai, const llvm::DataLayout& dl,
+                                                                    CfgReachabilityCache* cfg_reach_cache) {
   struct ConstLoad {
     llvm::LoadInst* li = nullptr;
     int64_t lo = 0;
@@ -580,7 +591,7 @@ inline std::unordered_set<llvm::Instruction*> collect_alloca_escape_points(
         } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
           if (scan_seen.insert(bc).second) scan_work.push_back(bc);
         } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(usr); li && li->getPointerOperand() == cur) {
-          llvm::APInt off = ir::gep_offset_apint(dl, li->getPointerOperand());
+          llvm::APInt off = gep_offset_apint(dl, li->getPointerOperand());
           llvm::Value* base = li->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, off, true);
           llvm::TypeSize lsz = dl.getTypeStoreSize(li->getType());
           int64_t lo = 0;
@@ -602,8 +613,8 @@ inline std::unordered_set<llvm::Instruction*> collect_alloca_escape_points(
     }
   }
 
-  ir::CfgReachabilityCache owned_cfg_reach;
-  ir::CfgReachabilityCache& cfg_reach = cfg_reach_cache ? *cfg_reach_cache : owned_cfg_reach;
+  CfgReachabilityCache owned_cfg_reach;
+  CfgReachabilityCache& cfg_reach = cfg_reach_cache ? *cfg_reach_cache : owned_cfg_reach;
 
   std::unordered_set<llvm::Instruction*> escapes;
   std::vector<llvm::Value*> ptr_work{ai};
@@ -630,7 +641,7 @@ inline std::unordered_set<llvm::Instruction*> collect_alloca_escape_points(
 
   auto handle_int_store = [&](llvm::StoreInst* si) {
     llvm::Value* ptr = si->getPointerOperand();
-    llvm::APInt off = ir::gep_offset_apint(dl, ptr);
+    llvm::APInt off = gep_offset_apint(dl, ptr);
     llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(dl, off, /*AllowNonInbounds=*/true);
     unsigned store_sz = alloca_forwardable_store_bytes(si->getValueOperand()->getType(), dl);
     int64_t s_lo = 0;
@@ -784,10 +795,7 @@ inline std::unordered_set<llvm::Instruction*> collect_alloca_escape_points(
   return escapes;
 }
 
-/// Returns true if an escape instruction can directly expose address bits of `ai` into control
-/// flow or opaque values (e.g. `icmp`, `br`, `switch`, `udiv`/`sdiv`, calls), enabling an unrelated
-/// `inttoptr` expression to alias `ai` without data-flow provenance from `ai`.
-inline bool is_address_bits_exposed_escape(const llvm::Instruction* inst) {
+bool is_address_bits_exposed_escape(const llvm::Instruction* inst) {
   if (!inst) return true;
   if (const auto* si = llvm::dyn_cast<llvm::StoreInst>(inst)) {
     return si->isVolatile() || si->isAtomic();
@@ -795,11 +803,8 @@ inline bool is_address_bits_exposed_escape(const llvm::Instruction* inst) {
   return !llvm::isa<llvm::IntToPtrInst>(inst);
 }
 
-/// Collects instructions where address bits of `ai` may become exposed to control flow or
-/// comparisons—including direct bit-exposing escapes and any reachable calls or reloaded-value
-/// comparisons/branches/divisions/calls downstream of an escaping `StoreInst`.
-inline std::unordered_set<llvm::Instruction*> collect_address_bits_exposed_points(
-    llvm::AllocaInst* ai, const std::unordered_set<llvm::Instruction*>& escapes, ir::CfgReachabilityCache& cfg_reach) {
+std::unordered_set<llvm::Instruction*> collect_address_bits_exposed_points(
+    llvm::AllocaInst* ai, const std::unordered_set<llvm::Instruction*>& escapes, CfgReachabilityCache& cfg_reach) {
   std::unordered_set<llvm::Instruction*> exposed;
   std::vector<llvm::StoreInst*> store_escapes;
   for (llvm::Instruction* e : escapes) {
@@ -887,17 +892,12 @@ inline std::unordered_set<llvm::Instruction*> collect_address_bits_exposed_point
   return exposed;
 }
 
-/// Returns true if memory access through `ptr` may alias an already-escaped local stack alloca `ai`.
-/// Rejects disjoint segment spaces, other entry allocas/globals/arguments, bounded pure `IntToPtr`
-/// derivations, and (when `!address_bits_exposed && !mem_escaped`) loads whose pointer provenance
-/// cannot alias `ai`. Fails closed whenever `address_bits_exposed` is set or `mem_escaped` blocks
-/// trusting memory loads.
-inline bool ptr_may_alias_escaped_alloca(const llvm::Value* ptr, const llvm::AllocaInst* ai, const llvm::DataLayout& dl,
-                                         bool address_bits_exposed = false, bool mem_escaped = true) {
+bool ptr_may_alias_escaped_alloca(const llvm::Value* ptr, const llvm::AllocaInst* ai, const llvm::DataLayout& dl,
+                                  bool address_bits_exposed, bool mem_escaped) {
   (void)dl;
   if (!ptr || !ptr->getType()->isPointerTy()) return true;
   const unsigned as = ptr->getType()->getPointerAddressSpace();
-  if (as == 256 || as == 257) return false;
+  if (as == kX64GsAS || as == kX86FsAS) return false;
 
   const bool ai_may_be_null =
       (!ai || !ai->getFunction() || llvm::NullPointerIsDefined(ai->getFunction(), ai->getAddressSpace()));
@@ -985,7 +985,7 @@ inline bool ptr_may_alias_escaped_alloca(const llvm::Value* ptr, const llvm::All
     if (const auto* ld = llvm::dyn_cast<llvm::LoadInst>(cur)) {
       if (mem_escaped || ld->isVolatile()) return true;
       const unsigned ld_as = ld->getPointerAddressSpace();
-      if (ld_as == 256 || ld_as == 257) continue;
+      if (ld_as == kX64GsAS || ld_as == kX86FsAS) continue;
       if (!push_val(ld->getPointerOperand())) return true;
       continue;
     }
@@ -1027,7 +1027,7 @@ inline bool ptr_may_alias_escaped_alloca(const llvm::Value* ptr, const llvm::All
   return false;
 }
 
-inline unsigned alloca_access_bytes(llvm::Type* t, const llvm::DataLayout& dl, unsigned max_bytes) {
+unsigned alloca_access_bytes(llvm::Type* t, const llvm::DataLayout& dl, unsigned max_bytes) {
   llvm::TypeSize tsz = dl.getTypeStoreSize(t);
   if (tsz.isScalable()) return 0;
   uint64_t b = tsz.getFixedValue();
@@ -1035,108 +1035,93 @@ inline unsigned alloca_access_bytes(llvm::Type* t, const llvm::DataLayout& dl, u
   return static_cast<unsigned>(b);
 }
 
-struct TrackedAllocasContext {
-  std::vector<llvm::AllocaInst*> ordered;
-  std::unordered_set<llvm::AllocaInst*> tracked;
-  std::unordered_map<llvm::AllocaInst*, std::unordered_set<llvm::Instruction*>> escapes;
-  std::unordered_map<llvm::AllocaInst*, std::unordered_set<llvm::BasicBlock*>> escaped_on_entry;
-  std::unordered_map<llvm::AllocaInst*, std::unordered_set<llvm::Instruction*>> mem_escapes;
-  std::unordered_map<llvm::AllocaInst*, std::unordered_set<llvm::BasicBlock*>> mem_escaped_on_entry;
-  std::unordered_map<llvm::AllocaInst*, std::unordered_set<llvm::Instruction*>> bits_exposed_escapes;
-  std::unordered_map<llvm::AllocaInst*, std::unordered_set<llvm::BasicBlock*>> bits_exposed_on_entry;
+void TrackedAllocasContext::collect(llvm::Function& fn, const llvm::DataLayout& dl) {
+  AllocaAnalysisOptions alloca_opts;
+  alloca_opts.require_constant_offsets = false;
+  alloca_opts.allow_clobber_range = false;
+  alloca_opts.allow_phi_select = false;
+  alloca_opts.allow_mem_transfer = false;
+  alloca_opts.check_access_in_bounds = false;
 
-  void collect(llvm::Function& fn, const llvm::DataLayout& dl) {
-    AllocaAnalysisOptions alloca_opts;
-    alloca_opts.require_constant_offsets = false;
-    alloca_opts.allow_clobber_range = false;
-    alloca_opts.allow_phi_select = false;
-    alloca_opts.allow_mem_transfer = false;
-    alloca_opts.check_access_in_bounds = false;
-
-    auto compute_reachable_on_entry = [](const std::unordered_set<llvm::Instruction*>& escs) {
-      std::unordered_set<llvm::BasicBlock*> on_entry;
-      std::deque<llvm::BasicBlock*> q;
-      for (llvm::Instruction* e : escs) {
-        for (llvm::BasicBlock* succ : llvm::successors(e->getParent())) {
-          if (on_entry.insert(succ).second) q.push_back(succ);
-        }
+  auto compute_reachable_on_entry = [](const std::unordered_set<llvm::Instruction*>& escs) {
+    std::unordered_set<llvm::BasicBlock*> on_entry;
+    std::deque<llvm::BasicBlock*> q;
+    for (llvm::Instruction* e : escs) {
+      for (llvm::BasicBlock* succ : llvm::successors(e->getParent())) {
+        if (on_entry.insert(succ).second) q.push_back(succ);
       }
-      while (!q.empty()) {
-        llvm::BasicBlock* cur_bb = q.front();
-        q.pop_front();
-        for (llvm::BasicBlock* succ : llvm::successors(cur_bb)) {
-          if (on_entry.insert(succ).second) q.push_back(succ);
-        }
+    }
+    while (!q.empty()) {
+      llvm::BasicBlock* cur_bb = q.front();
+      q.pop_front();
+      for (llvm::BasicBlock* succ : llvm::successors(cur_bb)) {
+        if (on_entry.insert(succ).second) q.push_back(succ);
       }
-      return on_entry;
-    };
+    }
+    return on_entry;
+  };
 
-    ir::CfgReachabilityCache escape_cfg_reach;
-    for (llvm::Instruction& inst : fn.getEntryBlock()) {
-      if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&inst); ai && ai->isStaticAlloca()) {
-        AllocaSummary summary = analyze_static_alloca(ai, dl, alloca_opts);
-        if (!summary.escaped) {
-          tracked.insert(ai);
-          ordered.push_back(ai);
-          continue;
-        }
-        auto escs = collect_alloca_escape_points(ai, dl, &escape_cfg_reach);
-        if (escs.contains(ai)) continue;  // ConstantExpr / unknown escape from entry
+  CfgReachabilityCache escape_cfg_reach;
+  for (llvm::Instruction& inst : fn.getEntryBlock()) {
+    if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&inst); ai && ai->isStaticAlloca()) {
+      AllocaSummary summary = analyze_static_alloca(ai, dl, alloca_opts);
+      if (!summary.escaped) {
         tracked.insert(ai);
         ordered.push_back(ai);
-        if (!escs.empty()) {
-          std::unordered_set<llvm::Instruction*> mem_escs;
-          for (llvm::Instruction* e : escs) {
-            if (!llvm::isa<llvm::IntToPtrInst>(e)) {
-              mem_escs.insert(e);
-            }
+        continue;
+      }
+      auto escs = collect_alloca_escape_points(ai, dl, &escape_cfg_reach);
+      if (escs.contains(ai)) continue;  // ConstantExpr / unknown escape from entry
+      tracked.insert(ai);
+      ordered.push_back(ai);
+      if (!escs.empty()) {
+        std::unordered_set<llvm::Instruction*> mem_escs;
+        for (llvm::Instruction* e : escs) {
+          if (!llvm::isa<llvm::IntToPtrInst>(e)) {
+            mem_escs.insert(e);
           }
-          std::unordered_set<llvm::Instruction*> exposed_escs =
-              collect_address_bits_exposed_points(ai, escs, escape_cfg_reach);
-          escaped_on_entry[ai] = compute_reachable_on_entry(escs);
-          escapes[ai] = std::move(escs);
-          if (!mem_escs.empty()) {
-            mem_escaped_on_entry[ai] = compute_reachable_on_entry(mem_escs);
-            mem_escapes[ai] = std::move(mem_escs);
-          }
-          if (!exposed_escs.empty()) {
-            bits_exposed_on_entry[ai] = compute_reachable_on_entry(exposed_escs);
-            bits_exposed_escapes[ai] = std::move(exposed_escs);
-          }
+        }
+        std::unordered_set<llvm::Instruction*> exposed_escs =
+            collect_address_bits_exposed_points(ai, escs, escape_cfg_reach);
+        escaped_on_entry[ai] = compute_reachable_on_entry(escs);
+        escapes[ai] = std::move(escs);
+        if (!mem_escs.empty()) {
+          mem_escaped_on_entry[ai] = compute_reachable_on_entry(mem_escs);
+          mem_escapes[ai] = std::move(mem_escs);
+        }
+        if (!exposed_escs.empty()) {
+          bits_exposed_on_entry[ai] = compute_reachable_on_entry(exposed_escs);
+          bits_exposed_escapes[ai] = std::move(exposed_escs);
         }
       }
     }
   }
+}
 
-  bool resolve_ptr(llvm::Value* ptr, const llvm::DataLayout& dl, llvm::AllocaInst*& out_ai, int64_t& out_off) const {
-    llvm::APInt off = ir::gep_offset_apint(dl, ptr);
-    llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(dl, off, /*AllowNonInbounds=*/true);
-    if (off.getBitWidth() == 0 || (off.getBitWidth() > 64 && !off.isSignedIntN(64))) return false;
-    auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
-    if (!ai || !tracked.contains(ai)) return false;
-    out_ai = ai;
-    out_off = off.getSExtValue();
-    return true;
+bool TrackedAllocasContext::resolve_ptr(llvm::Value* ptr, const llvm::DataLayout& dl, llvm::AllocaInst*& out_ai,
+                                        int64_t& out_off) const {
+  llvm::APInt off = gep_offset_apint(dl, ptr);
+  llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(dl, off, /*AllowNonInbounds=*/true);
+  if (off.getBitWidth() == 0 || (off.getBitWidth() > 64 && !off.isSignedIntN(64))) return false;
+  auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
+  if (!ai || !tracked.contains(ai)) return false;
+  out_ai = ai;
+  out_off = off.getSExtValue();
+  return true;
+}
+
+llvm::AllocaInst* TrackedAllocasContext::find_underlying(llvm::Value* ptr) const {
+  llvm::Value* base = ptr->stripPointerCastsAndAliases();
+  while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
+    base = gep->getPointerOperand()->stripPointerCastsAndAliases();
   }
+  auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
+  return (ai && tracked.contains(ai)) ? ai : nullptr;
+}
 
-  llvm::AllocaInst* find_underlying(llvm::Value* ptr) const {
-    llvm::Value* base = ptr->stripPointerCastsAndAliases();
-    while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
-      base = gep->getPointerOperand()->stripPointerCastsAndAliases();
-    }
-    auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
-    return (ai && tracked.contains(ai)) ? ai : nullptr;
-  }
-};
-
-/// Resolves bounded `select` trees (with scalar `i1` conditions) and bounded dynamic-index GEPs
-/// over pointer casts and constant-offset GEPs into a finite list of tracked
-/// `(AllocaInst*, byte_offset)` targets.
-/// Does not peel `freeze` because freezing a poisoned select or GEP can yield an arbitrary address.
-inline bool collect_bounded_ptr_targets(llvm::Value* ptr, const llvm::DataLayout& dl, const TrackedAllocasContext& tctx,
-                                        llvm::SmallVectorImpl<std::pair<llvm::AllocaInst*, int64_t>>& out,
-                                        int64_t extra_off = 0, unsigned depth = 0,
-                                        const llvm::DominatorTree* dt = nullptr) {
+bool collect_bounded_ptr_targets(llvm::Value* ptr, const llvm::DataLayout& dl, const TrackedAllocasContext& tctx,
+                                 llvm::SmallVectorImpl<std::pair<llvm::AllocaInst*, int64_t>>& out, int64_t extra_off,
+                                 unsigned depth, const llvm::DominatorTree* dt) {
   constexpr unsigned kMaxDepth = 6;
   constexpr size_t kMaxTargets = 16;
   constexpr unsigned kMaxSteps = 128;
@@ -1146,7 +1131,7 @@ inline bool collect_bounded_ptr_targets(llvm::Value* ptr, const llvm::DataLayout
   auto visit = [&](auto& self, llvm::Value* cur, int64_t acc_off, unsigned cur_depth) -> bool {
     if (!cur || !cur->getType()->isPointerTy() || cur_depth > kMaxDepth || ++steps > kMaxSteps) return false;
 
-    llvm::APInt step_ap = ir::gep_offset_apint(dl, cur);
+    llvm::APInt step_ap = gep_offset_apint(dl, cur);
     llvm::Value* base = cur->stripAndAccumulateConstantOffsets(dl, step_ap, /*AllowNonInbounds=*/true);
     if (step_ap.getBitWidth() == 0 || (step_ap.getBitWidth() > 64 && !step_ap.isSignedIntN(64))) return false;
     int64_t next_off = 0;
@@ -1296,26 +1281,9 @@ inline bool collect_bounded_ptr_targets(llvm::Value* ptr, const llvm::DataLayout
   return true;
 }
 
-struct BinarySelectPtr {
-  llvm::Value* cond = nullptr;
-  llvm::AllocaInst* ai_t = nullptr;
-  int64_t off_t = 0;
-  llvm::AllocaInst* ai_f = nullptr;
-  int64_t off_f = 0;
-  unsigned num_selects = 0;
-  bool chain_single_use = false;
-};
-
-/// Resolves a pointer expression built from a single scalar `i1` condition `cond` across
-/// `select i1 cond, ptr_t, ptr_f` and/or nested GEPs with constant/`select i1 cond, C_t, C_f`
-/// indices into exact tracked `(ai_t, off_t)` and `(ai_f, off_f)` targets using modular
-/// pointer-index-width arithmetic. Rejects `UndefValue` (including `PoisonValue`) conditions.
-/// When `ctx_bb` is non-null, `chain_single_use` is true iff every `SelectInst` encountered
-/// and every intermediate pointer instruction at or downstream of a `SelectInst` lives in
-/// `ctx_bb` and has `hasOneUse()`.
-inline std::optional<BinarySelectPtr> try_resolve_binary_select_ptr(llvm::Value* ptr, const llvm::DataLayout& dl,
-                                                                    const TrackedAllocasContext& tctx,
-                                                                    const llvm::BasicBlock* ctx_bb = nullptr) {
+std::optional<BinarySelectPtr> try_resolve_binary_select_ptr(llvm::Value* ptr, const llvm::DataLayout& dl,
+                                                             const TrackedAllocasContext& tctx,
+                                                             const llvm::BasicBlock* ctx_bb) {
   if (!ptr || !ptr->getType()->isPointerTy()) return std::nullopt;
   const unsigned ptr_idx_bits = dl.getIndexTypeSizeInBits(ptr->getType());
   if (ptr_idx_bits == 0 || ptr_idx_bits > 64) return std::nullopt;
@@ -1347,7 +1315,7 @@ inline std::optional<BinarySelectPtr> try_resolve_binary_select_ptr(llvm::Value*
     if (!cur || !cur->getType()->isPointerTy() || dl.getIndexTypeSizeInBits(cur->getType()) != ptr_idx_bits) {
       return std::nullopt;
     }
-    llvm::APInt const_step = ir::gep_offset_apint(dl, cur);
+    llvm::APInt const_step = gep_offset_apint(dl, cur);
     llvm::Value* base = cur->stripAndAccumulateConstantOffsets(dl, const_step, /*AllowNonInbounds=*/true);
     if (!base || !base->getType()->isPointerTy() || dl.getIndexTypeSizeInBits(base->getType()) != ptr_idx_bits) {
       return std::nullopt;
@@ -1481,20 +1449,10 @@ inline std::optional<BinarySelectPtr> try_resolve_binary_select_ptr(llvm::Value*
   return std::nullopt;
 }
 
-struct ProvenAllocaTargetRange {
-  llvm::AllocaInst* ai = nullptr;
-  int64_t lo = 0;
-  int64_t hi_excl = 0;
-};
-
-/// Proves whether an `addrspace(1)` pointer `ptr` strictly derives from a single tracked static
-/// entry `AllocaInst` (every control-flow arm derived from `ai` without base cancellation or mixed
-/// external arms) AND whether an `access_sz`-byte access through `ptr` stays strictly within
-/// `[0, alloc_bytes]` without wrapping or lifetime reuse. Fails closed (`std::nullopt`) otherwise.
-inline std::optional<ProvenAllocaTargetRange> resolve_proven_as1_alloca_byte_range(
+std::optional<ProvenAllocaTargetRange> resolve_proven_as1_alloca_byte_range(
     const llvm::Value* ptr, uint64_t access_sz, const TrackedAllocasContext& tctx, const llvm::DataLayout& dl,
-    const llvm::Instruction* ctx_inst = nullptr, const llvm::DominatorTree* dt = nullptr,
-    llvm::DenseMap<const llvm::AllocaInst*, bool>* lifetime_cache = nullptr) {
+    const llvm::Instruction* ctx_inst, const llvm::DominatorTree* dt,
+    llvm::DenseMap<const llvm::AllocaInst*, bool>* lifetime_cache) {
   if (!ptr || !ptr->getType()->isPointerTy() || ptr->getType()->getPointerAddressSpace() != kTargetAS) {
     return std::nullopt;
   }
@@ -1518,8 +1476,8 @@ inline std::optional<ProvenAllocaTargetRange> resolve_proven_as1_alloca_byte_ran
     if (ctx_inst && dt && llvm::isGuaranteedNotToBeUndefOrPoison(v, /*AC=*/nullptr, ctx_inst, dt)) {
       safe_ctx_bb = ctx_inst->getParent();
     }
-    llvm::ConstantRange r = ir::compute_value_range_native(const_cast<llvm::Value*>(v), dl, 8, nullptr, safe_ctx_bb,
-                                                           /*strict_noundef=*/true);
+    llvm::ConstantRange r =
+        compute_value_range_native(const_cast<llvm::Value*>(v), dl, 8, nullptr, safe_ctx_bb, /*strict_noundef=*/true);
     if (r.isEmptySet() || r.isFullSet()) return std::nullopt;
     return r;
   };
@@ -1537,7 +1495,7 @@ inline std::optional<ProvenAllocaTargetRange> resolve_proven_as1_alloca_byte_ran
     }
     if (has_lifetime(ai)) continue;
 
-    ir::AllocaProvenancePlan plan = ir::analyze_alloca_provenance(ptr, ai, /*base_int=*/nullptr, dl);
+    AllocaProvenancePlan plan = analyze_alloca_provenance(ptr, ai, /*base_int=*/nullptr, dl);
     if (!plan.derived) continue;
 
     llvm::DenseSet<const llvm::Value*> visiting;
@@ -1564,7 +1522,7 @@ inline std::optional<ProvenAllocaTargetRange> resolve_proven_as1_alloca_byte_ran
         return compute_off(asc->getOperand(0), depth + 1);
       }
       if (const auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(cur)) {
-        if (!ir::is_full_width_ptrtoint(pti, dl) || !pti->getType()->isIntegerTy(W)) return std::nullopt;
+        if (!is_full_width_ptrtoint(pti, dl) || !pti->getType()->isIntegerTy(W)) return std::nullopt;
         return compute_off(pti->getPointerOperand(), depth + 1);
       }
       if (const auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
@@ -1671,4 +1629,48 @@ inline std::optional<ProvenAllocaTargetRange> resolve_proven_as1_alloca_byte_ran
   return std::nullopt;
 }
 
-}  // namespace karyo::passes
+bool parse_local_frame_meta(const llvm::MDNode* md, LocalFrameMeta& out, bool allow_empty_frame) {
+  if (!md || md->getNumOperands() < 4) return false;
+  LocalFrameMeta parsed;
+  if (!get_md_u64(md->getOperand(0), parsed.stack_base) || !get_md_u64(md->getOperand(1), parsed.stack_top) ||
+      !get_md_u64(md->getOperand(2), parsed.frame_lo) || !get_md_u64(md->getOperand(3), parsed.frame_hi)) {
+    return false;
+  }
+  const bool empty_placeholder = allow_empty_frame && parsed.frame_lo == 0 && parsed.frame_hi == 0;
+  if (parsed.stack_base >= parsed.stack_top || (!empty_placeholder && parsed.frame_lo >= parsed.frame_hi)) return false;
+  if (md->getNumOperands() >= 5) {
+    const auto* name_mds = llvm::dyn_cast_or_null<llvm::MDString>(md->getOperand(4).get());
+    if (!name_mds) return false;
+    parsed.alloca_name = name_mds->getString().str();
+  }
+  out = std::move(parsed);
+  return true;
+}
+
+std::optional<LocalFrameMeta> get_local_frame_meta(const llvm::Function& fn, const llvm::Module* mod,
+                                                   bool allow_empty_frame) {
+  LocalFrameMeta parsed;
+  if (const llvm::MDNode* fn_md = fn.getMetadata(intrinsics::kMdLocalFrame);
+      fn_md && parse_local_frame_meta(fn_md, parsed, allow_empty_frame)) {
+    return parsed;
+  }
+  const llvm::Module* m = mod ? mod : fn.getParent();
+  if (m) {
+    if (const llvm::NamedMDNode* nmd = m->getNamedMetadata(intrinsics::kMdLocalFrame);
+        nmd && nmd->getNumOperands() > 0 && parse_local_frame_meta(nmd->getOperand(0), parsed, allow_empty_frame)) {
+      return parsed;
+    }
+  }
+  return std::nullopt;
+}
+
+llvm::MDNode* build_local_frame_md(llvm::LLVMContext& ctx, const LocalFrameMeta& meta) {
+  auto* i64_ty = llvm::Type::getInt64Ty(ctx);
+  return llvm::MDNode::get(ctx, {llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, meta.stack_base)),
+                                 llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, meta.stack_top)),
+                                 llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, meta.frame_lo)),
+                                 llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, meta.frame_hi)),
+                                 llvm::MDString::get(ctx, meta.alloca_name)});
+}
+
+}  // namespace karyo::ir

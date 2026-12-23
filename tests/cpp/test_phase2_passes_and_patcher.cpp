@@ -1,11 +1,13 @@
 #include <chrono>
 #include <gtest/gtest.h>
 #include <Zydis/Zydis.h>
+#include <karyo/alloca_analysis.hpp>
 #include <karyo/disasm.hpp>
 #include <karyo/emulator.hpp>
 #include <karyo/finite_domain.hpp>
 #include <karyo/func_summary.hpp>
 #include <karyo/iat_binding.hpp>
+#include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
@@ -15,7 +17,6 @@
 #include <karyo/pe_patcher.hpp>
 #include <karyo/project.hpp>
 #include <karyo/smt_engine.hpp>
-#include "../../src/passes/alloca_analysis.hpp"
 #include "../../src/passes/cone_eval.hpp"
 
 #include <llvm/IR/Attributes.h>
@@ -2597,24 +2598,24 @@ entry:
 
   // With require_constant_offsets=true, dynamic length / dynamic offset clobbers must escape.
   {
-    karyo::passes::AllocaAnalysisOptions opts;
+    karyo::ir::AllocaAnalysisOptions opts;
     opts.allow_clobber_range = true;
     opts.require_constant_offsets = true;
     opts.check_access_in_bounds = true;
-    auto sum_a = karyo::passes::analyze_static_alloca(a, dl, opts);
-    auto sum_b = karyo::passes::analyze_static_alloca(b, dl, opts);
+    auto sum_a = karyo::ir::analyze_static_alloca(a, dl, opts);
+    auto sum_b = karyo::ir::analyze_static_alloca(b, dl, opts);
     EXPECT_TRUE(sum_a.escaped) << "Dynamic clobber_range length must escape when require_constant_offsets=true";
     EXPECT_TRUE(sum_b.escaped) << "Dynamic clobber_range offset must escape when require_constant_offsets=true";
   }
 
   // With require_constant_offsets=false, dynamic clobbers must be recorded in clobber_ranges (never dropped).
   {
-    karyo::passes::AllocaAnalysisOptions opts;
+    karyo::ir::AllocaAnalysisOptions opts;
     opts.allow_clobber_range = true;
     opts.require_constant_offsets = false;
     opts.check_access_in_bounds = true;
-    auto sum_a = karyo::passes::analyze_static_alloca(a, dl, opts);
-    auto sum_b = karyo::passes::analyze_static_alloca(b, dl, opts);
+    auto sum_a = karyo::ir::analyze_static_alloca(a, dl, opts);
+    auto sum_b = karyo::ir::analyze_static_alloca(b, dl, opts);
     EXPECT_FALSE(sum_a.escaped);
     ASSERT_EQ(sum_a.clobber_ranges.size(), 1u);
     EXPECT_FALSE(sum_a.clobber_ranges[0].has_const_offset);
@@ -10203,7 +10204,7 @@ miss:
     llvm::Function* fn = mod->module().getFunction("icmp_bit_launder_fwd");
     ASSERT_NE(fn, nullptr);
     auto* ai = llvm::cast<llvm::AllocaInst>(&fn->getEntryBlock().front());
-    auto escs = karyo::passes::collect_alloca_escape_points(ai, mod->module().getDataLayout());
+    auto escs = karyo::ir::collect_alloca_escape_points(ai, mod->module().getDataLayout());
     EXPECT_FALSE(escs.empty());
     EXPECT_EQ(karyo::passes::forward_alloca_loads(mod->module()), 0u) << mod->to_ir_string();
     std::string err;

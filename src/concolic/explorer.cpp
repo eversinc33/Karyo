@@ -3,6 +3,7 @@
 #include "post_opt.hpp"
 #include "state.hpp"
 
+#include <karyo/alloca_analysis.hpp>
 #include <karyo/concolic_explorer.hpp>
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
@@ -1906,51 +1907,27 @@ class ExplorerSession {
       return nullptr;
     };
 
-    const llvm::MDNode* local_frame_md = cfn.getMetadata(intrinsics::kMdLocalFrame);
-    if (!local_frame_md) {
-      if (const auto* nmd = cfn.getParent()->getNamedMetadata(intrinsics::kMdLocalFrame);
-          nmd && nmd->getNumOperands() > 0) {
-        local_frame_md = nmd->getOperand(0);
-      }
-    }
-    if (local_frame_md && local_frame_md->getNumOperands() >= 5) {
-      const llvm::MDNode* md = local_frame_md;
-      auto get_u64 = [](const llvm::MDOperand& op, uint64_t& out) -> bool {
-        if (const auto* cam = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(op.get())) {
-          if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cam->getValue()); ci && ci->getBitWidth() <= 64) {
-            out = ci->getZExtValue();
-            return true;
-          }
-        }
-        return false;
+    if (auto lfm = ir::get_local_frame_meta(cfn, cfn.getParent());
+        lfm && lfm->stack_base == env_->opts().stack_base && lfm->stack_top == env_->opts().stack_top) {
+      const uint64_t expected_sz = lfm->frame_hi - lfm->frame_lo;
+      auto try_match = [&](llvm::StringRef cand) -> const llvm::AllocaInst* {
+        const llvm::AllocaInst* ai = find_entry_alloca(cand);
+        if (!ai || !ai->isStaticAlloca()) return nullptr;
+        llvm::TypeSize tsz = cdl.getTypeAllocSize(ai->getAllocatedType());
+        if (!tsz.isScalable() && tsz.getFixedValue() == expected_sz) return ai;
+        return nullptr;
       };
-      VA md_stack_base = 0, md_stack_top = 0, frame_lo = 0, frame_hi = 0;
-      const auto* name_mds = llvm::dyn_cast_or_null<llvm::MDString>(md->getOperand(4).get());
-      if (name_mds && get_u64(md->getOperand(0), md_stack_base) && get_u64(md->getOperand(1), md_stack_top) &&
-          get_u64(md->getOperand(2), frame_lo) && get_u64(md->getOperand(3), frame_hi) &&
-          md_stack_base == env_->opts().stack_base && md_stack_top == env_->opts().stack_top &&
-          md_stack_base < md_stack_top && frame_hi > frame_lo) {
-        const uint64_t expected_sz = frame_hi - frame_lo;
-        auto try_match = [&](llvm::StringRef cand) -> const llvm::AllocaInst* {
-          const llvm::AllocaInst* ai = find_entry_alloca(cand);
-          if (!ai || !ai->isStaticAlloca()) return nullptr;
-          llvm::TypeSize tsz = cdl.getTypeAllocSize(ai->getAllocatedType());
-          if (!tsz.isScalable() && tsz.getFixedValue() == expected_sz) return ai;
-          return nullptr;
-        };
-        const llvm::StringRef alloca_name = name_mds->getString();
-        const llvm::AllocaInst* frame_ai = nullptr;
-        if (!alloca_name.empty()) {
-          frame_ai = try_match(alloca_name);
-        } else {
-          frame_ai = try_match("karyo_cstack_frame");
-          if (!frame_ai && !stk_name.empty()) frame_ai = try_match(stk_name);
-        }
-        if (frame_ai) {
-          cstack = frame_ai;
-          cstack_base = frame_lo;
-          cstack_size = expected_sz;
-        }
+      const llvm::AllocaInst* frame_ai = nullptr;
+      if (!lfm->alloca_name.empty()) {
+        frame_ai = try_match(lfm->alloca_name);
+      } else {
+        frame_ai = try_match("karyo_cstack_frame");
+        if (!frame_ai && !stk_name.empty()) frame_ai = try_match(stk_name);
+      }
+      if (frame_ai) {
+        cstack = frame_ai;
+        cstack_base = lfm->frame_lo;
+        cstack_size = expected_sz;
       }
     }
     if (!cstack && !stk_name.empty()) {
@@ -2121,8 +2098,12 @@ class ExplorerSession {
     const bool probe_cstack_mem =
         (cstack != nullptr) && ((gpr_probe_sids != nullptr && !gpr_probe_sids->empty()) || has_mem_key_exprs());
     if (probe_cstack_mem && !site_instance_count.empty()) {
-      bool cstack_escaped = false;
-      {
+      ir::TrackedAllocasContext tctx;
+      tctx.collect(const_cast<llvm::Function&>(cfn), cdl);
+      auto* cstack_mut = const_cast<llvm::AllocaInst*>(cstack);
+      const bool cstack_tracked = tctx.tracked.contains(cstack_mut);
+      bool cstack_escaped = !cstack_tracked;
+      if (cstack_tracked) {
         llvm::SmallVector<const llvm::Value*, 32> ptr_wl{cstack};
         llvm::DenseSet<const llvm::Value*> ptr_seen{cstack};
         while (!ptr_wl.empty() && !cstack_escaped) {
@@ -2231,18 +2212,35 @@ class ExplorerSession {
         bm.erase(it, bm.lower_bound(hi));
       };
       auto resolve_cstack_const_off = [&](const llvm::Value* ptr, int64_t& out_off) -> bool {
-        if (!ptr) return false;
-        llvm::APInt ap = ir::gep_offset_apint(cdl, ptr);
-        const llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(cdl, ap, /*AllowNonInbounds=*/true);
-        if (base != cstack || !ap.isSignedIntN(64)) return false;
-        out_off = ap.getSExtValue();
-        return true;
+        llvm::AllocaInst* ai = nullptr;
+        return ptr && tctx.resolve_ptr(const_cast<llvm::Value*>(ptr), cdl, ai, out_off) && ai == cstack;
       };
-      auto is_other_static_alloca = [&](const llvm::Value* ptr) -> bool {
-        if (!ptr) return false;
-        const llvm::Value* base = llvm::getUnderlyingObject(ptr, 32);
-        const auto* ai = llvm::dyn_cast_or_null<llvm::AllocaInst>(base);
-        return ai != nullptr && ai->isStaticAlloca() && ai != cstack;
+      auto ptr_may_alias_cstack = [&](const llvm::Value* ptr, std::optional<uint64_t> access_bytes) -> bool {
+        if (!ptr || !ptr->getType()->isPointerTy()) return false;
+        if (ptr->getType()->getPointerAddressSpace() == kTargetAS) {
+          const llvm::Value* uo = llvm::getUnderlyingObject(ptr, 32);
+          if ((llvm::isa<llvm::AllocaInst>(uo) && uo != cstack) || llvm::isa<llvm::GlobalValue>(uo)) return false;
+          if (access_bytes && *access_bytes > 0 && cstack_size > 0 &&
+              cstack_base <= std::numeric_limits<VA>::max() - cstack_size) {
+            if (auto opt_va = ir::extract_const_target_va(ptr, cdl, env_->arch())) {
+              const VA sva = *opt_va;
+              const uint64_t w = *access_bytes;
+              if (sva <= std::numeric_limits<VA>::max() - w &&
+                  (sva + w <= cstack_base || sva >= cstack_base + cstack_size)) {
+                return false;
+              }
+            }
+          }
+          return true;
+        }
+        if (!ir::ptr_may_alias_escaped_alloca(ptr, cstack, cdl, /*address_bits_exposed=*/true,
+                                              /*mem_escaped=*/true)) {
+          return false;
+        }
+        if (!cstack_escaped) {
+          return tctx.find_underlying(const_cast<llvm::Value*>(ptr)) == cstack;
+        }
+        return true;
       };
 
       llvm::ReversePostOrderTraversal<const llvm::Function*> rpot(&cfn);
@@ -2305,32 +2303,6 @@ class ExplorerSession {
             return self(at->getElementType(), self, depth + 1);
           }
           return false;
-        };
-
-        auto is_provably_disjoint_from_cstack = [&](const llvm::Value* ptr,
-                                                    std::optional<uint64_t> access_bytes) -> bool {
-          if (!ptr || !ptr->getType()->isPointerTy()) return false;
-          if (is_other_static_alloca(ptr)) return true;
-          if (llvm::isa<llvm::GlobalVariable>(llvm::getUnderlyingObject(ptr, 32))) return true;
-          if (access_bytes && *access_bytes > 0 && cstack_size > 0 &&
-              cstack_base <= std::numeric_limits<VA>::max() - cstack_size) {
-            if (auto opt_va = ir::extract_const_target_va(ptr, cdl, env_->arch())) {
-              const VA sva = *opt_va;
-              const uint64_t w = *access_bytes;
-              if (sva <= std::numeric_limits<VA>::max() - w &&
-                  (sva + w <= cstack_base || sva >= cstack_base + cstack_size)) {
-                return true;
-              }
-            }
-          }
-          return false;
-        };
-
-        auto ptr_may_alias_cstack = [&](const llvm::Value* ptr, std::optional<uint64_t> access_bytes) -> bool {
-          if (!ptr || !ptr->getType()->isPointerTy()) return false;
-          if (llvm::getUnderlyingObject(ptr, 32) == cstack) return true;
-          if (is_provably_disjoint_from_cstack(ptr, access_bytes)) return false;
-          return cstack_escaped || ptr->getType()->getPointerAddressSpace() == kTargetAS;
         };
 
         for (const llvm::Instruction& I : cbb) {

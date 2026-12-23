@@ -1,5 +1,4 @@
-#include "alloca_analysis.hpp"
-
+#include <karyo/alloca_analysis.hpp>
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/SCCIterator.h>
@@ -49,7 +48,7 @@ uint32_t run_dead_alloca_on_function(llvm::Function& F) {
   std::unordered_map<llvm::AllocaInst*, std::vector<llvm::Instruction*>> alloca_writers;
 
   const llvm::DataLayout& dl = F.getParent()->getDataLayout();
-  AllocaAnalysisOptions alloca_opts;
+  ir::AllocaAnalysisOptions alloca_opts;
   alloca_opts.require_constant_offsets = false;
   alloca_opts.allow_clobber_range = false;
   alloca_opts.allow_phi_select = true;
@@ -57,15 +56,15 @@ uint32_t run_dead_alloca_on_function(llvm::Function& F) {
   alloca_opts.check_access_in_bounds = false;
 
   for (llvm::AllocaInst* ai : candidates) {
-    AllocaSummary summary = analyze_static_alloca(ai, dl, alloca_opts);
+    ir::AllocaSummary summary = ir::analyze_static_alloca(ai, dl, alloca_opts);
     if (summary.escaped) continue;
 
     unescaped.insert(ai);
     for (llvm::Value* v : summary.ptr_values) {
       val_allocas[v].insert(ai);
     }
-    auto record_uses = [&](const std::vector<AllocaByteUse>& uses) {
-      for (const AllocaByteUse& u : uses) {
+    auto record_uses = [&](const std::vector<ir::AllocaByteUse>& uses) {
+      for (const ir::AllocaByteUse& u : uses) {
         access_allocas[u.inst].insert(ai);
       }
     };

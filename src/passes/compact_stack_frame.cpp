@@ -1,3 +1,4 @@
+#include <karyo/alloca_analysis.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
@@ -34,45 +35,6 @@
 namespace karyo::passes {
 
 namespace {
-
-struct LocalFrameMeta {
-  VA stack_base = 0;
-  VA stack_top = 0;
-  VA frame_lo = 0;
-  VA frame_hi = 0;
-  std::string alloca_name;
-};
-
-bool get_md_u64(const llvm::MDOperand& op, uint64_t& out) {
-  if (const auto* cam = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(op.get())) {
-    if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cam->getValue()); ci && ci->getBitWidth() <= 64) {
-      out = ci->getZExtValue();
-      return true;
-    }
-  }
-  return false;
-}
-
-bool parse_local_frame_meta(const llvm::MDNode* md, LocalFrameMeta& out) {
-  if (!md || md->getNumOperands() < 5) return false;
-  if (!get_md_u64(md->getOperand(0), out.stack_base) || !get_md_u64(md->getOperand(1), out.stack_top) ||
-      !get_md_u64(md->getOperand(2), out.frame_lo) || !get_md_u64(md->getOperand(3), out.frame_hi)) {
-    return false;
-  }
-  const auto* name_mds = llvm::dyn_cast_or_null<llvm::MDString>(md->getOperand(4).get());
-  if (!name_mds || out.stack_base >= out.stack_top) return false;
-  out.alloca_name = name_mds->getString().str();
-  return true;
-}
-
-llvm::MDNode* make_local_frame_md(llvm::LLVMContext& ctx, VA sb, VA st, VA lo, VA hi, llvm::StringRef name) {
-  auto* i64_ty = llvm::Type::getInt64Ty(ctx);
-  return llvm::MDNode::get(
-      ctx, {llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, sb)),
-            llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, st)),
-            llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, lo)),
-            llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, hi)), llvm::MDString::get(ctx, name)});
-}
 
 std::optional<uint64_t> get_static_byte_array_size(const llvm::AllocaInst* ai) {
   if (!ai || !ai->isStaticAlloca() || ai->getAddressSpace() != ir::kLocalAS) return std::nullopt;
@@ -160,7 +122,7 @@ StackCompactionResult compact_stack_frame_in_func(llvm::Function& fn, Arch arch,
     if (gep->accumulateConstantOffset(dl, ap)) {
       if (ap.getSignificantBits() > 64) return false;
       const int64_t off = ap.getSExtValue();
-      if (stk_size > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+      if (!ir::alloca_range_in_index_bounds(stk_alloca, 0, stk_size, dl)) return false;
       const int64_t slimit = static_cast<int64_t>(stk_size);
       if (off < -slimit || off > slimit) return false;
       llvm::ConstantRange delta(llvm::APInt(idx_bits, static_cast<uint64_t>(off), /*isSigned=*/true));
@@ -211,9 +173,7 @@ StackCompactionResult compact_stack_frame_in_func(llvm::Function& fn, Arch arch,
         r = r.truncate(gep_idx_bits);
       }
       if (r.isEmptySet() || r.isFullSet() || r.isSignWrappedSet()) return false;
-      const uint64_t half_idx_max = (gep_idx_bits >= 64) ? static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
-                                                         : ((uint64_t{1} << (gep_idx_bits - 1)) - 1ULL);
-      if (stk_size > half_idx_max) return false;
+      if (!ir::alloca_range_in_index_bounds(stk_alloca, 0, stk_size, dl)) return false;
       const llvm::APInt smin128 = r.getSignedMin().sext(128);
       const llvm::APInt smax128 = r.getSignedMax().sext(128);
       const llvm::APInt stride128(128, dyn_stride);
@@ -396,8 +356,11 @@ StackCompactionResult compact_stack_frame_in_func(llvm::Function& fn, Arch arch,
       } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(u)) {
         if (op_no > 1) return result;
         llvm::Value* other = ic->getOperand(1u - op_no);
-        if (!llvm::NullPointerIsDefined(&fn, stk_alloca->getAddressSpace()) && ic->isEquality() &&
-            llvm::isa<llvm::ConstantPointerNull>(other) && cur.range.getUnsignedMax().ult(stk_size)) {
+        const bool safe_null_cmp =
+            cur.is_const ? ir::is_pure_non_escaping_alloca_null_check(ic, stk_alloca, dl)
+                         : (!llvm::NullPointerIsDefined(&fn, stk_alloca->getAddressSpace()) && ic->isEquality() &&
+                            llvm::isa<llvm::ConstantPointerNull>(other) && cur.range.getUnsignedMax().ult(stk_size));
+        if (safe_null_cmp) {
           null_cmps.push_back(NullCmpInfo{ic, op_no});
         } else {
           return result;
@@ -1479,13 +1442,6 @@ uint32_t compact_stack_frame(llvm::Module& mod, Arch arch) {
   llvm::LLVMContext& ctx = mod.getContext();
   const unsigned md_kind = ctx.getMDKindID(intrinsics::kMdLocalFrame);
   auto* nmd = mod.getNamedMetadata(intrinsics::kMdLocalFrame);
-  std::optional<LocalFrameMeta> mod_meta;
-  if (nmd && nmd->getNumOperands() > 0) {
-    LocalFrameMeta parsed;
-    if (parse_local_frame_meta(nmd->getOperand(0), parsed)) {
-      mod_meta = std::move(parsed);
-    }
-  }
 
   size_t defined_fn_count = 0;
   for (const llvm::Function& F : mod) {
@@ -1497,20 +1453,15 @@ uint32_t compact_stack_frame(llvm::Module& mod, Arch arch) {
   for (llvm::Function& F : mod) {
     if (F.isDeclaration() || F.empty()) continue;
 
-    LocalFrameMeta meta;
-    bool had_fn_md = false;
-    bool has_meta = false;
-    if (const llvm::MDNode* fn_md = F.getMetadata(md_kind); fn_md && parse_local_frame_meta(fn_md, meta)) {
-      had_fn_md = true;
-      has_meta = true;
-    } else if (mod_meta) {
-      meta = *mod_meta;
-      has_meta = true;
-    }
+    ir::LocalFrameMeta fn_parsed;
+    const llvm::MDNode* fn_md = F.getMetadata(md_kind);
+    const bool had_fn_md = fn_md && ir::parse_local_frame_meta(fn_md, fn_parsed);
+    const std::optional<ir::LocalFrameMeta> meta_opt = ir::get_local_frame_meta(F, &mod);
 
     StackCompactionOptions opts;
     bool md_matches_alloca = false;
-    if (has_meta) {
+    if (meta_opt) {
+      const ir::LocalFrameMeta& meta = *meta_opt;
       llvm::AllocaInst* cand_ai =
           !meta.alloca_name.empty() ? find_entry_byte_array_alloca(F, meta.alloca_name) : find_default_stack_alloca(F);
       if (cand_ai) {
@@ -1530,13 +1481,13 @@ uint32_t compact_stack_frame(llvm::Module& mod, Arch arch) {
     if (!res.changed) continue;
     ++compacted;
 
-    if (res.new_frame_alloca && has_meta && md_matches_alloca &&
-        res.esc_lo <= std::numeric_limits<VA>::max() - meta.frame_lo &&
-        res.esc_sz <= std::numeric_limits<VA>::max() - (meta.frame_lo + res.esc_lo)) {
-      const VA new_lo = meta.frame_lo + res.esc_lo;
+    if (res.new_frame_alloca && meta_opt && md_matches_alloca &&
+        res.esc_lo <= std::numeric_limits<VA>::max() - meta_opt->frame_lo &&
+        res.esc_sz <= std::numeric_limits<VA>::max() - (meta_opt->frame_lo + res.esc_lo)) {
+      const VA new_lo = meta_opt->frame_lo + res.esc_lo;
       const VA new_hi = new_lo + res.esc_sz;
-      const llvm::StringRef new_name = res.new_frame_alloca->getName();
-      llvm::MDNode* updated_md = make_local_frame_md(ctx, meta.stack_base, meta.stack_top, new_lo, new_hi, new_name);
+      llvm::MDNode* updated_md = ir::build_local_frame_md(
+          ctx, {meta_opt->stack_base, meta_opt->stack_top, new_lo, new_hi, res.new_frame_alloca->getName().str()});
       if (defined_fn_count > 1 || had_fn_md) {
         F.setMetadata(md_kind, updated_md);
       }

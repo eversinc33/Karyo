@@ -1,5 +1,6 @@
 #include "smt_internal.hpp"
 
+#include <karyo/alloca_analysis.hpp>
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
@@ -260,78 +261,37 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
   // Routing them to a dedicated per-translation `frame_mem` array keeps caller `local_mem`
   // completely free of local scratch writes and lets Bitwuzla fold stack read-over-write in O(1).
   llvm::DenseSet<const llvm::AllocaInst*> private_allocas;
+  ir::AllocaAnalysisOptions private_opts;
+  private_opts.require_constant_offsets = true;
+  private_opts.allow_clobber_range = false;
+  private_opts.allow_phi_select = false;
+  private_opts.allow_mem_transfer = false;
+  private_opts.check_access_in_bounds = true;
   for (const auto& [ai, sz] : alloca_sizes) {
-    if (sz == 0 || !ai->isStaticAlloca() || ai->getParent() != &F.getEntryBlock() || ai->getAddressSpace() != 0) {
+    if (sz == 0 || !ai->isStaticAlloca() || ai->getParent() != &F.getEntryBlock() ||
+        ai->getAddressSpace() != ir::kLocalAS) {
       continue;
     }
-    std::vector<std::pair<const llvm::Value*, uint64_t>> work{{ai, 0}};
-    bool escaped = false;
-    while (!work.empty() && !escaped) {
-      auto [cur, off] = work.back();
-      work.pop_back();
-      for (const llvm::Use& u : cur->uses()) {
-        const llvm::User* usr = u.getUser();
-        if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
-          work.emplace_back(bc, off);
-        } else if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
-          if (u.getOperandNo() != 0 || gep->getType()->isVectorTy()) {
-            escaped = true;
-            break;
-          }
-          llvm::APInt delta = ir::gep_offset_apint(dl, gep);
-          if (!gep->accumulateConstantOffset(dl, delta) || delta.isNegative() || delta.getActiveBits() > 64 ||
-              delta.getZExtValue() > sz - off) {
-            escaped = true;
-            break;
-          }
-          work.emplace_back(gep, off + delta.getZExtValue());
-        } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(usr)) {
-          auto bw = smt_fixed_type_bits(li->getType(), ptr_bits_);
-          if (u.getOperandNo() != 0 || li->isVolatile() || li->isAtomic() || li->getPointerAddressSpace() != 0 || !bw) {
-            escaped = true;
-            break;
-          }
-          const uint64_t nb = bit_width_to_byte_size(*bw);
-          if (nb > sz - off) {
-            escaped = true;
-            break;
-          }
-        } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(usr)) {
-          auto bw = smt_fixed_type_bits(si->getValueOperand()->getType(), ptr_bits_);
-          if (u.getOperandNo() != 1 || si->isVolatile() || si->isAtomic() || si->getPointerAddressSpace() != 0 || !bw) {
-            escaped = true;
-            break;
-          }
-          const uint64_t nb = bit_width_to_byte_size(*bw);
-          if (nb > sz - off) {
-            escaped = true;
-            break;
-          }
-        } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(usr)) {
-          auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
-          if (u.getOperandNo() != 0 || msi->isVolatile() || !len_ci || len_ci->getValue().getActiveBits() > 64 ||
-              len_ci->getZExtValue() > sz - off) {
-            escaped = true;
-            break;
-          }
-        } else if (auto* mcpi = llvm::dyn_cast<llvm::MemCpyInst>(usr)) {
-          auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(mcpi->getLength());
-          if ((u.getOperandNo() != 0 && u.getOperandNo() != 1) || mcpi->isVolatile() || !len_ci ||
-              len_ci->getValue().getActiveBits() > 64 || len_ci->getZExtValue() > sz - off) {
-            escaped = true;
-            break;
-          }
-        } else if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(usr);
-                   intr && (intr->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
-                            intr->getIntrinsicID() == llvm::Intrinsic::lifetime_end)) {
-          continue;
-        } else {
-          escaped = true;
-          break;
-        }
+    const ir::AllocaSummary summary = ir::analyze_static_alloca(const_cast<llvm::AllocaInst*>(ai), dl, private_opts);
+    if (summary.escaped || summary.alloc_bytes != sz) continue;
+    bool all_ok = true;
+    for (const auto& use : summary.loads) {
+      auto bw = smt_fixed_type_bits(use.inst->getType(), ptr_bits_);
+      if (!bw || bit_width_to_byte_size(*bw) > sz - use.offset) {
+        all_ok = false;
+        break;
       }
     }
-    if (!escaped) {
+    for (const auto& use : summary.stores) {
+      if (!all_ok) break;
+      auto* si = llvm::cast<llvm::StoreInst>(use.inst);
+      auto bw = smt_fixed_type_bits(si->getValueOperand()->getType(), ptr_bits_);
+      if (!bw || bit_width_to_byte_size(*bw) > sz - use.offset) {
+        all_ok = false;
+        break;
+      }
+    }
+    if (all_ok) {
       private_allocas.insert(ai);
     }
   }

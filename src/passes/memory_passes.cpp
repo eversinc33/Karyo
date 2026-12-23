@@ -1,5 +1,4 @@
-#include "alloca_analysis.hpp"
-
+#include <karyo/alloca_analysis.hpp>
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
@@ -192,7 +191,7 @@ bool resolve_const_static_alloca_arm(llvm::Value* arm, const llvm::DataLayout& d
 
   const int64_t soff = res->off.getSExtValue();
   if (soff < 0 || static_cast<uint64_t>(soff) > alloc_sz - load_bytes) return false;
-  if (alloca_has_lifetime_intrinsics(ai)) return false;
+  if (ir::alloca_has_lifetime_intrinsics(ai)) return false;
   if (!ir::analyze_alloca_provenance(arm, ai, nullptr, dl).derived) return false;
 
   out_ai = ai;
@@ -2193,7 +2192,7 @@ uint32_t forward_same_base_as1_loads(llvm::Module& mod) {
     if (fn.isDeclaration() || fn.empty()) continue;
 
     llvm::DominatorTree DT(fn);
-    TrackedAllocasContext tctx;
+    ir::TrackedAllocasContext tctx;
     tctx.collect(fn, dl);
     std::vector<llvm::LoadInst*> to_erase;
 
@@ -2221,7 +2220,7 @@ uint32_t forward_same_base_as1_loads(llvm::Module& mod) {
         const bool exposed = currently_bits_exposed.contains(ai);
         const bool mem_esc = currently_mem_escaped.contains(ai);
         for (auto it = tracked.begin(); it != tracked.end();) {
-          if (!it->second.rep_ptr || ptr_may_alias_escaped_alloca(it->second.rep_ptr, ai, dl, exposed, mem_esc)) {
+          if (!it->second.rep_ptr || ir::ptr_may_alias_escaped_alloca(it->second.rep_ptr, ai, dl, exposed, mem_esc)) {
             it = tracked.erase(it);
           } else {
             ++it;
@@ -2491,7 +2490,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
   for (llvm::Function& fn : mod) {
     if (fn.isDeclaration() || fn.empty()) continue;
 
-    TrackedAllocasContext tctx;
+    ir::TrackedAllocasContext tctx;
     tctx.collect(fn, dl);
     if (tctx.tracked.empty()) continue;
 
@@ -2499,7 +2498,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
     llvm::DenseMap<const llvm::AllocaInst*, bool> lifetime_cache;
     auto cached_has_lifetime = [&](const llvm::AllocaInst* ai) -> bool {
       auto [it, inserted] = lifetime_cache.try_emplace(ai, false);
-      if (inserted) it->second = alloca_has_lifetime_intrinsics(ai);
+      if (inserted) it->second = ir::alloca_has_lifetime_intrinsics(ai);
       return it->second;
     };
     std::vector<llvm::BasicBlock*> rpo_blocks;
@@ -2604,7 +2603,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
         llvm::AllocaInst* ai = nullptr;
         int64_t off = 0;
         if (tctx.resolve_ptr(si->getPointerOperand(), dl, ai, off)) continue;
-        auto bsp = try_resolve_binary_select_ptr(si->getPointerOperand(), dl, tctx, bbp);
+        auto bsp = ir::try_resolve_binary_select_ptr(si->getPointerOperand(), dl, tctx, bbp);
         if (!bsp || bsp->ai_t->getAddressSpace() != si->getPointerAddressSpace() ||
             bsp->ai_f->getAddressSpace() != si->getPointerAddressSpace()) {
           continue;
@@ -2643,7 +2642,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
       };
 
       auto erase_alloca_range_or_clear = [&](llvm::AllocaInst* ai, int64_t off, uint64_t len) {
-        if (!alloca_range_in_index_bounds(ai, off, len, dl)) {
+        if (!ir::alloca_range_in_index_bounds(ai, off, len, dl)) {
           state[ai].clear();
           return;
         }
@@ -2655,6 +2654,10 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
         }
       };
 
+      auto esc_may_alias = [&](llvm::Value* p, llvm::AllocaInst* eai) {
+        return ir::ptr_may_alias_escaped_alloca(p, eai, dl, currently_bits_exposed.contains(eai),
+                                                currently_mem_escaped.contains(eai));
+      };
       auto invalidate_alloca_range = [&](llvm::Instruction* ctx_inst, llvm::Value* ptr, llvm::Value* len_v) {
         auto* len_ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(len_v);
         const bool has_valid_len = len_ci && len_ci->getValue().getActiveBits() <= 64 && !len_ci->isMinusOne() &&
@@ -2663,7 +2666,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
         int64_t off = 0;
         if (!tctx.resolve_ptr(ptr, dl, ai, off)) {
           llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
-          if (collect_bounded_ptr_targets(ptr, dl, tctx, targets, 0, 0, &DT)) {
+          if (ir::collect_bounded_ptr_targets(ptr, dl, tctx, targets, 0, 0, &DT)) {
             for (const auto& [tai, toff] : targets) {
               if (has_valid_len) {
                 erase_alloca_range_or_clear(tai, toff, len_ci->getZExtValue());
@@ -2677,22 +2680,21 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
             int64_t lo = 0;
             int64_t hi_excl = 0;
             if (has_valid_len && len_ci->getZExtValue() > 0 &&
-                resolve_alloca_gep_byte_range(ptr, uai, dl, len_ci->getZExtValue(), lo, hi_excl, &bb)) {
+                ir::resolve_alloca_gep_byte_range(ptr, uai, dl, len_ci->getZExtValue(), lo, hi_excl, &bb)) {
               erase_alloca_interval(uai, lo, hi_excl);
             } else {
               state[uai].clear();
             }
           } else {
             if (has_valid_len && len_ci->getZExtValue() > 0) {
-              if (auto proven = resolve_proven_as1_alloca_byte_range(ptr, len_ci->getZExtValue(), tctx, dl, ctx_inst,
-                                                                     &DT, &lifetime_cache)) {
+              if (auto proven = ir::resolve_proven_as1_alloca_byte_range(ptr, len_ci->getZExtValue(), tctx, dl,
+                                                                         ctx_inst, &DT, &lifetime_cache)) {
                 erase_alloca_interval(proven->ai, proven->lo, proven->hi_excl);
                 return;
               }
             }
             for (llvm::AllocaInst* eai : currently_escaped) {
-              if (ptr_may_alias_escaped_alloca(ptr, eai, dl, currently_bits_exposed.contains(eai),
-                                               currently_mem_escaped.contains(eai))) {
+              if (esc_may_alias(ptr, eai)) {
                 state[eai].clear();
               }
             }
@@ -2712,7 +2714,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
         if (!asz || asz->isScalable()) return false;
         const uint64_t alloc_bytes = asz->getFixedValue();
         if (sw > alloc_bytes || static_cast<uint64_t>(arm_off) > alloc_bytes - sw) return false;
-        if (!alloca_range_in_index_bounds(arm_ai, arm_off, sw, dl)) return false;
+        if (!ir::alloca_range_in_index_bounds(arm_ai, arm_off, sw, dl)) return false;
         return !cached_has_lifetime(arm_ai);
       };
 
@@ -2778,7 +2780,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
             if (tctx.resolve_ptr(nli->getPointerOperand(), dl, lai, loff)) {
               if (load_matches_slot(lai, loff, lw, nli->getType())) return true;
             } else if (llvm::isa<llvm::IntegerType>(nli->getType())) {
-              if (auto nbsp = try_resolve_binary_select_ptr(nli->getPointerOperand(), dl, tctx, &bb);
+              if (auto nbsp = ir::try_resolve_binary_select_ptr(nli->getPointerOperand(), dl, tctx, &bb);
                   nbsp && nbsp->ai_t->getAddressSpace() == nli->getPointerAddressSpace() &&
                   nbsp->ai_f->getAddressSpace() == nli->getPointerAddressSpace()) {
                 if (load_matches_slot(nbsp->ai_t, nbsp->off_t, lw, nli->getType()) ||
@@ -2797,7 +2799,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
               if (nai != arm_ai) continue;
               const unsigned nw = (nsi->isVolatile() || nsi->isAtomic())
                                       ? 0
-                                      : alloca_access_bytes(nsi->getValueOperand()->getType(), dl, 4096);
+                                      : ir::alloca_access_bytes(nsi->getValueOperand()->getType(), dl, 4096);
               if (nw == 0 || noff < 0 || noff > std::numeric_limits<int64_t>::max() - static_cast<int64_t>(nw)) {
                 return false;
               }
@@ -2807,8 +2809,8 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
             llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
             const unsigned nbytes = (nsi->isVolatile() || nsi->isAtomic())
                                         ? 0
-                                        : alloca_access_bytes(nsi->getValueOperand()->getType(), dl, 4096);
-            if (collect_bounded_ptr_targets(nsi->getPointerOperand(), dl, tctx, targets, 0, 0, &DT)) {
+                                        : ir::alloca_access_bytes(nsi->getValueOperand()->getType(), dl, 4096);
+            if (ir::collect_bounded_ptr_targets(nsi->getPointerOperand(), dl, tctx, targets, 0, 0, &DT)) {
               for (const auto& [tai, toff] : targets) {
                 if (tai != arm_ai) continue;
                 if (nbytes == 0 || toff < 0 ||
@@ -2824,22 +2826,22 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
               int64_t lo = 0;
               int64_t hi_excl = 0;
               if (nbytes > 0 &&
-                  resolve_alloca_gep_byte_range(nsi->getPointerOperand(), uai, dl, nbytes, lo, hi_excl, &bb)) {
+                  ir::resolve_alloca_gep_byte_range(nsi->getPointerOperand(), uai, dl, nbytes, lo, hi_excl, &bb)) {
                 if (lo < arm_hi && hi_excl > arm_off) return false;
                 continue;
               }
               return false;
             }
             if (nbytes > 0) {
-              if (auto proven = resolve_proven_as1_alloca_byte_range(nsi->getPointerOperand(), nbytes, tctx, dl, nsi,
-                                                                     &DT, &lifetime_cache)) {
+              if (auto proven = ir::resolve_proven_as1_alloca_byte_range(nsi->getPointerOperand(), nbytes, tctx, dl,
+                                                                         nsi, &DT, &lifetime_cache)) {
                 if (proven->ai != arm_ai) continue;
                 if (proven->lo < arm_hi && proven->hi_excl > arm_off) return false;
                 continue;
               }
             }
             if (scan_esc &&
-                ptr_may_alias_escaped_alloca(nsi->getPointerOperand(), arm_ai, dl, scan_bits_exp, scan_mem_esc)) {
+                ir::ptr_may_alias_escaped_alloca(nsi->getPointerOperand(), arm_ai, dl, scan_bits_exp, scan_mem_esc)) {
               return false;
             }
             continue;
@@ -2908,8 +2910,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
             state[uai].clear();
           } else {
             for (llvm::AllocaInst* eai : currently_escaped) {
-              if (ptr_may_alias_escaped_alloca(rmw->getPointerOperand(), eai, dl, currently_bits_exposed.contains(eai),
-                                               currently_mem_escaped.contains(eai))) {
+              if (esc_may_alias(rmw->getPointerOperand(), eai)) {
                 state[eai].clear();
               }
             }
@@ -2925,8 +2926,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
             state[uai].clear();
           } else {
             for (llvm::AllocaInst* eai : currently_escaped) {
-              if (ptr_may_alias_escaped_alloca(cx->getPointerOperand(), eai, dl, currently_bits_exposed.contains(eai),
-                                               currently_mem_escaped.contains(eai))) {
+              if (esc_may_alias(cx->getPointerOperand(), eai)) {
                 state[eai].clear();
               }
             }
@@ -2944,7 +2944,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
           if (!tctx.resolve_ptr(si->getPointerOperand(), dl, ai, off)) {
             llvm::Value* sval = si->getValueOperand();
             if (!emit_rewrites && assumed.has_value() && !si->isVolatile() && !si->isAtomic()) {
-              if (auto bsp = try_resolve_binary_select_ptr(si->getPointerOperand(), dl, tctx, &bb);
+              if (auto bsp = ir::try_resolve_binary_select_ptr(si->getPointerOperand(), dl, tctx, &bb);
                   bsp && bsp->ai_t->getAddressSpace() == si->getPointerAddressSpace() &&
                   bsp->ai_f->getAddressSpace() == si->getPointerAddressSpace()) {
                 bool take_true = false;
@@ -2953,7 +2953,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
                   llvm::AllocaInst* arm_ai = take_true ? bsp->ai_t : bsp->ai_f;
                   int64_t arm_off = take_true ? bsp->off_t : bsp->off_f;
                   const unsigned edge_sw = byte_width_of(sval->getType());
-                  if (edge_sw == 0 || !alloca_range_in_index_bounds(arm_ai, arm_off, edge_sw, dl)) {
+                  if (edge_sw == 0 || !ir::alloca_range_in_index_bounds(arm_ai, arm_off, edge_sw, dl)) {
                     state[arm_ai].clear();
                   } else {
                     write_alloca_bytes(state[arm_ai], arm_off, sval, edge_sw);
@@ -2970,7 +2970,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
             const llvm::TypeSize sval_tsz =
                 (sw > 0) ? dl.getTypeStoreSize(sval->getType()) : llvm::TypeSize::getFixed(0);
             if (sw > 0 && !sval_tsz.isScalable() && sval_tsz.getFixedValue() == sw) {
-              if (auto bsp = try_resolve_binary_select_ptr(si->getPointerOperand(), dl, tctx, &bb);
+              if (auto bsp = ir::try_resolve_binary_select_ptr(si->getPointerOperand(), dl, tctx, &bb);
                   bsp && bsp->ai_t->getAddressSpace() == si->getPointerAddressSpace() &&
                   bsp->ai_f->getAddressSpace() == si->getPointerAddressSpace()) {
                 const bool cond_noundef = llvm::isGuaranteedNotToBeUndefOrPoison(bsp->cond, /*AC=*/nullptr, si, &DT);
@@ -2979,7 +2979,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
                 // Phase 2 can rewrite `si`'s pointer without desynchronizing other users.
                 if (bsp->num_selects == 1 || cond_noundef || bsp->chain_single_use) {
                   const bool same_slot = (bsp->ai_t == bsp->ai_f && bsp->off_t == bsp->off_f);
-                  if (same_slot && alloca_range_in_index_bounds(bsp->ai_t, bsp->off_t, sw, dl)) {
+                  if (same_slot && ir::alloca_range_in_index_bounds(bsp->ai_t, bsp->off_t, sw, dl)) {
                     if (emit_rewrites && bsp->num_selects > 1 && !cond_noundef) {
                       pending_store_rewrites.push_back(PendingStoreRewrite{
                           si, /*fr=*/nullptr, bsp->cond, bsp->ai_t, bsp->off_t, bsp->ai_t, bsp->off_t,
@@ -2989,17 +2989,17 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
                     continue;
                   }
                   const bool disjoint =
-                      (bsp->ai_t != bsp->ai_f) || (alloca_range_in_index_bounds(bsp->ai_t, bsp->off_t, sw, dl) &&
-                                                   alloca_range_in_index_bounds(bsp->ai_f, bsp->off_f, sw, dl) &&
+                      (bsp->ai_t != bsp->ai_f) || (ir::alloca_range_in_index_bounds(bsp->ai_t, bsp->off_t, sw, dl) &&
+                                                   ir::alloca_range_in_index_bounds(bsp->ai_f, bsp->off_f, sw, dl) &&
                                                    (bsp->off_t + static_cast<int64_t>(sw) <= bsp->off_f ||
                                                     bsp->off_f + static_cast<int64_t>(sw) <= bsp->off_t));
                   if (emit_rewrites && disjoint && (cond_noundef || bsp->chain_single_use)) {
                     std::array<ByteVal, 16> t_prev{};
                     std::array<ByteVal, 16> f_prev{};
-                    bool t_ok = alloca_range_in_index_bounds(bsp->ai_t, bsp->off_t, sw, dl) &&
+                    bool t_ok = ir::alloca_range_in_index_bounds(bsp->ai_t, bsp->off_t, sw, dl) &&
                                 read_known_bytes(state, bsp->ai_t, bsp->off_t, sw, t_prev) &&
                                 bytes_safe_for_type_read(t_prev, sval->getType(), sw);
-                    bool f_ok = alloca_range_in_index_bounds(bsp->ai_f, bsp->off_f, sw, dl) &&
+                    bool f_ok = ir::alloca_range_in_index_bounds(bsp->ai_f, bsp->off_f, sw, dl) &&
                                 read_known_bytes(state, bsp->ai_f, bsp->off_f, sw, f_prev) &&
                                 bytes_safe_for_type_read(f_prev, sval->getType(), sw);
 
@@ -3165,8 +3165,8 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
             llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
             const unsigned store_bytes = (si->isVolatile() || si->isAtomic())
                                              ? 0
-                                             : alloca_access_bytes(si->getValueOperand()->getType(), dl, 4096);
-            if (collect_bounded_ptr_targets(si->getPointerOperand(), dl, tctx, targets, 0, 0, &DT)) {
+                                             : ir::alloca_access_bytes(si->getValueOperand()->getType(), dl, 4096);
+            if (ir::collect_bounded_ptr_targets(si->getPointerOperand(), dl, tctx, targets, 0, 0, &DT)) {
               for (const auto& [tai, toff] : targets) {
                 if (store_bytes > 0) {
                   erase_alloca_range_or_clear(tai, toff, store_bytes);
@@ -3178,20 +3178,18 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
               int64_t lo = 0;
               int64_t hi_excl = 0;
               if (store_bytes > 0 &&
-                  resolve_alloca_gep_byte_range(si->getPointerOperand(), uai, dl, store_bytes, lo, hi_excl, &bb)) {
+                  ir::resolve_alloca_gep_byte_range(si->getPointerOperand(), uai, dl, store_bytes, lo, hi_excl, &bb)) {
                 erase_alloca_interval(uai, lo, hi_excl);
               } else {
                 state[uai].clear();
               }
             } else if (store_bytes > 0 && si->getPointerAddressSpace() == kTargetAS) {
-              if (auto proven = resolve_proven_as1_alloca_byte_range(si->getPointerOperand(), store_bytes, tctx, dl, si,
-                                                                     &DT, &lifetime_cache)) {
+              if (auto proven = ir::resolve_proven_as1_alloca_byte_range(si->getPointerOperand(), store_bytes, tctx, dl,
+                                                                         si, &DT, &lifetime_cache)) {
                 erase_alloca_interval(proven->ai, proven->lo, proven->hi_excl);
               } else {
                 for (llvm::AllocaInst* eai : currently_escaped) {
-                  if (ptr_may_alias_escaped_alloca(si->getPointerOperand(), eai, dl,
-                                                   currently_bits_exposed.contains(eai),
-                                                   currently_mem_escaped.contains(eai))) {
+                  if (esc_may_alias(si->getPointerOperand(), eai)) {
                     state[eai].clear();
                   }
                 }
@@ -3199,8 +3197,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
             } else {
               // Store through an arbitrary/addrspace(1) pointer may alias any currently-escaped alloca.
               for (llvm::AllocaInst* eai : currently_escaped) {
-                if (ptr_may_alias_escaped_alloca(si->getPointerOperand(), eai, dl, currently_bits_exposed.contains(eai),
-                                                 currently_mem_escaped.contains(eai))) {
+                if (esc_may_alias(si->getPointerOperand(), eai)) {
                   state[eai].clear();
                 }
               }
@@ -3223,7 +3220,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
             auto* clen = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
             const bool has_valid_len =
                 !msi->isVolatile() && clen && clen->getValue().getActiveBits() <= 64 && clen->getZExtValue() <= 4096;
-            if (collect_bounded_ptr_targets(msi->getRawDest(), dl, tctx, targets, 0, 0, &DT)) {
+            if (ir::collect_bounded_ptr_targets(msi->getRawDest(), dl, tctx, targets, 0, 0, &DT)) {
               for (const auto& [tai, toff] : targets) {
                 if (has_valid_len) {
                   erase_alloca_range_or_clear(tai, toff, clen->getZExtValue());
@@ -3235,27 +3232,26 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
               int64_t lo = 0;
               int64_t hi_excl = 0;
               if (has_valid_len && clen->getZExtValue() > 0 &&
-                  resolve_alloca_gep_byte_range(msi->getRawDest(), uai, dl, clen->getZExtValue(), lo, hi_excl, &bb)) {
+                  ir::resolve_alloca_gep_byte_range(msi->getRawDest(), uai, dl, clen->getZExtValue(), lo, hi_excl,
+                                                    &bb)) {
                 erase_alloca_interval(uai, lo, hi_excl);
               } else {
                 state[uai].clear();
               }
             } else if (has_valid_len && clen->getZExtValue() > 0 && msi->getDestAddressSpace() == kTargetAS) {
-              if (auto proven = resolve_proven_as1_alloca_byte_range(msi->getRawDest(), clen->getZExtValue(), tctx, dl,
-                                                                     msi, &DT, &lifetime_cache)) {
+              if (auto proven = ir::resolve_proven_as1_alloca_byte_range(msi->getRawDest(), clen->getZExtValue(), tctx,
+                                                                         dl, msi, &DT, &lifetime_cache)) {
                 erase_alloca_interval(proven->ai, proven->lo, proven->hi_excl);
               } else {
                 for (llvm::AllocaInst* eai : currently_escaped) {
-                  if (ptr_may_alias_escaped_alloca(msi->getRawDest(), eai, dl, currently_bits_exposed.contains(eai),
-                                                   currently_mem_escaped.contains(eai))) {
+                  if (esc_may_alias(msi->getRawDest(), eai)) {
                     state[eai].clear();
                   }
                 }
               }
             } else {
               for (llvm::AllocaInst* eai : currently_escaped) {
-                if (ptr_may_alias_escaped_alloca(msi->getRawDest(), eai, dl, currently_bits_exposed.contains(eai),
-                                                 currently_mem_escaped.contains(eai))) {
+                if (esc_may_alias(msi->getRawDest(), eai)) {
                   state[eai].clear();
                 }
               }
@@ -3286,8 +3282,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
         } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
           if (li->isAtomic()) {
             for (llvm::AllocaInst* eai : currently_escaped) {
-              if (ptr_may_alias_escaped_alloca(li->getPointerOperand(), eai, dl, currently_bits_exposed.contains(eai),
-                                               currently_mem_escaped.contains(eai))) {
+              if (esc_may_alias(li->getPointerOperand(), eai)) {
                 state[eai].clear();
               }
             }
@@ -3300,7 +3295,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
           int64_t off = 0;
           if (!tctx.resolve_ptr(li->getPointerOperand(), dl, ai, off)) {
             if (!llvm::isa<llvm::IntegerType>(li->getType())) continue;
-            auto bsp = try_resolve_binary_select_ptr(li->getPointerOperand(), dl, tctx, &bb);
+            auto bsp = ir::try_resolve_binary_select_ptr(li->getPointerOperand(), dl, tctx, &bb);
             if (!bsp || bsp->ai_t->getAddressSpace() != li->getPointerAddressSpace() ||
                 bsp->ai_f->getAddressSpace() != li->getPointerAddressSpace()) {
               continue;
@@ -3308,7 +3303,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
             const bool cond_noundef = llvm::isGuaranteedNotToBeUndefOrPoison(bsp->cond, /*AC=*/nullptr, li, &DT);
             if (bsp->num_selects > 1 && !cond_noundef && !bsp->chain_single_use) continue;
             std::array<ByteVal, 16> t_bytes{};
-            if (!alloca_range_in_index_bounds(bsp->ai_t, bsp->off_t, w, dl) ||
+            if (!ir::alloca_range_in_index_bounds(bsp->ai_t, bsp->off_t, w, dl) ||
                 !read_known_bytes(state, bsp->ai_t, bsp->off_t, w, t_bytes) ||
                 !bytes_safe_for_scalar_read(t_bytes, 0, w)) {
               continue;
@@ -3325,7 +3320,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
             }
             if (!cond_noundef && !bsp->chain_single_use) continue;
             std::array<ByteVal, 16> f_bytes{};
-            if (!alloca_range_in_index_bounds(bsp->ai_f, bsp->off_f, w, dl) ||
+            if (!ir::alloca_range_in_index_bounds(bsp->ai_f, bsp->off_f, w, dl) ||
                 !read_known_bytes(state, bsp->ai_f, bsp->off_f, w, f_bytes) ||
                 !bytes_safe_for_scalar_read(f_bytes, 0, w)) {
               continue;
@@ -3658,7 +3653,7 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
   for (llvm::Function& fn : mod) {
     if (fn.isDeclaration() || fn.empty()) continue;
 
-    TrackedAllocasContext tctx;
+    ir::TrackedAllocasContext tctx;
     tctx.collect(fn, dl);
     if (tctx.tracked.empty()) continue;
 
@@ -3761,7 +3756,7 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
             const bool exposed = (bit != first_bits_exposed_idx.end() && idx >= bit->second);
             auto mit = first_mem_esc_idx.find(ai);
             const bool mem_esc = (mit != first_mem_esc_idx.end() && idx >= mit->second);
-            if (ptr_may_alias_escaped_alloca(ptr, ai, dl, exposed, mem_esc)) {
+            if (ir::ptr_may_alias_escaped_alloca(ptr, ai, dl, exposed, mem_esc)) {
               state[ai].mark_all_live();
             }
           }
@@ -3773,7 +3768,7 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
         llvm::AllocaInst* ai = nullptr;
         int64_t off = 0;
         if (tctx.resolve_ptr(ptr, dl, ai, off)) {
-          if (has_valid_len && alloca_range_in_index_bounds(ai, off, len_ci->getZExtValue(), dl)) {
+          if (has_valid_len && ir::alloca_range_in_index_bounds(ai, off, len_ci->getZExtValue(), dl)) {
             state[ai].mark_range_live(off, len_ci->getZExtValue());
           } else {
             state[ai].mark_all_live();
@@ -3781,9 +3776,9 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
           return;
         }
         llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
-        if (collect_bounded_ptr_targets(ptr, dl, tctx, targets, /*extra_off=*/0, /*depth=*/0, &DT)) {
+        if (ir::collect_bounded_ptr_targets(ptr, dl, tctx, targets, /*extra_off=*/0, /*depth=*/0, &DT)) {
           for (const auto& [tai, toff] : targets) {
-            if (has_valid_len && alloca_range_in_index_bounds(tai, toff, len_ci->getZExtValue(), dl)) {
+            if (has_valid_len && ir::alloca_range_in_index_bounds(tai, toff, len_ci->getZExtValue(), dl)) {
               state[tai].mark_range_live(toff, len_ci->getZExtValue());
             } else {
               state[tai].mark_all_live();
@@ -3795,7 +3790,7 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
           int64_t lo = 0;
           int64_t hi_excl = 0;
           if (has_valid_len && len_ci->getZExtValue() > 0 &&
-              resolve_alloca_gep_byte_range(ptr, uai, dl, len_ci->getZExtValue(), lo, hi_excl, &bb) &&
+              ir::resolve_alloca_gep_byte_range(ptr, uai, dl, len_ci->getZExtValue(), lo, hi_excl, &bb) &&
               static_cast<uint64_t>(hi_excl - lo) <= 4096) {
             if (lo < hi_excl) {
               state[uai].mark_range_live(lo, static_cast<uint64_t>(hi_excl - lo));
@@ -3806,8 +3801,8 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
           return;
         }
         if (has_valid_len && len_ci->getZExtValue() > 0) {
-          if (auto proven = resolve_proven_as1_alloca_byte_range(ptr, len_ci->getZExtValue(), tctx, dl, ctx_inst, &DT,
-                                                                 &lifetime_cache)) {
+          if (auto proven = ir::resolve_proven_as1_alloca_byte_range(ptr, len_ci->getZExtValue(), tctx, dl, ctx_inst,
+                                                                     &DT, &lifetime_cache)) {
             if (static_cast<uint64_t>(proven->hi_excl - proven->lo) <= 4096) {
               state[proven->ai].mark_range_live(proven->lo, static_cast<uint64_t>(proven->hi_excl - proven->lo));
             } else {
@@ -3829,8 +3824,8 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
           if (!tctx.resolve_ptr(si->getPointerOperand(), dl, ai, off)) {
             if (si->isAtomic()) {
               llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
-              if (collect_bounded_ptr_targets(si->getPointerOperand(), dl, tctx, targets, /*extra_off=*/0, /*depth=*/0,
-                                              &DT)) {
+              if (ir::collect_bounded_ptr_targets(si->getPointerOperand(), dl, tctx, targets, /*extra_off=*/0,
+                                                  /*depth=*/0, &DT)) {
                 for (const auto& [tai, toff] : targets) {
                   state[tai].mark_all_live();
                 }
@@ -3843,7 +3838,7 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
           } else if (si->isVolatile() || si->isAtomic()) {
             if (si->isAtomic()) state[ai].mark_all_live();
           } else {
-            unsigned w = alloca_access_bytes(si->getValueOperand()->getType(), dl, 128);
+            unsigned w = ir::alloca_access_bytes(si->getValueOperand()->getType(), dl, 128);
             if (off >= 0 && w > 0 && off <= std::numeric_limits<int64_t>::max() - static_cast<int64_t>(w)) {
               DeadByteState& dst = state[ai];
               if (dst.is_range_all_dead(off, w)) {
@@ -3881,8 +3876,8 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
             if (li->isVolatile() || li->isAtomic()) {
               state[ai].mark_all_live();
             } else {
-              unsigned w = alloca_access_bytes(li->getType(), dl, 4096);
-              if (w > 0 && alloca_range_in_index_bounds(ai, off, w, dl)) {
+              unsigned w = ir::alloca_access_bytes(li->getType(), dl, 4096);
+              if (w > 0 && ir::alloca_range_in_index_bounds(ai, off, w, dl)) {
                 state[ai].mark_range_live(off, w);
               } else {
                 state[ai].mark_all_live();
@@ -3890,11 +3885,12 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
             }
           } else {
             llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
-            const unsigned w = (li->isVolatile() || li->isAtomic()) ? 0 : alloca_access_bytes(li->getType(), dl, 4096);
-            if (collect_bounded_ptr_targets(li->getPointerOperand(), dl, tctx, targets, /*extra_off=*/0, /*depth=*/0,
-                                            &DT)) {
+            const unsigned w =
+                (li->isVolatile() || li->isAtomic()) ? 0 : ir::alloca_access_bytes(li->getType(), dl, 4096);
+            if (ir::collect_bounded_ptr_targets(li->getPointerOperand(), dl, tctx, targets, /*extra_off=*/0,
+                                                /*depth=*/0, &DT)) {
               for (const auto& [tai, toff] : targets) {
-                if (w > 0 && alloca_range_in_index_bounds(tai, toff, w, dl)) {
+                if (w > 0 && ir::alloca_range_in_index_bounds(tai, toff, w, dl)) {
                   state[tai].mark_range_live(toff, w);
                 } else {
                   state[tai].mark_all_live();
@@ -3903,7 +3899,7 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
             } else if (auto* uai = tctx.find_underlying(li->getPointerOperand())) {
               int64_t lo = 0;
               int64_t hi_excl = 0;
-              if (w > 0 && resolve_alloca_gep_byte_range(li->getPointerOperand(), uai, dl, w, lo, hi_excl, &bb) &&
+              if (w > 0 && ir::resolve_alloca_gep_byte_range(li->getPointerOperand(), uai, dl, w, lo, hi_excl, &bb) &&
                   static_cast<uint64_t>(hi_excl - lo) <= 4096) {
                 if (lo < hi_excl) {
                   state[uai].mark_range_live(lo, static_cast<uint64_t>(hi_excl - lo));
@@ -3912,8 +3908,8 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
                 state[uai].mark_all_live();
               }
             } else if (w > 0 && li->getPointerAddressSpace() == kTargetAS) {
-              if (auto proven = resolve_proven_as1_alloca_byte_range(li->getPointerOperand(), w, tctx, dl, li, &DT,
-                                                                     &lifetime_cache)) {
+              if (auto proven = ir::resolve_proven_as1_alloca_byte_range(li->getPointerOperand(), w, tctx, dl, li, &DT,
+                                                                         &lifetime_cache)) {
                 if (static_cast<uint64_t>(proven->hi_excl - proven->lo) <= 4096) {
                   state[proven->ai].mark_range_live(proven->lo, static_cast<uint64_t>(proven->hi_excl - proven->lo));
                 } else {

@@ -59,6 +59,8 @@ CROSS_LAYER_PASSES_INCLUDE = re.compile(r'#\s*include\s*[<"](?:\.\./|\./)?(?:src
 IR_ANALYSIS_PATHS = frozenset({
     "include/karyo/ir_semantics.hpp",
     "src/ir_semantics.cpp",
+    "include/karyo/alloca_analysis.hpp",
+    "src/alloca_analysis.cpp",
     "include/karyo/finite_domain.hpp",
     "src/finite_domain.cpp",
     "include/karyo/iat_binding.hpp",
@@ -115,16 +117,15 @@ FILE_LOC_BASELINE: dict[str, int] = {
     "include/karyo/llvm_passes.hpp": 876,
     "src/concolic/block_eval.cpp": 3581,
     "src/concolic/eval_walk.hpp": 1108,
-    "src/concolic/explorer.cpp": 3722,
+    "src/concolic/explorer.cpp": 3694,
     "src/finite_domain.cpp": 2053,
     "src/ir_semantics.cpp": 2129,
-    "src/passes/alloca_analysis.hpp": 1674,
     "src/passes/branch_cond_prop.cpp": 4203,
     "src/passes/fold_luts.cpp": 2678,
     "src/passes/fold_luts_fusion.cpp": 2019,
-    "src/passes/localize_stack_frame.cpp": 2178,
+    "src/passes/localize_stack_frame.cpp": 2145,
     "src/passes/mba_simplify.cpp": 2501,
-    "src/passes/memory_passes.cpp": 4002,
+    "src/passes/memory_passes.cpp": 3998,
     "src/python_module.cpp": 2557,
 }
 

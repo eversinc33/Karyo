@@ -1,5 +1,6 @@
 #include "post_opt.hpp"
 
+#include <karyo/alloca_analysis.hpp>
 #include <karyo/iat_binding.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
@@ -117,12 +118,9 @@ void ConcolicPostOptimizer::sync_local_frame_metadata() {
   // without materializing a compacted frame alloca, clear stale uncompacted `[cand_lo, cand_hi)` bounds;
   // drop `!karyo.local_frame` entirely from pure scalar functions.
   if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdLocalFrame); nmd && nmd->getNumOperands() > 0) {
-    bool has_named_frame = false;
-    if (auto* md = nmd->getOperand(0); md && md->getNumOperands() >= 5) {
-      if (auto* nm = llvm::dyn_cast_or_null<llvm::MDString>(md->getOperand(4).get()); nm && !nm->getString().empty()) {
-        has_named_frame = true;
-      }
-    }
+    ir::LocalFrameMeta meta;
+    const bool parsed = ir::parse_local_frame_meta(nmd->getOperand(0), meta);
+    const bool has_named_frame = parsed && !meta.alloca_name.empty();
     bool keep_md = has_named_frame;
     if (!keep_md && fn_) {
       for (const auto& BB : *fn_) {
@@ -138,15 +136,12 @@ void ConcolicPostOptimizer::sync_local_frame_metadata() {
     }
     if (!keep_md) {
       mod_->eraseNamedMetadata(nmd);
-    } else if (!has_named_frame &&
+    } else if (parsed && !has_named_frame &&
                (ctx_.stack_alloca_idx < 0 || !live_arena_alloca(static_cast<size_t>(ctx_.stack_alloca_idx)))) {
-      if (auto* md = nmd->getOperand(0); md && md->getNumOperands() >= 5) {
-        auto* i64_ty = llvm::Type::getInt64Ty(*lctx_);
-        nmd->setOperand(0, llvm::MDNode::get(*lctx_, {md->getOperand(0).get(), md->getOperand(1).get(),
-                                                      llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0)),
-                                                      llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0)),
-                                                      llvm::MDString::get(*lctx_, "")}));
-      }
+      meta.frame_lo = 0;
+      meta.frame_hi = 0;
+      meta.alloca_name.clear();
+      nmd->setOperand(0, ir::build_local_frame_md(*lctx_, meta));
     }
   }
 }
@@ -298,39 +293,14 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   }
   unanchor_arena_allocas(keep_calls);
 
-  bool stk_has_pti = false;
-  bool stk_has_direct_ptr_escape = false;
+  bool stk_escaped = false;
   if (ctx_.stack_alloca_idx >= 0) {
     if (auto* stk_alloca = live_arena_alloca(static_cast<size_t>(ctx_.stack_alloca_idx))) {
-      const llvm::Function* clob_fn = mod_->getFunction(intrinsics::kClobberRange);
-      std::vector<const llvm::Value*> pwork{stk_alloca};
-      llvm::DenseSet<const llvm::Value*> pseen{stk_alloca};
-      while (!pwork.empty() && !stk_has_pti && !stk_has_direct_ptr_escape) {
-        const llvm::Value* cur = pwork.back();
-        pwork.pop_back();
-        for (const llvm::Use& use : cur->uses()) {
-          const llvm::User* u = use.getUser();
-          if (llvm::isa<llvm::PtrToIntInst>(u)) {
-            stk_has_pti = true;
-            break;
-          }
-          if (const auto* ci = llvm::dyn_cast<llvm::CallInst>(u)) {
-            if (!llvm::isa<llvm::IntrinsicInst>(ci) && (!clob_fn || ci->getCalledFunction() != clob_fn) &&
-                !ci->isCallee(&use) && use.getOperandNo() < ci->arg_size()) {
-              stk_has_direct_ptr_escape = true;
-              break;
-            }
-          }
-          if ((llvm::isa<llvm::GetElementPtrInst>(u) || llvm::isa<llvm::BitCastInst>(u) ||
-               llvm::isa<llvm::SelectInst>(u)) &&
-              pseen.insert(u).second) {
-            pwork.push_back(u);
-          }
-        }
-      }
+      stk_escaped =
+          ir::classify_alloca_ptr_escapes(stk_alloca, mod_->getDataLayout()) != ir::AllocaEscapeClass::Unescaped;
     }
   }
-  if (stk_dyn_used || stk_has_pti || stk_has_direct_ptr_escape) {
+  if (stk_dyn_used || stk_escaped) {
     passes::forward_alloca_loads(*mod_);
     passes::eliminate_dead_alloca_stores(*mod_);
     ctx_.lm.run_passes(
@@ -480,20 +450,15 @@ void ConcolicPostOptimizer::remap_ext_stack_helpers_and_frame() {
   // can be localized onto a real `addrspace(0)` frame alloca both here and after any later passes.
   if (ctx_.opts.fresh_stack && ctx_.opts.stack_base < ctx_.opts.stack_top &&
       !mod_->getNamedMetadata(intrinsics::kMdLocalFrame)) {
-    VA cand_lo = 0;
-    VA cand_hi = 0;
+    ir::LocalFrameMeta meta;
+    meta.stack_base = ctx_.opts.stack_base;
+    meta.stack_top = ctx_.opts.stack_top;
     if (ctx_.stack_alloca_idx >= 0 && live_arena_alloca(static_cast<size_t>(ctx_.stack_alloca_idx))) {
-      cand_lo = ctx_.arenas[ctx_.stack_alloca_idx].base_va;
-      cand_hi = cand_lo + ctx_.arenas[ctx_.stack_alloca_idx].size;
+      meta.frame_lo = ctx_.arenas[ctx_.stack_alloca_idx].base_va;
+      meta.frame_hi = meta.frame_lo + ctx_.arenas[ctx_.stack_alloca_idx].size;
     }
-    auto* i64_ty = llvm::Type::getInt64Ty(*lctx_);
     auto* nmd = mod_->getOrInsertNamedMetadata(intrinsics::kMdLocalFrame);
-    nmd->addOperand(llvm::MDNode::get(
-        *lctx_,
-        {llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, ctx_.opts.stack_base)),
-         llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, ctx_.opts.stack_top)),
-         llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, cand_lo)),
-         llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, cand_hi)), llvm::MDString::get(*lctx_, "")}));
+    nmd->addOperand(ir::build_local_frame_md(*lctx_, meta));
   }
   passes::localize_stack_frame(*mod_, ctx_.arch);
 
@@ -549,19 +514,13 @@ bool ConcolicPostOptimizer::partition_and_compact_stack_arena() {
   // Keep `!karyo.local_frame` synchronized with the compacted frame bounds and alloca name
   // when compaction runs after `remap_ext_stack_helpers_and_frame()`.
   if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdLocalFrame); nmd && nmd->getNumOperands() > 0) {
-    if (auto* md = nmd->getOperand(0); md && md->getNumOperands() >= 5) {
-      auto* nm = llvm::dyn_cast_or_null<llvm::MDString>(md->getOperand(4).get());
-      if (nm && (nm->getString().empty() || nm->getString() == old_stk_name)) {
-        auto* i64_ty = llvm::Type::getInt64Ty(*lctx_);
-        const VA new_lo = ctx_.arenas[ctx_.stack_alloca_idx].base_va;
-        const VA new_hi = new_lo + res.esc_sz;
-        llvm::StringRef new_name = nm->getString().empty() ? llvm::StringRef("") : res.new_frame_alloca->getName();
-        nmd->setOperand(
-            0, llvm::MDNode::get(*lctx_, {md->getOperand(0).get(), md->getOperand(1).get(),
-                                          llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, new_lo)),
-                                          llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, new_hi)),
-                                          llvm::MDString::get(*lctx_, new_name)}));
-      }
+    ir::LocalFrameMeta meta;
+    if (ir::parse_local_frame_meta(nmd->getOperand(0), meta, /*allow_empty_frame=*/true) &&
+        (meta.alloca_name.empty() || meta.alloca_name == old_stk_name)) {
+      meta.frame_lo = ctx_.arenas[ctx_.stack_alloca_idx].base_va;
+      meta.frame_hi = meta.frame_lo + res.esc_sz;
+      if (!meta.alloca_name.empty()) meta.alloca_name = res.new_frame_alloca->getName().str();
+      nmd->setOperand(0, ir::build_local_frame_md(*lctx_, meta));
     }
   }
 

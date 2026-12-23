@@ -1,5 +1,4 @@
-#include "alloca_analysis.hpp"
-
+#include <karyo/alloca_analysis.hpp>
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
@@ -49,7 +48,7 @@ uint32_t prune_dead_clobber_ranges(llvm::Module& mod) {
     }
   }
 
-  AllocaAnalysisOptions opts;
+  ir::AllocaAnalysisOptions opts;
   opts.require_constant_offsets = true;
   opts.allow_clobber_range = true;
   opts.allow_phi_select = false;
@@ -58,16 +57,16 @@ uint32_t prune_dead_clobber_ranges(llvm::Module& mod) {
 
   uint32_t pruned = 0;
   for (llvm::AllocaInst* ai : candidate_allocas) {
-    AllocaSummary summary = analyze_static_alloca(ai, dl, opts);
+    ir::AllocaSummary summary = ir::analyze_static_alloca(ai, dl, opts);
     if (summary.escaped) continue;
 
-    for (const AllocaByteUse& cl : summary.clobber_ranges) {
+    for (const ir::AllocaByteUse& cl : summary.clobber_ranges) {
       if (!cl.has_const_offset) continue;
       uint64_t c_lo = cl.offset;
       uint64_t c_hi = c_lo + cl.size;
 
       bool has_load = false;
-      for (const AllocaByteUse& ld : summary.loads) {
+      for (const ir::AllocaByteUse& ld : summary.loads) {
         if (!ld.has_const_offset || ld.size > std::numeric_limits<uint64_t>::max() - ld.offset) {
           has_load = true;
           break;

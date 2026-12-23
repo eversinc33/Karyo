@@ -1,6 +1,6 @@
-#include "alloca_analysis.hpp"
 #include "cone_eval.hpp"
 
+#include <karyo/alloca_analysis.hpp>
 #include <karyo/finite_domain.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
@@ -2775,7 +2775,7 @@ uint32_t lower_dead_sink_stores(llvm::Function& F, const llvm::DataLayout& dl, l
   out_cfg_changed = false;
   if (F.empty()) return 0;
 
-  passes::AllocaAnalysisOptions opts;
+  ir::AllocaAnalysisOptions opts;
   opts.require_constant_offsets = false;
   opts.allow_phi_select = true;
   opts.allow_mixed_phi_select = true;
@@ -2783,10 +2783,10 @@ uint32_t lower_dead_sink_stores(llvm::Function& F, const llvm::DataLayout& dl, l
   opts.allow_mem_transfer = false;
   opts.check_access_in_bounds = false;
 
-  llvm::DenseMap<const llvm::AllocaInst*, passes::AllocaSummary> summaries;
+  llvm::DenseMap<const llvm::AllocaInst*, ir::AllocaSummary> summaries;
   for (llvm::Instruction& I : F.getEntryBlock()) {
     if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I); ai && ai->isStaticAlloca() && ai->getAddressSpace() == 0) {
-      summaries.try_emplace(ai, passes::analyze_static_alloca(ai, dl, opts));
+      summaries.try_emplace(ai, ir::analyze_static_alloca(ai, dl, opts));
     }
   }
   if (summaries.empty()) return 0;
@@ -2806,18 +2806,18 @@ uint32_t lower_dead_sink_stores(llvm::Function& F, const llvm::DataLayout& dl, l
     if (!ai) return false;
     auto it = summaries.find(ai);
     if (it == summaries.end()) return false;
-    const passes::AllocaSummary& summary = it->second;
+    const ir::AllocaSummary& summary = it->second;
     if (summary.escaped || !summary.mem_transfers.empty()) return false;
     if (off.getBitWidth() == 0 || (off.getBitWidth() > 64 && !off.isSignedIntN(64))) return false;
     const int64_t soff = off.getSExtValue();
     if (soff < 0) return false;
     const uint64_t uoff = static_cast<uint64_t>(soff);
     if (store_size > summary.alloc_bytes || uoff > summary.alloc_bytes - store_size) return false;
-    for (const passes::AllocaByteUse& ld : summary.loads) {
+    for (const ir::AllocaByteUse& ld : summary.loads) {
       if (!ld.has_const_offset) return false;
       if (ranges_overlap(ld.offset, ld.size, uoff, store_size)) return false;
     }
-    for (const passes::AllocaByteUse& cr : summary.clobber_ranges) {
+    for (const ir::AllocaByteUse& cr : summary.clobber_ranges) {
       if (!cr.has_const_offset) return false;
       if (ranges_overlap(cr.offset, cr.size, uoff, store_size)) return false;
     }
