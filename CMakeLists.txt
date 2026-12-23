@@ -340,6 +340,7 @@ if(KARYO_BUILD_TESTS)
     tests/cpp/test_ir_diag_loads.cpp
     tests/cpp/test_project_discovery.cpp
     tests/cpp/test_region_slice_and_loop_invariants.cpp
+    tests/cpp/test_general_pass_upgrades.cpp
   )
   add_dependencies(karyo_tests karyo_test_pass_plugin)
   target_compile_definitions(karyo_tests PRIVATE

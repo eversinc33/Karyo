@@ -591,8 +591,8 @@ llvm::Value* try_simplify_bit_slice_reassembly(llvm::Instruction* I, const llvm:
 }
 
 // Associative add/sub/xor/or/and MBA peepholes + odd-affine modular inverse.
-llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, const llvm::DominatorTree& DT,
-                                             llvm::IRBuilder<>& B) {
+llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, const llvm::DominatorTree& DT, llvm::IRBuilder<>& B,
+                                             bool* out_created_freeze = nullptr) {
   // Consecutive-product parity opaque predicates: ((~x) * x) & 1 == 0, (x * (x +/- 1)) & 1 == 0.
   {
     llvm::Value* v = nullptr;
@@ -695,7 +695,8 @@ llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, const llvm::D
     if (auto* r = try_simplify_bit_slice_reassembly(I, DT, B)) return r;
   }
 
-  // Odd-affine modular inverse on equality comparisons and signed sign-bit range checks.
+  // Odd-affine modular inverse on equality comparisons, positive-shift zero-predicate reduction,
+  // and signed sign-bit range checks.
   if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(I)) {
     if (ic->isEquality() && ic->getOperand(0)->getType()->isIntegerTy()) {
       llvm::Value* x = nullptr;
@@ -709,6 +710,33 @@ llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, const llvm::D
         llvm::APInt inv_a = mod_inverse_odd(a);
         return B.CreateICmp(ic->getPredicate(), x, llvm::ConstantInt::get(x->getType(), (*rhs_c - b) * inv_a));
       }
+      auto try_lshr_zero_cmp = [&](llvm::Value* shifted, llvm::Value* base) -> llvm::Value* {
+        if (!shifted || !base || llvm::isa<llvm::Constant>(base) || !base->getType()->isIntegerTy()) return nullptr;
+        const unsigned bw = base->getType()->getIntegerBitWidth();
+        if (bw < 2 || bw > 128) return nullptr;
+        llvm::Value* cur = shifted;
+        bool saw_pos_const_shift = false;
+        for (unsigned depth = 0; depth < 4; ++depth) {
+          auto* lshr = llvm::dyn_cast<llvm::BinaryOperator>(cur);
+          if (!lshr || lshr->getOpcode() != llvm::Instruction::LShr) break;
+          if (auto* sh_ci = llvm::dyn_cast<llvm::ConstantInt>(lshr->getOperand(1))) {
+            const llvm::APInt& sh = sh_ci->getValue();
+            if (sh.ugt(0) && sh.ult(bw)) {
+              saw_pos_const_shift = true;
+            }
+          }
+          cur = lshr->getOperand(0);
+          if (cur == base) {
+            if (saw_pos_const_shift) {
+              return B.CreateICmp(ic->getPredicate(), base, llvm::ConstantInt::get(base->getType(), 0));
+            }
+            return nullptr;
+          }
+        }
+        return nullptr;
+      };
+      if (auto* r = try_lshr_zero_cmp(ic->getOperand(0), ic->getOperand(1))) return r;
+      if (auto* r = try_lshr_zero_cmp(ic->getOperand(1), ic->getOperand(0))) return r;
     } else if (ic->isSigned()) {
       if (auto* r = try_simplify_signbit_range_check(ic, B)) return r;
     }
@@ -721,6 +749,40 @@ llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, const llvm::D
       const llvm::APInt* c = nullptr;
       if (match(tr->getOperand(0), m_c_Mul(m_Value(x), m_APInt(c))) && c->getLoBits(1).isOne()) {
         return B.CreateTrunc(x, tr->getType());
+      }
+    }
+    // Narrowed widened multiply: `trunc (mul (zext/sext iK %x to iW), C) to iD` with `1 <= D <= K < W <= 128`.
+    if (tr->getType()->isIntegerTy() && tr->getSrcTy()->isIntegerTy()) {
+      const unsigned D = tr->getType()->getIntegerBitWidth();
+      const unsigned W = tr->getSrcTy()->getIntegerBitWidth();
+      if (D >= 1 && W <= 128) {
+        auto* mul_bo = llvm::dyn_cast<llvm::BinaryOperator>(tr->getOperand(0));
+        llvm::Value* ext_v = nullptr;
+        const llvm::APInt* c_ptr = nullptr;
+        if (mul_bo && mul_bo->getOpcode() == llvm::Instruction::Mul &&
+            match(mul_bo, m_c_Mul(m_Value(ext_v), m_APInt(c_ptr)))) {
+          auto* ci = llvm::dyn_cast<llvm::CastInst>(ext_v);
+          if (ci && (ci->getOpcode() == llvm::Instruction::ZExt || ci->getOpcode() == llvm::Instruction::SExt) &&
+              ci->getSrcTy()->isIntegerTy()) {
+            const unsigned K = ci->getSrcTy()->getIntegerBitWidth();
+            llvm::Value* x = ci->getOperand(0);
+            if (x && x != I && !llvm::isa<llvm::Constant>(x) && D <= K && K < W) {
+              const llvm::APInt c_trunc = c_ptr->trunc(D);
+              const bool x_not_undef = llvm::isGuaranteedNotToBeUndef(x, /*AC=*/nullptr, I, &DT);
+              if (x_not_undef || (mul_bo->hasOneUse() && ci->hasOneUse())) {
+                llvm::Value* safe_x = x;
+                // Multiplication by any odd constant is a bijection mod 2^D, so `mul undef, odd`
+                // can fold back to `undef` whereas `trunc(mul(zext/sext(undef), C))` cannot.
+                if (!x_not_undef && c_trunc[0]) {
+                  safe_x = B.CreateFreeze(x, "mba.frz");
+                  if (out_created_freeze) *out_created_freeze = true;
+                }
+                llvm::Value* x_d = (D == K) ? safe_x : B.CreateTrunc(safe_x, tr->getType());
+                return B.CreateMul(x_d, llvm::ConstantInt::get(tr->getType(), c_trunc));
+              }
+            }
+          }
+        }
       }
     }
     return nullptr;
@@ -1934,6 +1996,102 @@ llvm::Value* try_simplify_split_carry_add(llvm::Instruction* I, const llvm::Data
   return try_ordered(op1, op0);
 }
 
+// Recombines 2-limb split constant multiplies:
+//   Case 1: `add (mul (lshr X, k), C_hi), (mul (and X, (1<<k)-1), C_lo)` -> `mul X, C_lo`
+//   Case 2: `X == shl(Y, s)` (`0 < s < k`) and low limb is `or(and(X, mask), low_part)` with
+//           all bits `>= s` of `low_part` proven zero -> `mul (or X, low_part), C_lo`
+// for arbitrary width `2 <= W <= 128`, `1 <= k < W`, and `C_hi == C_lo << k (mod 2^W)`.
+llvm::Value* try_simplify_split_mul(llvm::Instruction* I, const llvm::DataLayout& dl, const llvm::DominatorTree& DT,
+                                    llvm::IRBuilder<>& B, bool* out_created_freeze = nullptr) {
+  auto* root = llvm::dyn_cast<llvm::BinaryOperator>(I);
+  if (!root || root->getOpcode() != llvm::Instruction::Add) return nullptr;
+  llvm::Type* ity = root->getType();
+  if (!ity->isIntegerTy()) return nullptr;
+  const unsigned bw = ity->getIntegerBitWidth();
+  if (bw < 2 || bw > 128) return nullptr;
+
+  auto try_ordered = [&](llvm::Value* hi_side, llvm::Value* lo_side) -> llvm::Value* {
+    auto* hi_mul = llvm::dyn_cast<llvm::BinaryOperator>(hi_side);
+    auto* lo_mul = llvm::dyn_cast<llvm::BinaryOperator>(lo_side);
+    if (!hi_mul || hi_mul->getOpcode() != llvm::Instruction::Mul) return nullptr;
+    if (!lo_mul || lo_mul->getOpcode() != llvm::Instruction::Mul) return nullptr;
+
+    llvm::Value* hi_v = nullptr;
+    const llvm::APInt* c_hi = nullptr;
+    if (!match(hi_mul, m_c_Mul(m_Value(hi_v), m_APInt(c_hi)))) return nullptr;
+
+    llvm::Value* lo_v = nullptr;
+    const llvm::APInt* c_lo = nullptr;
+    if (!match(lo_mul, m_c_Mul(m_Value(lo_v), m_APInt(c_lo)))) return nullptr;
+
+    auto* hi_lshr = llvm::dyn_cast<llvm::BinaryOperator>(hi_v);
+    if (!hi_lshr || hi_lshr->getOpcode() != llvm::Instruction::LShr) return nullptr;
+    llvm::Value* X = hi_lshr->getOperand(0);
+    const llvm::APInt* k_ap = nullptr;
+    if (!X || X == I || llvm::isa<llvm::Constant>(X) || !match(hi_lshr->getOperand(1), m_APInt(k_ap))) return nullptr;
+    if (!k_ap->ugt(0) || !k_ap->ult(bw)) return nullptr;
+    const unsigned k = static_cast<unsigned>(k_ap->getZExtValue());
+    if (*c_hi != c_lo->shl(k)) return nullptr;
+
+    const llvm::APInt lo_mask = llvm::APInt::getLowBitsSet(bw, k);
+    const bool x_not_undef = llvm::isGuaranteedNotToBeUndef(X, /*AC=*/nullptr, I, &DT);
+
+    // Case 1: `lo_v == and(X, (1<<k)-1)`.
+    if (auto* lo_and = llvm::dyn_cast<llvm::BinaryOperator>(lo_v);
+        lo_and && lo_and->getOpcode() == llvm::Instruction::And) {
+      const llvm::APInt* mask_ap = nullptr;
+      if (match(lo_and, m_c_And(m_Specific(X), m_APInt(mask_ap))) && *mask_ap == lo_mask) {
+        if (!x_not_undef &&
+            (!hi_mul->hasOneUse() || !lo_mul->hasOneUse() || !hi_lshr->hasOneUse() || !lo_and->hasOneUse())) {
+          return nullptr;
+        }
+        llvm::Value* safe_x = X;
+        // Multiplication by any odd constant is a bijection mod 2^W, so `mul undef, odd` can fold
+        // back to `undef` whereas the split `lshr`/`and` limbs always yield a concrete value.
+        if (!x_not_undef && (*c_lo)[0]) {
+          safe_x = B.CreateFreeze(X, "mba.frz");
+          if (out_created_freeze) *out_created_freeze = true;
+        }
+        return B.CreateMul(safe_x, llvm::ConstantInt::get(ity, *c_lo));
+      }
+    }
+
+    // Case 2: `X == shl(Y, s)` (`0 < s < k`) and `lo_v == or(and(X, lo_mask [& ~low_s_mask]), low_part)`
+    // where `low_part` has all bits `>= s` proven zero via `KnownBits`.
+    llvm::Value* Y = nullptr;
+    const llvm::APInt* s_ap = nullptr;
+    if (match(X, m_Shl(m_Value(Y), m_APInt(s_ap))) && s_ap->ugt(0) && s_ap->ult(k)) {
+      const unsigned s = static_cast<unsigned>(s_ap->getZExtValue());
+      const llvm::APInt shifted_lo_mask = llvm::APInt::getBitsSet(bw, s, k);
+      if (auto* lo_or = llvm::dyn_cast<llvm::BinaryOperator>(lo_v);
+          lo_or && lo_or->getOpcode() == llvm::Instruction::Or) {
+        auto try_or_side = [&](llvm::Value* masked_op, llvm::Value* low_part) -> llvm::Value* {
+          auto* lo_and = llvm::dyn_cast<llvm::BinaryOperator>(masked_op);
+          if (!lo_and || lo_and->getOpcode() != llvm::Instruction::And || !low_part || low_part == I) return nullptr;
+          const llvm::APInt* mask_ap = nullptr;
+          if (!match(lo_and, m_c_And(m_Specific(X), m_APInt(mask_ap)))) return nullptr;
+          if (*mask_ap != shifted_lo_mask && *mask_ap != lo_mask) return nullptr;
+          const llvm::KnownBits kb = llvm::computeKnownBits(low_part, dl, /*Depth=*/0, /*AC=*/nullptr, I, &DT);
+          if (kb.hasConflict() || kb.countMinLeadingZeros() < bw - s) return nullptr;
+          if (!x_not_undef && (!hi_mul->hasOneUse() || !lo_mul->hasOneUse() || !hi_lshr->hasOneUse() ||
+                               !lo_or->hasOneUse() || !lo_and->hasOneUse())) {
+            return nullptr;
+          }
+          llvm::Value* combined = B.CreateOr(X, low_part);
+          return B.CreateMul(combined, llvm::ConstantInt::get(ity, *c_lo));
+        };
+        if (auto* r = try_or_side(lo_or->getOperand(0), lo_or->getOperand(1))) return r;
+        if (auto* r = try_or_side(lo_or->getOperand(1), lo_or->getOperand(0))) return r;
+      }
+    }
+
+    return nullptr;
+  };
+
+  if (auto* r = try_ordered(root->getOperand(0), root->getOperand(1))) return r;
+  return try_ordered(root->getOperand(1), root->getOperand(0));
+}
+
 // Dominator-scoped associative/commutative/idempotent CSE for plain `or i1` and `and i1` trees.
 // Skips `or disjoint i1` (distinct poison semantics) and never conflates `select i1` with `and`/`or`.
 uint32_t cse_assoc_i1_logic(llvm::Function& F, const llvm::DominatorTree& DT) {
@@ -2273,7 +2431,8 @@ uint32_t simplify_mba(llvm::Module& mod) {
         if (in_wl.insert(inst).second) worklist.push_back(inst);
       } else if (llvm::isa<llvm::SwitchInst>(inst)) {
         if (in_wl.insert(inst).second) worklist.push_back(inst);
-      } else if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(inst); tr && tr->getType()->isIntegerTy(1)) {
+      } else if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(inst);
+                 tr && tr->getType()->isIntegerTy() && tr->getType()->getIntegerBitWidth() <= 128) {
         if (in_wl.insert(inst).second) worklist.push_back(inst);
       }
     };
@@ -2307,9 +2466,13 @@ uint32_t simplify_mba(llvm::Module& mod) {
       }
 
       llvm::IRBuilder<> B(I);
-      llvm::Value* replacement = try_simplify_bitwise_and_affine(I, DT, B);
+      bool created_freeze = false;
+      llvm::Value* replacement = try_simplify_bitwise_and_affine(I, DT, B, &created_freeze);
       if (!replacement) {
         replacement = try_simplify_split_carry_add(I, dl, B);
+      }
+      if (!replacement) {
+        replacement = try_simplify_split_mul(I, dl, DT, B, &created_freeze);
       }
       if (!replacement) {
         replacement = try_simplify_add_sub_linear(I, dl, DT, freeze_cone, B);
@@ -2322,7 +2485,7 @@ uint32_t simplify_mba(llvm::Module& mod) {
         const bool was_in_freeze_cone = freeze_cone.erase(I);
         I->replaceAllUsesWith(replacement);
         I->eraseFromParent();
-        if (was_in_freeze_cone) {
+        if (was_in_freeze_cone || created_freeze) {
           freeze_cone = ir::collect_freeze_cone(F);
         }
         ++total;

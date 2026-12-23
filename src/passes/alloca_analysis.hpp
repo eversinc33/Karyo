@@ -38,6 +38,7 @@ struct AllocaAnalysisOptions {
   bool require_constant_offsets = true;
   bool allow_clobber_range = false;
   bool allow_phi_select = false;
+  bool allow_mixed_phi_select = false;
   bool allow_mem_transfer = false;
   bool check_access_in_bounds = true;
 };
@@ -271,7 +272,7 @@ inline AllocaSummary analyze_static_alloca(llvm::AllocaInst* ai, const llvm::Dat
     }
   }
 
-  if (!summary.escaped && opts.allow_phi_select) {
+  if (!summary.escaped && opts.allow_phi_select && !opts.allow_mixed_phi_select) {
     auto is_alloca_or_undef = [&](const llvm::Value* v) -> bool {
       return llvm::isa<llvm::UndefValue>(v) || llvm::isa<llvm::PoisonValue>(v) || seen.contains(v);
     };
@@ -446,11 +447,10 @@ inline bool accumulate_gep_byte_range(const llvm::GEPOperator* gep, const llvm::
 /// Uses exact pointer-index-width `ConstantRange` arithmetic across GEP chains without peeling
 /// `freeze` or crossing address spaces. Returns `true` when bounded (with `out_lo == out_hi_excl == 0`
 /// if the access is strictly at negative offsets before byte 0); returns `false` on unbounded or
-/// wrapping ranges. If `out_raw_smin` is non-null, writes the unclamped signed minimum byte offset.
+/// wrapping ranges.
 inline bool resolve_alloca_gep_byte_range(const llvm::Value* ptr, const llvm::AllocaInst* uai,
                                           const llvm::DataLayout& dl, uint64_t access_sz, int64_t& out_lo,
-                                          int64_t& out_hi_excl, const llvm::BasicBlock* ctx_bb = nullptr,
-                                          int64_t* out_raw_smin = nullptr) {
+                                          int64_t& out_hi_excl, const llvm::BasicBlock* ctx_bb = nullptr) {
   if (!ptr || !uai || !ptr->getType()->isPointerTy() || !uai->isStaticAlloca()) return false;
   if (access_sz == 0 || access_sz > 4096) return false;
   const unsigned W = dl.getIndexTypeSizeInBits(uai->getType());
@@ -496,7 +496,6 @@ inline bool resolve_alloca_gep_byte_range(const llvm::Value* ptr, const llvm::Al
   int64_t hi_excl = 0;
   if (!checked_add_i64(smax, static_cast<int64_t>(access_sz), hi_excl)) return false;
   if (W < 64 && hi_excl > static_cast<int64_t>((uint64_t{1} << (W - 1)) - 1)) return false;
-  if (out_raw_smin) *out_raw_smin = smin;
   if (hi_excl <= 0) {
     out_lo = 0;
     out_hi_excl = 0;
