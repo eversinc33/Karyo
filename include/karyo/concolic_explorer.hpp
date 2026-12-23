@@ -68,17 +68,16 @@ class ConcolicStateView {
   std::optional<uint64_t> eval(const StateExpr& expr) const;
 };
 
-/// Promotable virtual memory region mapped to a local `addrspace(0)` byte-array alloca in the
-/// emitted LLVM function so LLVM `SROA` scalarizes virtual registers and stack slots.
+/// Promotable region mapped to a local `addrspace(0)` scratch alloca initialized at entry from target
+/// memory/overlay; no writeback to `addrspace(1)` before external calls or `ret` (writes stay local).
 struct MemoryArenaSpec {
   std::string name;
   VA base_va = 0;
   uint64_t size = 0;
-  /// Explicit opt-in for thread-private arenas (e.g. a single-threaded VM context pool): when true,
-  /// concrete `LOCK`-prefixed atomic operations inside this arena evaluate against local arena shadow
-  /// memory instead of emitting opaque `atomicrmw`/`cmpxchg` barriers (still failing closed on
-  /// symbolic addresses or external-call clobbers). Defaults to `false` (preserving atomic barriers).
+  /// If true, concrete `LOCK` atomics use local shadow memory (fails closed on symbolic addrs/clobbers).
   bool thread_private = false;
+  /// If false (default), `promote_memory_arena` fails closed on aliasing `as(1)` accesses or calls.
+  bool assume_isolated = false;
 };
 
 /// Configures how exploration graph nodes `NodeKey = (addr, vpc, rsp, state_hash)` are keyed.

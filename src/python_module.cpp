@@ -1248,13 +1248,12 @@ NB_MODULE(_karyo_native, m) {
       .def_ro("stack_bytes", &karyo::Win32ApiSig::stack_bytes)
       .def_prop_ro("x86_stdcall_pop_bytes", &karyo::Win32ApiSig::x86_stdcall_pop_bytes)
       .def("__repr__", [](const karyo::Win32ApiSig& s) {
+        auto tf = [](bool b) { return b ? "True" : "False"; };
         std::ostringstream ss;
-        ss << "Win32ApiSig(num_args=" << static_cast<unsigned>(s.num_args)
-           << ", is_stdcall=" << (s.is_stdcall ? "True" : "False")
-           << ", is_fastcall=" << (s.is_fastcall ? "True" : "False")
-           << ", is_noreturn=" << (s.is_noreturn ? "True" : "False")
-           << ", is_variadic=" << (s.is_variadic ? "True" : "False")
-           << ", is_x64_only=" << (s.is_x64_only ? "True" : "False") << ", stack_bytes=" << s.stack_bytes << ")";
+        ss << "Win32ApiSig(num_args=" << static_cast<unsigned>(s.num_args) << ", is_stdcall=" << tf(s.is_stdcall)
+           << ", is_fastcall=" << tf(s.is_fastcall) << ", is_noreturn=" << tf(s.is_noreturn)
+           << ", is_variadic=" << tf(s.is_variadic) << ", is_x64_only=" << tf(s.is_x64_only)
+           << ", stack_bytes=" << s.stack_bytes << ")";
         return ss.str();
       });
 
@@ -1270,12 +1269,13 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("va"), nb::arg("size") = 8);
 
   nb::class_<karyo::MemoryArenaSpec>(m, "MemoryArena")
-      .def(nb::init<std::string, karyo::VA, uint64_t, bool>(), nb::arg("name"), nb::arg("base_va"), nb::arg("size"),
-           nb::arg("thread_private") = false)
+      .def(nb::init<std::string, karyo::VA, uint64_t, bool, bool>(), nb::arg("name"), nb::arg("base_va"),
+           nb::arg("size"), nb::arg("thread_private") = false, nb::arg("assume_isolated") = false)
       .def_rw("name", &karyo::MemoryArenaSpec::name)
       .def_rw("base_va", &karyo::MemoryArenaSpec::base_va)
       .def_rw("size", &karyo::MemoryArenaSpec::size)
-      .def_rw("thread_private", &karyo::MemoryArenaSpec::thread_private);
+      .def_rw("thread_private", &karyo::MemoryArenaSpec::thread_private)
+      .def_rw("assume_isolated", &karyo::MemoryArenaSpec::assume_isolated);
 
   auto make_bin = [](karyo::StateExprKind k) {
     return [k](std::shared_ptr<karyo::StateExpr> self, nb::handle other) -> std::shared_ptr<karyo::StateExpr> {

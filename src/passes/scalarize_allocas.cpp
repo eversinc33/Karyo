@@ -673,12 +673,21 @@ uint32_t split_overlapping_allocas(llvm::Module& mod) {
       std::vector<llvm::LoadInst*> ai_wide_loads;
       std::vector<llvm::StoreInst*> ai_wide_stores;
 
+      auto is_wide_in_bounds = [&](const AllocaByteUse& use) -> bool {
+        if (!use.has_const_offset) return false;
+        if (summary.alloc_bytes < 16 || use.offset > summary.alloc_bytes - 16) return false;
+        if (use.offset > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+        return alloca_range_in_index_bounds(ai, static_cast<int64_t>(use.offset), 16, dl);
+      };
+
       for (const AllocaByteUse& use : summary.loads) {
         auto* ld = llvm::cast<llvm::LoadInst>(use.inst);
         llvm::Type* ty = ld->getType();
         if (ty == i128_ty || ty == v2i64_ty) {
-          has_wide = true;
-          ai_wide_loads.push_back(ld);
+          if (is_wide_in_bounds(use)) {
+            has_wide = true;
+            ai_wide_loads.push_back(ld);
+          }
         } else if (ty->isIntegerTy() && ty->getIntegerBitWidth() <= 64) {
           has_narrow = true;
         }
@@ -687,8 +696,10 @@ uint32_t split_overlapping_allocas(llvm::Module& mod) {
         auto* st = llvm::cast<llvm::StoreInst>(use.inst);
         llvm::Type* ty = st->getValueOperand()->getType();
         if (ty == i128_ty || ty == v2i64_ty) {
-          has_wide = true;
-          ai_wide_stores.push_back(st);
+          if (is_wide_in_bounds(use)) {
+            has_wide = true;
+            ai_wide_stores.push_back(st);
+          }
         } else if (ty->isIntegerTy() && ty->getIntegerBitWidth() <= 64) {
           has_narrow = true;
         }
@@ -708,7 +719,7 @@ uint32_t split_overlapping_allocas(llvm::Module& mod) {
     llvm::Value* p0 = ld->getPointerOperand();
     auto* lo = B.CreateAlignedLoad(i64_ty, p0, llvm::Align(1));
     if (va_md) lo->setMetadata(va_md_kind, va_md);
-    llvm::Value* p1 = B.CreateInBoundsGEP(i8_ty, p0, llvm::ConstantInt::get(i64_ty, 8));
+    llvm::Value* p1 = B.CreateInBoundsGEP(i8_ty, p0, llvm::ConstantInt::get(dl.getIndexType(p0->getType()), 8));
     auto* hi = B.CreateAlignedLoad(i64_ty, p1, llvm::Align(1));
     if (va_md) hi->setMetadata(va_md_kind, va_md);
     llvm::Value* rebuilt = nullptr;
@@ -742,7 +753,7 @@ uint32_t split_overlapping_allocas(llvm::Module& mod) {
     }
     auto* s0 = B.CreateAlignedStore(lo, p0, llvm::Align(1));
     if (va_md) s0->setMetadata(va_md_kind, va_md);
-    llvm::Value* p1 = B.CreateInBoundsGEP(i8_ty, p0, llvm::ConstantInt::get(i64_ty, 8));
+    llvm::Value* p1 = B.CreateInBoundsGEP(i8_ty, p0, llvm::ConstantInt::get(dl.getIndexType(p0->getType()), 8));
     auto* s1 = B.CreateAlignedStore(hi, p1, llvm::Align(1));
     if (va_md) s1->setMetadata(va_md_kind, va_md);
     st->eraseFromParent();
@@ -1273,7 +1284,9 @@ uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_allo
           const uint64_t i_hi = std::min(ms.hi, cl.hi);
           const uint64_t rel = i_lo - cl.lo;
           llvm::Value* dst =
-              (rel == 0) ? static_cast<llvm::Value*>(slice_ai) : B.CreateInBoundsGEP(i8_ty, slice_ai, B.getInt64(rel));
+              (rel == 0) ? static_cast<llvm::Value*>(slice_ai)
+                         : B.CreateInBoundsGEP(i8_ty, slice_ai,
+                                               llvm::ConstantInt::get(dl.getIndexType(slice_ai->getType()), rel));
           B.CreateMemSet(dst, ms.msi->getValue(), i_hi - i_lo, llvm::commonAlignment(slice_align, rel));
         }
       }
@@ -1282,7 +1295,9 @@ uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_allo
         llvm::IRBuilder<> B(acc.inst);
         const uint64_t rel = acc.lo - cl.lo;
         llvm::Value* new_ptr =
-            (rel == 0) ? static_cast<llvm::Value*>(slice_ai) : B.CreateInBoundsGEP(i8_ty, slice_ai, B.getInt64(rel));
+            (rel == 0) ? static_cast<llvm::Value*>(slice_ai)
+                       : B.CreateInBoundsGEP(i8_ty, slice_ai,
+                                             llvm::ConstantInt::get(dl.getIndexType(slice_ai->getType()), rel));
         const llvm::Align safe_align = llvm::commonAlignment(slice_align, rel);
         if (acc.is_store) {
           auto* st = llvm::cast<llvm::StoreInst>(acc.inst);

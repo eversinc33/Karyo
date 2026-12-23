@@ -1674,12 +1674,12 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
             if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb)) {
               if (ii->isLifetimeStartOrEnd()) continue;
             }
+            if (auto* cf = cb->getCalledFunction(); cf && cf->getName() == intrinsics::kSymKeepArena) continue;
             if (auto* cf = cb->getCalledFunction();
                 cf && cf->getName() == intrinsics::kClobberRange && cb->arg_size() >= 1) {
               llvm::Value* base = cb->getArgOperand(0)->stripPointerCasts();
-              while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
+              while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base))
                 base = gep->getPointerOperand()->stripPointerCasts();
-              }
               if (llvm::isa<llvm::AllocaInst>(base) && base != arena_alloca) continue;
               abort_func = true;
               break;

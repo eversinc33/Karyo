@@ -249,7 +249,15 @@ class MemoryArena:
     base_va: int
     size: int
     thread_private: bool
-    def __init__(self, name: str, base_va: int, size: int, thread_private: bool = False) -> None: ...
+    assume_isolated: bool
+    def __init__(
+        self,
+        name: str,
+        base_va: int,
+        size: int,
+        thread_private: bool = False,
+        assume_isolated: bool = False,
+    ) -> None: ...
 
 
 class StateExpr:

@@ -279,7 +279,7 @@ with proj.experiment("concolic_devirt") as exp:
             writable_image="file",          # or "unknown" (treats non-Constant writable image sections as symbolic)
             symbolic_store_invalidates_writable=False,
             symbolic_store_invalidates_stack=True,  # narrows bounded/two-val stack writes & preserves atomic lowering on escaped stack RMWs; set False to keep concrete shadow propagation on dummy stores and local-stack xchg [rsp], reg
-            arenas=[karyo.MemoryArena("vmctx", ctx_va - 0x100, 0x700, thread_private=True)],  # `thread_private=False` by default (fail-closed on LOCK atomics unless arena is private to the thread)
+            arenas=[karyo.MemoryArena("vmctx", ctx_va - 0x100, 0x700, thread_private=True, assume_isolated=False)],  # function-local scratch copy (no writeback to `as(1)` on calls/`ret`); `thread_private=False` and `assume_isolated=False` (fail-closed on aliasing `as(1)`/calls) by default
         ),
         budgets=karyo.ConcolicBudgetSpec(
             max_nodes=25000,

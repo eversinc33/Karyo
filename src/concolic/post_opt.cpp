@@ -72,7 +72,7 @@ void ConcolicPostOptimizer::promote_all_arenas(bool allow_create_new) {
     }
     passes::promote_memory_arena(*mod_, ctx_.arch, ctx_.arenas[i].base_va, static_cast<uint32_t>(ctx_.arenas[i].size),
                                  aname, /*zero_init=*/true,
-                                 /*assume_isolated=*/true);
+                                 /*assume_isolated=*/ctx_.arenas[i].assume_isolated);
     if (allow_create_new && !live_arena_alloca(i)) {
       for (auto& I : fn_->getEntryBlock()) {
         if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I); ai && ai->getName() == aname) {
@@ -178,6 +178,7 @@ PostOptResult ConcolicPostOptimizer::run_minimal() {
   unanchor_arena_allocas(anchors);
   if (ctx_.opts.post_opt.attach_dynamic_arena_accesses) {
     attach_provenance_stack_accesses();
+    promote_all_arenas(/*allow_create_new=*/true);
   }
 
   // 3. Attach `!karyo.local_frame` and localize synthetic stack accesses.
@@ -293,6 +294,7 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   bool stk_dyn_used = false;
   if (ctx_.opts.post_opt.attach_dynamic_arena_accesses) {
     stk_dyn_used = attach_provenance_stack_accesses();
+    promote_all_arenas(/*allow_create_new=*/true);
   }
   unanchor_arena_allocas(keep_calls);
 
