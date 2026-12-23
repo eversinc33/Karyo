@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Devirtualizer for vm_thmd driver (x86-64 WDM PE32+) using ONLY Karyo public Python APIs.
+"""Devirtualizer for VM B driver (x86-64 WDM PE32+) using ONLY Karyo public Python APIs.
 
 Architecture discovered dynamically from the PE:
   - Two `.text` sections: primary VM/code section + secondary out-of-line fragment section.
@@ -328,13 +328,13 @@ def devirtualize_fn(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Devirtualize a vm_thmd x86-64 WDM DriverEntry using Karyo public Python APIs."
+        description="Devirtualize a VM B x86-64 WDM DriverEntry using Karyo public Python APIs."
     )
     parser.add_argument("binary", type=Path, help="Path to target driver PE32+")
     parser.add_argument(
         "--workspace",
         type=Path,
-        default=Path("/tmp/karyo_vm_thmd_driver_devirt.karyo"),
+        default=Path("/tmp/karyo_vm_b_driver_devirt.karyo"),
         help="Temporary Karyo workspace directory",
     )
     parser.add_argument(

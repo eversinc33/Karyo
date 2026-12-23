@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""VMProtect 3.9.4 (x86-64) devirtualizer built using ONLY Karyo's Python API.
+"""VM E (x86-64) devirtualizer built using ONLY Karyo's Python API.
 
-Demonstrates end-to-end devirtualization of a VMProtect 3.9.4 x86-64 virtualized
-function into clean, `memory(none)` native LLVM IR and a patched native PE binary:
-  1. Opens the PE32+ binary in a Karyo workspace and locates the VMP section
-     (either `.vmp*` or a randomized non-`.text` executable section) plus `.text`.
-  2. Configures `ConcolicExplorer` with VMP 3.9.4's VIP (`rsi`), VM stack/key
-     registers (`r10`, `rdi`, `rbx`), and `TwoVal` 2-way branchless `V_JCC` forking.
+Demonstrates end-to-end devirtualization of an x86-64 virtualized function
+into clean, `memory(none)` native LLVM IR and a patched native PE binary:
+  1. Opens the PE32+ binary in a Karyo workspace and locates the non-`.text`
+     executable VM section(s) plus `.text`.
+  2. Configures `ConcolicExplorer` with the VIP (`rsi`), VM stack/key
+     registers (`r10`, `rdi`, `rbx`), and `TwoVal` 2-way branchless forking.
   3. Verifies the recovered LLVM IR, optionally writes `.ll` / COFF `.obj` / patched PE,
      and optionally runs Unicorn differential equivalence testing against the original binary.
 """
@@ -29,10 +29,10 @@ def align(v: int, a: int = 0x1000) -> int:
     return (v + a - 1) & ~(a - 1)
 
 
-def find_vmp_and_native_ranges(
+def find_vm_and_native_ranges(
     proj: karyo.Project,
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
-    """Identify the VMP section(s) and native executable section(s)."""
+    """Identify the VM executable section(s) and native executable section(s)."""
     internal_ranges: list[tuple[int, int]] = []
     native_ranges: list[tuple[int, int]] = []
 
@@ -48,7 +48,7 @@ def find_vmp_and_native_ranges(
             internal_ranges.append((lo, hi))
 
     if not internal_ranges:
-        raise RuntimeError("Could not locate a VMP executable section in the binary.")
+        raise RuntimeError("Could not locate a VM executable section in the binary.")
     return internal_ranges, native_ranges
 
 
@@ -71,9 +71,9 @@ def build_concolic_config(
     internal_ranges: list[tuple[int, int]] | None = None,
     native_ranges: list[tuple[int, int]] | None = None,
 ) -> karyo.ConcolicConfig:
-    """Build the VMP 3.9.4 ConcolicConfig for `entry_va`."""
+    """Build the VM E ConcolicConfig for `entry_va`."""
     if internal_ranges is None or native_ranges is None:
-        detected_vm, detected_native = find_vmp_and_native_ranges(proj)
+        detected_vm, detected_native = find_vm_and_native_ranges(proj)
         if internal_ranges is None:
             internal_ranges = detected_vm
         if native_ranges is None:
@@ -111,7 +111,7 @@ def devirtualize_function(
     native_ranges: list[tuple[int, int]] | None = None,
     overlay: karyo.OverlayMap | None = None,
 ) -> karyo.ConcolicResult:
-    """Run VMP 3.9.4 concolic devirtualization and commit the verified IR."""
+    """Run VM E concolic devirtualization and commit the verified IR."""
     cfg = build_concolic_config(
         proj,
         entry_va,
@@ -121,20 +121,20 @@ def devirtualize_function(
         internal_ranges=internal_ranges,
         native_ranges=native_ranges,
     )
-    with proj.experiment("devirt_vmp39") as exp:
+    with proj.experiment("devirt_vm_e") as exp:
         res = proj.explore_concolic(cfg, overlay=overlay)
         ok, err = res.ir.verify()
         if not ok:
             raise RuntimeError(f"LLVM IR verification failed: {err}")
-        exp.commit("vmp39_devirt_ok")
+        exp.commit("vm_e_devirt_ok")
     return res
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="VMProtect 3.9.4 x86-64 devirtualizer using Karyo."
+        description="VM E (x86-64) devirtualizer using Karyo."
     )
-    parser.add_argument("--binary", required=True, type=Path, help="Path to VMP 3.9.4 PE32+ binary")
+    parser.add_argument("--binary", required=True, type=Path, help="Path to target PE32+ binary")
     parser.add_argument("--func", type=lambda x: int(x, 0), default=0x140001000, help="Target virtualized function VA")
     parser.add_argument("--func-end", type=lambda x: int(x, 0), default=None, help="Optional entry stub end VA")
     parser.add_argument("--num-args", type=int, default=1, help="Number of integer arguments (default: 1)")
@@ -156,14 +156,14 @@ def main() -> None:
         print(f"Error: binary {binary_path} does not exist.", file=sys.stderr)
         sys.exit(1)
 
-    ws_path = args.workspace.resolve() if args.workspace else Path("/tmp/karyo_vmp39_devirt.karyo")
+    ws_path = args.workspace.resolve() if args.workspace else Path("/tmp/karyo_vm_e_devirt.karyo")
     if ws_path.exists():
         shutil.rmtree(ws_path)
 
     t0 = time.perf_counter()
     print(f"[*] Creating Karyo workspace at {ws_path} for {binary_path.name}...")
     proj = karyo.create(binary_path, ws_path, discover_functions=False)
-    internal_ranges, native_ranges = find_vmp_and_native_ranges(proj)
+    internal_ranges, native_ranges = find_vm_and_native_ranges(proj)
     print(f"    VM ranges:     {[(hex(a), hex(b)) for a, b in internal_ranges]}")
     print(f"    Native ranges: {[(hex(a), hex(b)) for a, b in native_ranges]}")
 
@@ -207,7 +207,7 @@ def main() -> None:
         )
 
         if args.verify:
-            ws_ver = Path("/tmp/karyo_vmp39_verify.karyo")
+            ws_ver = Path("/tmp/karyo_vm_e_verify.karyo")
             if ws_ver.exists():
                 shutil.rmtree(ws_ver)
             proj_devirt = karyo.create(out_pe, ws_ver)

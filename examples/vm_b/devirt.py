@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Devirtualizer for vm_thmd (x86-64 PE32+) using ONLY Karyo public Python APIs.
+"""Devirtualizer for VM B (x86-64 PE32+) using ONLY Karyo public Python APIs.
 
 Pipeline:
   1. Opens the PE32+ binary in a temporary Karyo workspace (`discover_functions=False`),
@@ -177,7 +177,7 @@ def extract_gate_constant(ir: karyo.LiftedIR) -> int | None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Devirtualize a vm_thmd x86-64 PE32+ binary using Karyo public Python APIs."
+        description="Devirtualize a VM B x86-64 PE32+ binary using Karyo public Python APIs."
     )
     parser.add_argument(
         "binary",
@@ -187,7 +187,7 @@ def main() -> None:
     parser.add_argument(
         "--workspace",
         type=Path,
-        default=Path("/tmp/karyo_vm_thmd_devirt.karyo"),
+        default=Path("/tmp/karyo_vm_b_devirt.karyo"),
         help="Path to temporary Karyo workspace directory",
     )
     parser.add_argument(

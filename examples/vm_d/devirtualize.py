@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-CLI-driven VMProtect 3.0.9 (32-bit x86) devirtualizer using Karyo.
+CLI-driven VM D (32-bit x86) devirtualizer using Karyo.
 """
 
 import argparse
@@ -16,18 +16,24 @@ import karyo
 
 
 def main():
-    parser = argparse.ArgumentParser(description="VMProtect 3.0.9 Devirtualizer (Karyo)")
+    parser = argparse.ArgumentParser(description="VM D (x86) Devirtualizer (Karyo)")
     parser.add_argument(
         "--binary",
         type=Path,
         required=True,
-        help="Path to target VMProtect 3.0.9 PE binary",
+        help="Path to target x86 PE binary",
+    )
+    parser.add_argument(
+        "--vm-section",
+        type=str,
+        default=None,
+        help="Optional explicit VM section name (auto-detected if omitted)",
     )
     parser.add_argument(
         "--workspace",
         type=Path,
         default=None,
-        help="Path to Karyo SQLite workspace (defaults to /tmp/karyo_vmp3_devirt.karyo)",
+        help="Path to Karyo SQLite workspace (defaults to /tmp/karyo_vm_d_devirt.karyo)",
     )
     parser.add_argument(
         "--out-ir",
@@ -49,7 +55,7 @@ def main():
 
     ws_path = args.workspace
     if ws_path is None:
-        ws_path = Path("/tmp/karyo_vmp3_devirt.karyo")
+        ws_path = Path("/tmp/karyo_vm_d_devirt.karyo")
     if ws_path.exists():
         import shutil
         if ws_path.is_dir():
@@ -60,28 +66,41 @@ def main():
     print(f"[*] Opening project: {binary_path} (workspace: {ws_path})")
     proj = karyo.create(binary_path, ws_path)
 
-    # 2. Locate .text and .vmp0 sections
+    # 2. Locate .text and VM executable sections
     text_sec = None
-    vmp_sec = None
+    vm_sec = None
+    entry_insns = proj.disasm(0x40C890, max_insns=4)
+    entry_tgt = (
+        entry_insns[0]["direct_target"]
+        if entry_insns and entry_insns[0]["mnemonic"] == "jmp"
+        else None
+    )
     for s in proj.sections:
         if s["name"] == ".text":
             text_sec = s
-        elif s["name"] == ".vmp0":
-            vmp_sec = s
+        elif args.vm_section is not None and s["name"] == args.vm_section:
+            vm_sec = s
+        elif args.vm_section is None and "x" in s.get("perm", ""):
+            lo = s["va"]
+            hi = lo + max(s["virtual_size"], s["raw_size"])
+            if entry_tgt is not None and lo <= entry_tgt < hi:
+                vm_sec = s
+            elif vm_sec is None:
+                vm_sec = s
 
-    if text_sec is None or vmp_sec is None:
-        raise RuntimeError("Could not find .text or .vmp0 sections in binary")
+    if text_sec is None or vm_sec is None:
+        raise RuntimeError("Could not find .text or VM executable section in binary")
 
     text_lo = text_sec["va"]
     text_hi = text_lo + max(text_sec["virtual_size"], text_sec["raw_size"])
-    vmp_lo = vmp_sec["va"]
-    vmp_hi = vmp_sec["va"] + max(vmp_sec["virtual_size"], vmp_sec["raw_size"])
+    vm_lo = vm_sec["va"]
+    vm_hi = vm_sec["va"] + max(vm_sec["virtual_size"], vm_sec["raw_size"])
 
-    internal_ranges = [(vmp_lo, vmp_hi), (0x40C890, 0x40C90A)]
+    internal_ranges = [(vm_lo, vm_hi), (0x40C890, 0x40C90A)]
     external_ranges = [(text_lo, 0x40C890), (0x40C90A, text_hi)]
 
     print(f"[*] .text range: {hex(text_lo)} - {hex(text_hi)}")
-    print(f"[*] .vmp0 range: {hex(vmp_lo)} - {hex(vmp_hi)}")
+    print(f"[*] VM section ({vm_sec['name']}) range: {hex(vm_lo)} - {hex(vm_hi)}")
 
     # 3. Resolve IAT synthetic target VAs dynamically
     callee_effects = {}
@@ -110,7 +129,7 @@ def main():
     ov.add_const(0x00415F08, struct.pack("<IIII", 0x00415F10, 0, 0, 0), label="g_pMainWnd")
 
     # 5. Run concolic exploration
-    print("[*] Starting concolic exploration for devirt_vmp3 at 0x40c890...")
+    print("[*] Starting concolic exploration for devirt_vm_d at 0x40c890...")
     cfg = karyo.ConcolicConfig(
         entry_va=0x40C890,
         func_name="devirt",
@@ -141,14 +160,14 @@ def main():
         post_opt=karyo.ConcolicPostOptSpec(run_cobra_mba=False),
     )
 
-    with proj.experiment("devirt_vmp3") as exp:
+    with proj.experiment("devirt_vm_d") as exp:
         res = proj.explore_concolic(cfg, overlay=ov)
         valid, err = res.ir.verify()
         if not valid:
             print(f"[!] Warning: Lifted IR verification failed: {err}")
         else:
             print("[+] Lifted IR verified successfully.")
-        exp.commit("Recovered VMProtect vmp3 devirtualized IR", metrics=res.ir.metrics.to_dict())
+        exp.commit("Recovered VM D devirtualized IR", metrics=res.ir.metrics.to_dict())
 
     # 6. Print exploration metrics and IR text
     print("\n--- Exploration Metrics ---")

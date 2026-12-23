@@ -56,13 +56,7 @@ Skill 文档包含了供智能体使用 **Karyo** 的完整说明（包括如何
 
 ### 示例
 
-[examples](examples/) 目录包含了多个 Karyo 脚本示例：
-
-* VMProtect 3.0.9 (x86) CrackMe 反虚拟化脚本（[`examples/vm-vmp3.0.9/devirtualize.py`](examples/vm-vmp3.0.9/devirtualize.py)）
-* VMProtect 3.9.4 (x64) 反虚拟化脚本（[`examples/vm-vmp3.9.4/devirtualize.py`](examples/vm-vmp3.9.4/devirtualize.py)）
-* AuraStealer VM 1.8.1 (x64) 反虚拟化脚本（[`examples/vm-aurastealer/devirtualize.py`](examples/vm-aurastealer/devirtualize.py)）
-* 腾讯虚拟化保护（Tencent VM，`.tvm0`，x64）二进制及内核驱动的反虚拟化与动态 API 解析脚本（[`examples/vm-tvm/devirtualize.py`](examples/vm-tvm/devirtualize.py)、[`examples/vm-tvm/resolve_apis.py`](examples/vm-tvm/resolve_apis.py)）
-* 基于结构化 IR 的 XOR 字符串表解密与优化示例（[`examples/structured-ir-xor-fold/solve.py`](examples/structured-ir-xor-fold/solve.py)）
+[examples](examples/) 目录包含了多个 Karyo 脚本示例。
 
 反虚拟化后的 ACE 驱动 Tencent VM `DriverEntry` 效果展示：
 

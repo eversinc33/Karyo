@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Second-pass dynamic API resolver & call-site rewriter for devirtualized TVM drivers.
+"""Second-pass dynamic API resolver & call-site rewriter for devirtualized VM C drivers.
 
 Built using ONLY Karyo's Python API (`import karyo`):
   1. Opens a devirtualized PE32+ driver (e.g. `devirt.sys`) in a Karyo workspace.
@@ -164,7 +164,7 @@ def discover_wrappers_and_callers(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Second-pass dynamic API resolver & call-site rewriter for devirtualized TVM drivers."
+        description="Second-pass dynamic API resolver & call-site rewriter for devirtualized VM C drivers."
     )
     parser.add_argument("--binary", required=True, type=Path, help="Path to devirtualized .sys binary (e.g. devirt.sys)")
     parser.add_argument("--out", required=True, type=Path, help="Path to write API-resolved patched .sys binary")
@@ -175,7 +175,7 @@ def main() -> None:
 
     in_pe = args.binary.expanduser().resolve()
     out_pe = args.out.expanduser().resolve()
-    ws_path = args.workspace.resolve() if args.workspace else Path("/tmp/karyo_tvm_resolve_apis.karyo")
+    ws_path = args.workspace.resolve() if args.workspace else Path("/tmp/karyo_vm_c_resolve_apis.karyo")
     if ws_path.exists():
         shutil.rmtree(ws_path)
 

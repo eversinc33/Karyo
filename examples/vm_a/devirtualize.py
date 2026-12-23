@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Complete, clean, CLI-driven end-to-end full-binary devirtualizer for AuraStealer (x64-vm).
+"""Complete, clean, CLI-driven end-to-end full-binary devirtualizer for VM A (x64).
 
 Built using ONLY Karyo's Python API (import karyo).
 """
@@ -24,8 +24,8 @@ def align(v: int, a: int = 0x1000) -> int:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="End-to-end full-binary devirtualizer for AuraStealer (x64-vm)")
-    parser.add_argument("--binary", required=True, type=Path, help="Path to input PE binary (e.g. sample/357)")
+    parser = argparse.ArgumentParser(description="End-to-end full-binary devirtualizer for VM A (x64)")
+    parser.add_argument("--binary", required=True, type=Path, help="Path to input PE binary")
     parser.add_argument("--out", type=Path, help="Path to output patched PE binary")
     parser.add_argument("--workspace", type=Path, help="Path to Karyo workspace directory")
     parser.add_argument("--dump-ir", type=Path, help="Directory to write LLVM IR .ll files for devirtualized functions")
@@ -50,7 +50,7 @@ def main() -> None:
     data_sec = sections[".data"]
 
     # 1. Discover PE layout, .pdata protected functions & wildcards
-    # AuraStealer redirects EXCEPTION_TABLE to a packer-generated table covering the prepended
+    # The wrapper redirects EXCEPTION_TABLE to a generated table covering the prepended
     # VM region, while the `.pdata` section retains the original native RUNTIME_FUNCTION table.
     pdata_sec = sections.get(".pdata")
     native_pdata_starts: set[int] = set()
@@ -210,14 +210,14 @@ def main() -> None:
 
     print(f"[3] Starting batch concolic exploration across ALL {len(batch_cfgs)} VM functions...")
     t_batch0 = time.perf_counter()
-    with proj.experiment("devirt_all_aurastealer") as exp:
+    with proj.experiment("devirt_all_vm_a") as exp:
         batch_res = proj.explore_concolic_batch(batch_cfgs, overlay=devirt_ov)
         for p, r in zip(vm_protected_pdatas, batch_res):
             ok, err = r.ir.verify()
             if not ok:
                 print(f"Error: IR verification failed on {p.start_va:#x}: {err}", file=sys.stderr)
                 sys.exit(1)
-        exp.commit("Devirtualized all AuraStealer VM functions")
+        exp.commit("Devirtualized all VM A functions")
     t_batch = time.perf_counter() - t_batch0
     print(f"[3] Devirtualized and verified {len(batch_res)} functions in {t_batch:.2f}s ({(t_batch/len(batch_res))*1000:.1f}ms/fn avg).")
 

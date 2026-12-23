@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Generic Tencent VM (.tvm0) x64 devirtualizer built using ONLY Karyo's Python API.
+"""Generic VM C (x64) devirtualizer built using ONLY Karyo's Python API.
 
 Supports both targeted entry-point devirtualization (`GsDriverEntry` + `DriverEntry`)
-and full-binary batch devirtualization (`--all`) across every `.tvm*`-protected function.
+and full-binary batch devirtualization (`--all`) across every VM-protected function.
 
 How it works:
-  1. Opens the PE32+ binary in a Karyo workspace and locates `.tvm*` plus native code
-     sections (`.text`, `INIT`, `PAGE`, etc.).
-  2. Configures `ConcolicExplorer` with TVM's stack-anchored VIP (`[rbp+0x60]`) and
-     `ForkPolicy(fork_on_setcc=True)` so TVM's branchless `setcc` virtual conditional branches fork
-     natively without patching or mutating `.tvm*` (preserving self-reading MBA constants).
+  1. Opens the PE32+ binary in a Karyo workspace and locates the VM executable section
+     plus native code sections (`.text`, `INIT`, `PAGE`, etc.).
+  2. Configures `ConcolicExplorer` with the stack-anchored VIP (`[rbp+0x60]`) and
+     `ForkPolicy(fork_on_setcc=True)` so branchless `setcc` virtual conditional branches fork
+     natively without patching or mutating the VM section (preserving self-reading MBA constants).
   3. Runs single-function or `explore_concolic_batch` devirtualization, verifies every
      lifted LLVM IR module, and optionally dumps `.ll` files and emits a patched native PE.
 """
@@ -32,19 +32,41 @@ def align(v: int, a: int = 0x1000) -> int:
     return (v + a - 1) & ~(a - 1)
 
 
-def discover_tvm_pdata_functions(
-    proj: karyo.Project, tvm_lo: int, tvm_hi: int
+def discover_vm_pdata_functions(
+    proj: karyo.Project, vm_lo: int, vm_hi: int
 ) -> list[karyo.PDataEntry]:
-    """Return all `.pdata` entries outside `.tvm*` whose entry jumps into `.tvm*`."""
+    """Return all `.pdata` entries outside the VM section whose entry jumps into it."""
     out: list[karyo.PDataEntry] = []
     for p in proj.pdata_entries:
-        if tvm_lo <= p.start_va < tvm_hi or p.end_va <= p.start_va:
+        if vm_lo <= p.start_va < vm_hi or p.end_va <= p.start_va:
             continue
         insns = proj.disasm(p.start_va, max_insns=4)
         if insns and insns[0]["mnemonic"] == "jmp" and insns[0]["direct_target"] is not None:
-            if tvm_lo <= insns[0]["direct_target"] < tvm_hi:
+            if vm_lo <= insns[0]["direct_target"] < vm_hi:
                 out.append(p)
     return out
+
+
+def locate_vm_section(proj: karyo.Project, explicit_name: str | None = None) -> dict | None:
+    """Locate the executable VM section by explicit name, entry-point jump target, or fallback."""
+    if explicit_name is not None:
+        return next((s for s in proj.sections if s["name"] == explicit_name), None)
+
+    ep_insns = proj.disasm(proj.entry_point, max_insns=4)
+    if ep_insns and ep_insns[0]["mnemonic"] == "jmp" and ep_insns[0]["direct_target"] is not None:
+        tgt = ep_insns[0]["direct_target"]
+        for s in proj.sections:
+            if "x" not in s.get("perm", ""):
+                continue
+            lo = s["va"]
+            hi = lo + align(max(s["virtual_size"], s["raw_size"]))
+            if lo <= tgt < hi and s["name"].lower() not in (".text", "init", "page"):
+                return s
+
+    for s in proj.sections:
+        if "x" in s.get("perm", "") and s["name"].lower() not in (".text", "init", "page"):
+            return s
+    return None
 
 
 def pdata_end_for(proj: karyo.Project, va: int, default_size: int = 0x40) -> int:
@@ -56,11 +78,12 @@ def pdata_end_for(proj: karyo.Project, va: int, default_size: int = 0x40) -> int
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Generic Tencent VM (.tvm0) x64 devirtualizer using Karyo."
+        description="Generic VM C (x64) devirtualizer using Karyo."
     )
     parser.add_argument("--binary", required=True, type=Path, help="Path to input PE/driver binary")
     parser.add_argument("--workspace", type=Path, default=None, help="Path to Karyo workspace directory")
-    parser.add_argument("--all", action="store_true", help="Devirtualize ALL .tvm*-protected .pdata functions in batch")
+    parser.add_argument("--vm-section", type=str, default=None, help="Optional explicit VM section name")
+    parser.add_argument("--all", action="store_true", help="Devirtualize ALL VM-protected .pdata functions in batch")
     parser.add_argument(
         "--driver-entry",
         "--func",
@@ -79,7 +102,7 @@ def main() -> None:
         print(f"Error: binary {binary_path} does not exist.", file=sys.stderr)
         sys.exit(1)
 
-    ws_path = args.workspace.resolve() if args.workspace else Path("/tmp/karyo_tvm_devirt.karyo")
+    ws_path = args.workspace.resolve() if args.workspace else Path("/tmp/karyo_vm_c_devirt.karyo")
     if ws_path.exists():
         shutil.rmtree(ws_path)
 
@@ -87,19 +110,19 @@ def main() -> None:
     print(f"[*] Creating Karyo workspace at {ws_path} for {binary_path.name}...")
     proj = karyo.create(binary_path, ws_path)
 
-    tvm_sec = next((s for s in proj.sections if s["name"].lower().startswith(".tvm")), None)
-    if tvm_sec is None:
-        print("Error: no .tvm* section found in binary.", file=sys.stderr)
+    vm_sec = locate_vm_section(proj, args.vm_section)
+    if vm_sec is None:
+        print("Error: no executable VM section found in binary.", file=sys.stderr)
         sys.exit(1)
 
-    tvm_lo = tvm_sec["va"]
-    tvm_hi = tvm_lo + align(max(tvm_sec["virtual_size"], tvm_sec["raw_size"]))
-    internal_ranges = [(tvm_lo, tvm_hi)]
+    vm_lo = vm_sec["va"]
+    vm_hi = vm_lo + align(max(vm_sec["virtual_size"], vm_sec["raw_size"]))
+    internal_ranges = [(vm_lo, vm_hi)]
 
     external_ranges: list[tuple[int, int]] = []
     text_range: tuple[int, int] | None = None
     for s in proj.sections:
-        if s["name"] == tvm_sec["name"]:
+        if s["name"] == vm_sec["name"]:
             continue
         if "x" in s.get("perm", ""):
             lo = s["va"]
@@ -158,8 +181,8 @@ def main() -> None:
     results: list[tuple[str, int, karyo.ConcolicResult]] = []
 
     if args.all:
-        vm_funcs = discover_tvm_pdata_functions(proj, tvm_lo, tvm_hi)
-        print(f"[1] Discovered {len(vm_funcs)} TVM-virtualized .pdata functions; starting batch devirtualization...")
+        vm_funcs = discover_vm_pdata_functions(proj, vm_lo, vm_hi)
+        print(f"[1] Discovered {len(vm_funcs)} virtualized .pdata functions; starting batch devirtualization...")
         t_batch = time.perf_counter()
         cfgs = [
             make_config(
@@ -170,7 +193,7 @@ def main() -> None:
             )
             for p in vm_funcs
         ]
-        with proj.experiment("devirt_all_tvm") as exp:
+        with proj.experiment("devirt_all_vm_c") as exp:
             batch_res = proj.explore_concolic_batch(cfgs)
             clean_cnt = 0
             for p, res in zip(vm_funcs, batch_res):
@@ -182,14 +205,14 @@ def main() -> None:
                     clean_cnt += 1
                 nm = "GsDriverEntry" if p.start_va == proj.entry_point else f"sub_{p.start_va:x}"
                 results.append((nm, p.start_va, res))
-            exp.commit(f"Devirtualized {len(results)} TVM functions")
+            exp.commit(f"Devirtualized {len(results)} VM C functions")
         dt_b = time.perf_counter() - t_batch
         print(
             f"[1] Devirtualized and verified {len(results)}/{len(vm_funcs)} functions "
             f"({clean_cnt} with clean exits) in {dt_b:.2f}s ({(dt_b/max(len(results),1))*1000:.1f}ms/fn avg)."
         )
     else:
-        with proj.experiment("devirt_tvm_entry") as exp:
+        with proj.experiment("devirt_vm_c_entry") as exp:
             gs_va = proj.entry_point
             t_gs = time.perf_counter()
             gs_res = proj.explore_concolic(make_config(gs_va, "GsDriverEntry", num_args=2))
@@ -243,7 +266,7 @@ def main() -> None:
                     f"{de_res.ir.metrics.insn_count} insns, {de_res.vm_exits} exits"
                 )
 
-            exp.commit("Devirtualized TVM entry functions")
+            exp.commit("Devirtualized VM C entry functions")
 
         for name, va, res in results:
             print(f"\n================ {name} ({va:#x}) ================")
