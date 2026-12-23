@@ -107,6 +107,27 @@ KARYO_ALLOW_BASELINE = {
     "src/smt/smt_internal.hpp": 3,
 }
 
+DEFAULT_MAX_CPP_LOC = 2000
+DEFAULT_MAX_HPP_LOC = 600
+
+FILE_LOC_BASELINE: dict[str, int] = {
+    "include/karyo/concolic_explorer.hpp": 630,
+    "include/karyo/llvm_passes.hpp": 876,
+    "src/concolic/block_eval.cpp": 3581,
+    "src/concolic/eval_walk.hpp": 1108,
+    "src/concolic/explorer.cpp": 3722,
+    "src/finite_domain.cpp": 2053,
+    "src/ir_semantics.cpp": 2129,
+    "src/passes/alloca_analysis.hpp": 1674,
+    "src/passes/branch_cond_prop.cpp": 4203,
+    "src/passes/fold_luts.cpp": 2678,
+    "src/passes/fold_luts_fusion.cpp": 2019,
+    "src/passes/localize_stack_frame.cpp": 2178,
+    "src/passes/mba_simplify.cpp": 2501,
+    "src/passes/memory_passes.cpp": 4002,
+    "src/python_module.cpp": 2557,
+}
+
 ALLOWED_TRANSITIVE_KARYO_DEPS = {
     "karyo_base": frozenset({"karyo_sleigh"}),
     "karyo_ir_analysis": frozenset({"karyo_base", "karyo_sleigh"}),
@@ -458,6 +479,13 @@ def check_tree(root_arg: str | None = None) -> int:
                 if count > allowed:
                     failures.append(
                         f"{rel}: KARYO-ALLOW count {count} exceeds ratchet baseline {allowed}"
+                    )
+                limit = FILE_LOC_BASELINE.get(
+                    rel, DEFAULT_MAX_HPP_LOC if fname.endswith((".hpp", ".h")) else DEFAULT_MAX_CPP_LOC
+                )
+                if len(lines) > limit:
+                    failures.append(
+                        f"{rel}: line count {len(lines)} exceeds LOC ratchet {limit} (split into focused units instead of growing god-files)"
                     )
                 prev_code = ""
                 pwin: deque[tuple[bool, bool]] = deque(maxlen=5)
