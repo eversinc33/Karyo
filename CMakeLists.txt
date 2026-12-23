@@ -156,8 +156,10 @@ add_library(karyo_passes STATIC
   src/passes/forward_alloca_loads.cpp
   src/passes/dead_alloca_stores.cpp
   src/passes/fold_luts.cpp
+  src/passes/fold_luts_analysis.cpp
   src/passes/fold_luts_fusion.cpp
   src/passes/localize_stack_frame.cpp
+  src/passes/attach_provenance_allocas.cpp
   src/passes/compact_stack_frame.cpp
   src/passes/reg_phi_passes.cpp
   src/passes/path_specialize.cpp
@@ -230,6 +232,7 @@ add_library(karyo_concolic STATIC
   src/concolic/value_facts.cpp
   src/concolic/eval_walk_env.cpp
   src/concolic/block_eval.cpp
+  src/concolic/block_eval_mem.cpp
   src/concolic/eval_walk.cpp
   src/concolic/eval_walk_join.cpp
   src/concolic/eval_walk_calls.cpp
