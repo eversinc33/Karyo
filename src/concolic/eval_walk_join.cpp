@@ -8,21 +8,6 @@
 
 namespace karyo::concolic {
 
-namespace {
-
-void mark_mem_opaque_safe(EvalState& st, VA start, uint32_t sz) {
-  if (sz == 0) return;
-  if (start <= UINT64_MAX - sz) {
-    st.mark_mem_opaque(start, start + sz, /*mark_unset=*/true);
-    return;
-  }
-  for (uint32_t b = 0; b < sz && start + b >= start; ++b) {
-    st.set_mem_cell(start + b, EvalCell{0, 0, 0, EvalCell::Opaque});
-  }
-}
-
-}  // namespace
-
 bool EvalWalk::is_stack_derived_val(ValueId id, bool is_stk_flag) const {
   if (!env_.opts().fresh_stack || id == 0) return false;
   if (graph_.constant_of(id)) {
@@ -683,7 +668,7 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
     base_st.for_each_mem_cell([&](uint64_t va, const EvalCell& c0) {
       if (c0.kind == EvalCell::Opaque) {
         for (size_t i = 1; i < k; ++i) {
-          if (node.incoming[i].state.mem_cell(va).kind != EvalCell::Opaque) {
+          if (node.incoming[i].state.mem_cell(va) != c0) {
             diff_mem.insert(va);
             break;
           }
@@ -926,12 +911,22 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
       if (!run.memory) {
         const uint32_t coff = static_cast<uint32_t>(run.at);
         for (uint32_t b = 0; b < run.size; ++b) {
-          merged_state.set_reg_cell(coff + b, EvalCell{0, 0, 0, EvalCell::Opaque});
+          merged_state.set_reg_cell(coff + b, EvalCell::bulk_opaque());
         }
         erase_u32_range(joined_meta.reg_stack_ptr, coff, run.size);
         erase_iat_u32(joined_meta.reg_iat_slot, coff, run.size, pb);
       } else {
-        mark_mem_opaque_safe(merged_state, run.at, run.size);
+        for (uint32_t b = 0; b < run.size && b <= UINT64_MAX - run.at; ++b) {
+          const VA va = run.at + b;
+          bool any_caller_written = false;
+          for (size_t i = 0; i < k; ++i) {
+            if (node.incoming[i].state.mem_cell(va).is_caller_written()) {
+              any_caller_written = true;
+              break;
+            }
+          }
+          merged_state.set_mem_cell(va, any_caller_written ? EvalCell::written_opaque() : EvalCell::bulk_opaque());
+        }
         erase_va_range(joined_meta.mem_stack_ptr, run.at, run.size);
         erase_iat_va(joined_meta.mem_iat_slot, run.at, run.size, pb);
         if (opts.fresh_stack) {

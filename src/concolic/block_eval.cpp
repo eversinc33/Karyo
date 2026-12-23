@@ -2008,11 +2008,13 @@ void BlockEvaluator::invalidate_concrete_store_shadow(VA va, uint32_t sz, bool m
     meta_.sym_stack_ptr_spilled = true;
   }
   if (mark_opaque && sz > 0) {
+    const bool caller_written = (sz <= 16);
     if (va <= UINT64_MAX - sz) {
-      state_.mark_mem_opaque(va, va + sz, /*mark_unset=*/true);
+      state_.mark_mem_opaque(va, va + sz, /*mark_unset=*/true, /*log=*/nullptr, caller_written);
     } else {
+      const EvalCell opq = caller_written ? EvalCell::written_opaque() : EvalCell::bulk_opaque();
       for (uint32_t b = 0; b < sz && va + b >= va; ++b) {
-        state_.set_mem_cell(va + b, EvalCell{0, 0, 0, EvalCell::Opaque});
+        state_.set_mem_cell(va + b, opq);
       }
     }
   }
@@ -2040,11 +2042,11 @@ void BlockEvaluator::invalidate_symbolic_store_mem(const EvalVal& addr, uint32_t
 
   if (opts.fresh_stack && opts.memory.symbolic_store_invalidates_stack) {
     if (may_alias_local_stack(addr)) {
-      auto invalidate_stk_win = [&](VA lo, VA hi) {
+      auto invalidate_stk_win = [&](VA lo, VA hi, bool caller_written) {
         if (lo >= hi) return;
         materialize_partial_mem_stack_ptrs(state_, meta_, ctx_.graph, ctx_.stack_derived_values, ctx_.stack_base_val,
                                            ctx_.caller_stack_base_val, ctx_.env, lo, hi - lo);
-        state_.mark_mem_opaque(lo, hi, /*mark_unset=*/true);
+        state_.mark_mem_opaque(lo, hi, /*mark_unset=*/true, /*log=*/nullptr, caller_written);
         bool overlapped = false;
         erase_va_range(meta_.mem_stack_ptr, lo, hi - lo, &overlapped);
         if (overlapped) meta_.sym_stack_ptr_spilled = true;
@@ -2056,11 +2058,12 @@ void BlockEvaluator::invalidate_symbolic_store_mem(const EvalVal& addr, uint32_t
       const ValueId exp_addr = expand_addr_with_align16_sb(addr.id, path_ptr, &exp_no_sb);
       if (auto addrs = ctx_.facts.values(exp_addr, 16, path_ptr); addrs && !addrs->empty()) {
         narrowed = true;
+        const bool caller_written = (addrs->size() <= 4 && sz <= 16);
         for (VA sva : *addrs) {
           if (sva < stk_guard_hi && (UINT64_MAX - sva < sz || sva + sz > stk_lo)) {
             const VA lo = std::max(sva, stk_lo);
             const VA hi = (UINT64_MAX - sva < sz) ? stk_guard_hi : std::min(sva + sz, stk_guard_hi);
-            invalidate_stk_win(lo, hi);
+            invalidate_stk_win(lo, hi, caller_written);
           }
         }
       }
@@ -2071,15 +2074,17 @@ void BlockEvaluator::invalidate_symbolic_store_mem(const EvalVal& addr, uint32_t
             (exp_no_sb != addr.id && try_bound_stack_store_ranges(ctx_.graph, exp_no_sb, sz, ctx_.stack_base_val,
                                                                   stk_lo, stk_end, ctx_.env.ptr_bits(), ranges))) {
           narrowed = true;
+          const bool caller_written = (sz <= 16 && ranges.size() == 1 && ranges[0].second > ranges[0].first &&
+                                       (ranges[0].second - ranges[0].first) <= 16ULL);
           for (const auto& [rlo, rhi] : ranges) {
-            invalidate_stk_win(rlo, rhi);
+            invalidate_stk_win(rlo, rhi, caller_written);
           }
         }
       }
       if (!narrowed) {
-        invalidate_stk_win(stk_lo, stk_top);
+        invalidate_stk_win(stk_lo, stk_top, /*caller_written=*/false);
         const VA home_lo = stk_top + ctx_.env.ptr_bytes();
-        invalidate_stk_win(home_lo, stk_guard_hi);
+        invalidate_stk_win(home_lo, stk_guard_hi, /*caller_written=*/false);
       }
     }
   }
@@ -2619,7 +2624,7 @@ bool BlockEvaluator::try_eval_pure_forward_skip(const std::vector<PCodeOp>& ops,
     erase_iat_u32(meta_.reg_iat_slot, off, sz, pb);
     if (!sv || !fv) {
       for (uint32_t b = 0; b < sz; ++b) {
-        state_.set_reg_cell(off + b, EvalCell{0, 0, 0, EvalCell::Opaque});
+        state_.set_reg_cell(off + b, EvalCell::bulk_opaque());
       }
       if (ctx_.env.opts().fresh_stack && (skip_stk || fall_stk)) {
         for (uint32_t k = 0; k < sz; ++k)
@@ -2688,7 +2693,7 @@ bool BlockEvaluator::try_eval_pure_forward_skip(const std::vector<PCodeOp>& ops,
       }
     }
     if (sc0.kind == EvalCell::Opaque || fc0.kind == EvalCell::Opaque) {
-      uniques_[off] = EvalCell{0, 0, 0, EvalCell::Opaque};
+      uniques_[off] = EvalCell::bulk_opaque();
       erase_u64_pair_range(unique_stack_ptr, off, 1);
       erase_u64_pair_range(unique_iat_slot, off, 1);
     } else if (sc0.kind == EvalCell::Unset) {

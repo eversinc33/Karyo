@@ -33,7 +33,7 @@ const std::shared_ptr<const EvalState::MemPage>& EvalState::opaque_mem_page() {
   static const auto kPage = []() {
     auto p = std::make_shared<MemPage>();
     for (EvalCell& c : *p) {
-      c = EvalCell{0, 0, 0, EvalCell::Opaque};
+      c = EvalCell::bulk_opaque();
     }
     return std::shared_ptr<const MemPage>(std::move(p));
   }();
@@ -128,8 +128,8 @@ bool EvalState::set_cells(const ValueGraph& g, bool memory, uint64_t at, uint32_
     return changed;
   }
   for (uint32_t i = 0; i < size; ++i) {
-    const EvalCell c = (value == 0) ? EvalCell{0, 0, 0, EvalCell::Opaque}
-                                    : EvalCell{value, static_cast<uint8_t>(i), 0, EvalCell::Part};
+    const EvalCell c =
+        (value == 0) ? EvalCell::bulk_opaque() : EvalCell{value, static_cast<uint8_t>(i), 0, EvalCell::Part};
     if (memory) {
       changed |= set_mem_cell(at + i, c, log);
     } else {
@@ -304,8 +304,7 @@ bool EvalState::has_written_mem(uint64_t at, uint32_t size) const {
 bool EvalState::has_defined_mem(uint64_t at, uint32_t size) const {
   if (size == 0 || UINT64_MAX - at < size - 1) return false;
   for (uint32_t i = 0; i < size; ++i) {
-    const uint8_t kind = mem_cell(at + i).kind;
-    if (kind == EvalCell::Known || kind == EvalCell::Part) return true;
+    if (mem_cell(at + i).is_caller_written()) return true;
   }
   return false;
 }
@@ -340,9 +339,10 @@ void EvalState::forget_mem(uint64_t lo, uint64_t hi) {
   }
 }
 
-void EvalState::mark_mem_opaque(uint64_t lo, uint64_t hi, bool mark_unset, std::vector<EvalChange>* log) {
+void EvalState::mark_mem_opaque(uint64_t lo, uint64_t hi, bool mark_unset, std::vector<EvalChange>* log,
+                                bool caller_written) {
   if (lo >= hi) return;
-  const EvalCell opq{0, 0, 0, EvalCell::Opaque};
+  const EvalCell opq = caller_written ? EvalCell::written_opaque() : EvalCell::bulk_opaque();
 
   if (!mark_unset) {
     if (mem_.empty()) return;
@@ -355,7 +355,7 @@ void EvalState::mark_mem_opaque(uint64_t lo, uint64_t hi, bool mark_unset, std::
       bool any = false;
       for (uint64_t a = start; a < end; ++a) {
         const EvalCell& c = (*it->second)[static_cast<size_t>(a - base)];
-        if (c.kind != EvalCell::Unset && c.kind != EvalCell::Opaque) {
+        if (c.kind != EvalCell::Unset && c != opq) {
           any = true;
           break;
         }
@@ -367,7 +367,7 @@ void EvalState::mark_mem_opaque(uint64_t lo, uint64_t hi, bool mark_unset, std::
       MemPage& p = *std::const_pointer_cast<MemPage>(it->second);
       for (uint64_t a = start; a < end; ++a) {
         EvalCell& c = p[static_cast<size_t>(a - base)];
-        if (c.kind != EvalCell::Unset && c.kind != EvalCell::Opaque) {
+        if (c.kind != EvalCell::Unset && c != opq) {
           c = opq;
           if (log) log->push_back({true, a, opq});
         }
@@ -382,7 +382,7 @@ void EvalState::mark_mem_opaque(uint64_t lo, uint64_t hi, bool mark_unset, std::
     const bool full_page_fits = (UINT64_MAX - base >= kMemPageBytes);
     const uint64_t page_end = full_page_fits ? (base + kMemPageBytes) : UINT64_MAX;
     const uint64_t end = std::min(hi, page_end);
-    if (full_page_fits && cur == base && end == page_end && !log) {
+    if (full_page_fits && cur == base && end == page_end && !log && !caller_written) {
       mem_[base] = opaque_mem_page();
     } else {
       for (uint64_t a = cur; a < end; ++a) {
@@ -396,12 +396,13 @@ void EvalState::mark_mem_opaque(uint64_t lo, uint64_t hi, bool mark_unset, std::
 
 void EvalState::mark_mem_opaque_if(const std::function<bool(uint64_t)>& pred, std::vector<EvalChange>* log) {
   if (!pred || mem_.empty()) return;
-  const EvalCell opq{0, 0, 0, EvalCell::Opaque};
+  const EvalCell opq = EvalCell::bulk_opaque();
   for (auto& [base, page_ptr] : mem_) {
+    if (page_ptr == opaque_mem_page()) continue;
     bool any = false;
     for (size_t off = 0; off < kMemPageBytes; ++off) {
       const EvalCell& c = (*page_ptr)[off];
-      if (c.kind != EvalCell::Unset && c.kind != EvalCell::Opaque && pred(base + off)) {
+      if (c.kind != EvalCell::Unset && c != opq && pred(base + off)) {
         any = true;
         break;
       }
@@ -413,7 +414,7 @@ void EvalState::mark_mem_opaque_if(const std::function<bool(uint64_t)>& pred, st
     MemPage& p = *std::const_pointer_cast<MemPage>(page_ptr);
     for (size_t off = 0; off < kMemPageBytes; ++off) {
       EvalCell& c = p[off];
-      if (c.kind != EvalCell::Unset && c.kind != EvalCell::Opaque && pred(base + off)) {
+      if (c.kind != EvalCell::Unset && c != opq && pred(base + off)) {
         c = opq;
         if (log) log->push_back({true, base + off, opq});
       }
@@ -434,7 +435,7 @@ void EvalState::apply(const std::vector<EvalChange>& changes) {
 bool EvalState::merge(const ValueGraph& g, const EvalState& other, const MergeFn& differing,
                       const RunLimitFn& run_limit) {
   bool changed = false;
-  const EvalCell opq{0, 0, 0, EvalCell::Opaque};
+  const EvalCell opq = EvalCell::bulk_opaque();
 
   auto append_run = [](std::vector<std::pair<uint64_t, uint64_t>>& runs, uint64_t start, uint64_t len) {
     if (len == 0) return;
@@ -455,7 +456,8 @@ bool EvalState::merge(const ValueGraph& g, const EvalState& other, const MergeFn
       if (merged == 0) {
         for (uint32_t i = 0; i < chunk; ++i) {
           if (memory) {
-            changed |= set_mem_cell(start + i, opq, nullptr);
+            const bool cw = mem_cell(start + i).is_caller_written() || other.mem_cell(start + i).is_caller_written();
+            changed |= set_mem_cell(start + i, cw ? EvalCell::written_opaque() : EvalCell::bulk_opaque(), nullptr);
           } else {
             changed |= set_reg_cell(static_cast<uint32_t>(start + i), opq, nullptr);
           }
@@ -520,9 +522,13 @@ bool EvalState::merge(const ValueGraph& g, const EvalState& other, const MergeFn
 
   // 2. Scan memory pages (ordered merge join over `mem_` and `other.mem_`), coalescing runs
   // across 256-byte page boundaries before mutating `*this`.
+  // Monotone commutative memory lattice: `Unset < BulkOpaque < WrittenOpaque`, and
+  // `(Known | Part) ⊔ BulkOpaque == WrittenOpaque` (lattice TOP).
   auto it_a = mem_.begin();
   auto it_b = other.mem_.begin();
-  std::vector<std::pair<uint64_t, uint64_t>> mem_opaque_runs;
+  std::vector<uint64_t> mem_share_opaque_pages;
+  std::vector<std::pair<uint64_t, uint64_t>> mem_bulk_opaque_runs;
+  std::vector<std::pair<uint64_t, uint64_t>> mem_written_opaque_runs;
   std::vector<std::pair<uint64_t, uint64_t>> mem_diff_runs;
   while (it_a != mem_.end() || it_b != other.mem_.end()) {
     uint64_t base = 0;
@@ -549,32 +555,61 @@ bool EvalState::merge(const ValueGraph& g, const EvalState& other, const MergeFn
       ++it_b;
     }
 
-    if (pa == opaque_mem_page().get()) continue;
+    if (pa == opaque_mem_page().get() && pb == empty_mem_page().get()) continue;
+    if (pa == empty_mem_page().get() && pb == opaque_mem_page().get()) {
+      mem_share_opaque_pages.push_back(base);
+      continue;
+    }
 
     size_t i = 0;
     while (i < kMemPageBytes) {
-      if ((*pa)[i] == (*pb)[i] || (*pa)[i].kind == EvalCell::Opaque) {
+      const EvalCell& ca = (*pa)[i];
+      const EvalCell& cb = (*pb)[i];
+      if (ca == cb) {
         ++i;
         continue;
       }
-      if ((*pb)[i].kind == EvalCell::Opaque) {
-        const size_t run_start = i;
-        while (i < kMemPageBytes && (*pa)[i].kind != EvalCell::Opaque && (*pb)[i].kind == EvalCell::Opaque)
+      if (ca.kind == EvalCell::Opaque || cb.kind == EvalCell::Opaque) {
+        const EvalCell target =
+            (ca.is_caller_written() || cb.is_caller_written()) ? EvalCell::written_opaque() : EvalCell::bulk_opaque();
+        if (ca == target) {
           ++i;
-        append_run(mem_opaque_runs, base + run_start, i - run_start);
+          continue;
+        }
+        const size_t run_start = i;
+        while (i < kMemPageBytes) {
+          const EvalCell& ca2 = (*pa)[i];
+          const EvalCell& cb2 = (*pb)[i];
+          if (ca2 == cb2 || (ca2.kind != EvalCell::Opaque && cb2.kind != EvalCell::Opaque)) break;
+          const EvalCell target2 = (ca2.is_caller_written() || cb2.is_caller_written()) ? EvalCell::written_opaque()
+                                                                                        : EvalCell::bulk_opaque();
+          if (target2 != target || ca2 == target2) break;
+          ++i;
+        }
+        append_run(target.byte != 0 ? mem_written_opaque_runs : mem_bulk_opaque_runs, base + run_start, i - run_start);
         continue;
       }
       const size_t run_start = i;
       while (i < kMemPageBytes && !((*pa)[i] == (*pb)[i]) && (*pa)[i].kind != EvalCell::Opaque &&
-             (*pb)[i].kind != EvalCell::Opaque)
+             (*pb)[i].kind != EvalCell::Opaque) {
         ++i;
+      }
       append_run(mem_diff_runs, base + run_start, i - run_start);
     }
   }
 
-  for (const auto& [start, len] : mem_opaque_runs) {
+  for (uint64_t base : mem_share_opaque_pages) {
+    mem_[base] = opaque_mem_page();
+    changed = true;
+  }
+  for (const auto& [start, len] : mem_bulk_opaque_runs) {
     for (uint64_t off = 0; off < len; ++off) {
-      changed |= set_mem_cell(start + off, opq, nullptr);
+      changed |= set_mem_cell(start + off, EvalCell::bulk_opaque(), nullptr);
+    }
+  }
+  for (const auto& [start, len] : mem_written_opaque_runs) {
+    for (uint64_t off = 0; off < len; ++off) {
+      changed |= set_mem_cell(start + off, EvalCell::written_opaque(), nullptr);
     }
   }
   for (const auto& [start, len] : mem_diff_runs) {
