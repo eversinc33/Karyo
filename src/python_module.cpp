@@ -1795,11 +1795,7 @@ NB_MODULE(_karyo_native, m) {
       .def_static(
           "from_ir_like",
           [](const karyo::LiftedModule& orig, const std::string& ir_text) {
-            auto mod = karyo::LiftedModule::from_ir(ir_text, orig.arch(), orig.entry_va());
-            if (mod->image_end() <= mod->image_base() && orig.image_end() > orig.image_base()) {
-              mod->set_image_bounds(orig.image_base(), orig.image_end());
-            }
-            return std::shared_ptr<karyo::LiftedModule>(std::move(mod));
+            return std::shared_ptr<karyo::LiftedModule>(karyo::LiftedModule::from_ir_like(orig, ir_text));
           },
           nb::arg("orig"), nb::arg("ir_text"))
       .def("ir_string", [](const karyo::LiftedModule& mod) { return py_str_lossy(mod.to_ir_string()); })
@@ -1824,7 +1820,12 @@ NB_MODULE(_karyo_native, m) {
              bool ok = mod.verify(&err);
              return nb::make_tuple(ok, py_str_lossy(err));
            })
-      .def("emit_coff", [](const karyo::LiftedModule& mod) { return to_py_bytes(mod.emit_coff_object()); })
+      .def(
+          "emit_coff",
+          [](const karyo::LiftedModule& mod, bool allow_preview) {
+            return to_py_bytes(mod.emit_coff_object(allow_preview));
+          },
+          nb::arg("allow_preview") = false)
       .def(
           "inspect_blocks",
           [](const karyo::LiftedModule& mod, std::optional<uint64_t> ir_version) {
@@ -2010,6 +2011,8 @@ NB_MODULE(_karyo_native, m) {
       .def("strip_dead_timing", [](karyo::LiftedModule& mod) { return karyo::passes::strip_dead_timing(mod.module()); })
       .def("strip_site_bundles",
            [](karyo::LiftedModule& mod) { return karyo::passes::strip_site_bundles(mod.module()); })
+      .def("stub_open_sites_for_preview", &karyo::LiftedModule::stub_open_sites_for_preview,
+           nb::arg("zero_clobber_regs") = false)
       .def(
           "run_passes",
           [](karyo::LiftedModule& mod, const std::string& pipe, const karyo::OverlayMap* ov) {

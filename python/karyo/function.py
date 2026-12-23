@@ -102,9 +102,14 @@ class Function:
         self._project._handle.save_ir(self.va, mod_handle)
         return LiftedIR(mod_handle, project=self._project, va=self.va)
 
-    def compile_coff(self, out_path: Optional[Union[str, Path]] = None) -> bytes:
+    def compile_coff(
+        self,
+        out_path: Optional[Union[str, Path]] = None,
+        *,
+        allow_preview: bool = False,
+    ) -> bytes:
         ir = self.load_ir() or self.lift()
-        return ir.emit_coff(out_path)
+        return ir.emit_coff(out_path, allow_preview=allow_preview)
 
     def resolve_indirect_jumps(
         self,

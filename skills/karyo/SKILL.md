@@ -381,6 +381,13 @@ proj.patch_binary("sample_devirt.exe", [fn], wipe_ranges=[(vm_lo, vm_hi - vm_lo)
 # Emit standalone Windows COFF (.obj)
 coff_bytes = fn.compile_coff("out/sub_140001000.obj")
 
+# Or emit a non-mutating decompiler-preview COFF (.obj) for partial IR with open `@karyo.jump_indirect` /
+# `@karyo.intrinsic.unexplored` / `@karyo.intrinsic.clobber_reg.*` sites (stubs open sites to
+# `__karyo_open_site_<sid>_<va_hex>` on a clone; production `emit_coff()` and `patch_binary()` still reject
+# raw open sites and any IR tainted with `!karyo.preview_stubbed`):
+preview_coff = ir.emit_coff("out/sub_140001000_preview.obj", allow_preview=True)
+# preview_coff = fn.compile_coff("out/sub_140001000_preview.obj", allow_preview=True)
+
 # Or recompile, link into a new `.karyo` section, resolve COFF relocations
 # (`__karyo_va_*` / `__karyo_iat_*` / `!karyo.extern_syms`), emit `.reloc` base relocations, and detour-patch:
 # Note: Bind custom/in-memory `LiftedIR` via `fn.replace_ir(ir)` inside an experiment before patching `[fn]`.
@@ -414,6 +421,7 @@ proj.patch_binary("sample_deobf.exe", functions=[fn_custom], use_raw_state_shim=
 - `passes.CanonicalizeConstantCalls` (`"canonicalize_constant_calls"` / `ir.canonicalize_constant_calls()`): Rewrites constant-folded `call inttoptr (<VA> to ptr)` calls into named `@sub_<va>` calls and records them in `!karyo.extern_syms`.
 - `passes.StripDeadTiming` (`"strip_dead_timing"` / `ir.strip_dead_timing()`): Explicit opt-in pass that erases unused `@karyo.x86.rdtsc`, `@karyo.x86.rdtscp`, and `@karyo.x86.cpuid` calls (including dead `extractvalue` projections) while preserving all live timing/CPUID calls intact so LLVM GVN never CSEs distinct timestamps.
 - `passes.StripSiteBundles` (`"strip_site_bundles"` / `ir.strip_site_bundles()`): Strips internal `"karyo.ret"`, `"karyo.rsp"`, and `"karyo.regs"` operand bundles from call instructions after caller-side `ConcolicPostOptSpec(keep_site_bundles=True)` optimization rounds (also applied automatically before COFF emission).
+- `passes.StubOpenSitesForPreview` (`"stub_open_sites_for_preview<zero_clobber_regs=0|1>"` / `ir.stub_open_sites_for_preview(*, zero_clobber_regs=False)`): Opt-in preview pass replacing live `@karyo.jump_indirect` calls with `dso_local` `@__karyo_open_site_<sid>_<va_hex>(tgt)` calls + `ret`, `@karyo.intrinsic.unexplored` calls with `@__karyo_unexplored_<idx>()` + `ret`, and (when `zero_clobber_regs=True`) zeroing `@karyo.intrinsic.clobber_reg.*` calls while preserving strict rejection of `EntryReg`, `X86SysInsn`, `X86Userop`, `FastFail`, and `CallIndirect`. Attaches module-level `!karyo.preview_stubbed` metadata (propagated across `ir.link(...)`) so production `ir.emit_coff()` (`allow_preview=False`), `proj.patch_binary(...)`, and `fn.verify_by_emulation(...)` refuse preview-stubbed IR. Prefer `ir.emit_coff(out_path, allow_preview=True)` / `fn.compile_coff(out_path, allow_preview=True)` to emit preview COFFs non-destructively without mutating or tainting `ir`.
 - `passes.PartialRegCleanup` (`"partial_reg_cleanup"`): Simplifies redundant `AL`/`AX`/`EAX` partial-register bitmasks.
 - `ir.find_dispatchers()` & `passes.PathSpecialize` (`"path_specialize<max_hops=N;max_iters=N>"` / `ir.specialize_paths(target_blocks=..., state_phis=..., max_hops=24, max_iters=64)`): Composable CFF inspection & path-specialization primitives. `find_dispatchers()` returns `DispatcherInfo` hubs (`block_name`, `pred_count`, `succ_count`, `resolvable_preds`, `has_switch`, `state_phis`), and `specialize_paths()` evaluates bounded arithmetic/`select` trees and clones upstream merge blocks to wire predecessors directly to target blocks while preserving SSA dominance.
 - `passes.MBASimplify` (`"mba_simplify"` / `ir.simplify_mba()`): CFG-preserving algebraic peepholes collapsing linear, disjoint-OR/XOR, odd-affine modular-inverse, odd-multiplier affine loop IV un-encoding, same-block PHI-pair additive cancellation (unconditional and inductive loop-invariant pairs), two-sided sign-bit range-check folds, contiguous bit-slice reassembly, consecutive-product parity (`(x * ~x) & 1`, `(x * (x ± 1)) & 1`), boolean-lerp, multi-use/inverted-condition `select`-linear pairs, and two's-complement masked Mixed Boolean-Arithmetic identities that stock LLVM `-O2`/`-O3` miss.

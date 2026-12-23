@@ -1073,6 +1073,11 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
           unmangled_ref.starts_with(intrinsics::kX86Prefix)) {
         throw std::runtime_error("PEPatcher: refusing to patch unlowered Karyo intrinsic `" + unmangled + "`");
       }
+      if (unmangled_ref.starts_with(intrinsics::kSymOpenSitePrefix) ||
+          unmangled_ref.starts_with(intrinsics::kSymUnexploredPrefix)) {
+        throw std::runtime_error("PEPatcher: refusing to patch preview-stubbed COFF object referencing `" + unmangled +
+                                 "`");
+      }
       if (auto it = lay.local_sym_offsets.find(sname); it != lay.local_sym_offsets.end()) {
         return karyo_va + it->second;
       }

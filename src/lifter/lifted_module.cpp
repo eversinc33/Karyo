@@ -641,11 +641,17 @@ void LiftedModule::link(const LiftedModule& other, bool internalize, bool always
   materialize_local_frame_metadata(*mod_);
   materialize_local_frame_metadata(*src_mod);
 
+  // Preserve preview-stubbed taint whenever either source or destination carries `!karyo.preview_stubbed`.
+  const bool merged_preview_stubbed = (mod_->getNamedMetadata(intrinsics::kMdPreviewStubbed) != nullptr) ||
+                                      (src_mod->getNamedMetadata(intrinsics::kMdPreviewStubbed) != nullptr);
+
   // Clear named metadata that will be re-emitted deduplicated after linking.
   if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdExternSyms)) mod_->eraseNamedMetadata(nmd);
   if (auto* nmd = src_mod->getNamedMetadata(intrinsics::kMdExternSyms)) src_mod->eraseNamedMetadata(nmd);
   if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdImageBounds)) mod_->eraseNamedMetadata(nmd);
   if (auto* nmd = src_mod->getNamedMetadata(intrinsics::kMdImageBounds)) src_mod->eraseNamedMetadata(nmd);
+  if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdPreviewStubbed)) mod_->eraseNamedMetadata(nmd);
+  if (auto* nmd = src_mod->getNamedMetadata(intrinsics::kMdPreviewStubbed)) src_mod->eraseNamedMetadata(nmd);
 
   // Keep destination's primary entry function uniquely marked when destination already has definitions.
   if (!dst_defined_names.empty()) {
@@ -729,6 +735,11 @@ void LiftedModule::link(const LiftedModule& other, bool internalize, bool always
         *ctx_, {llvm::MDString::get(*ctx_, sym), llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, va))}));
   }
 
+  if (merged_preview_stubbed) {
+    auto* nmd = mod_->getOrInsertNamedMetadata(intrinsics::kMdPreviewStubbed);
+    nmd->addOperand(llvm::MDNode::get(*ctx_, {llvm::MDString::get(*ctx_, "preview_only")}));
+  }
+
   if (merged_hi > merged_lo) {
     set_image_bounds(merged_lo, merged_hi);
   } else {
@@ -783,6 +794,19 @@ std::unique_ptr<LiftedModule> LiftedModule::from_ir(const std::string& ir_text, 
     }
   }
   return lm;
+}
+
+std::unique_ptr<LiftedModule> LiftedModule::from_ir_like(const LiftedModule& orig, const std::string& ir_text) {
+  auto mod = from_ir(ir_text, orig.arch_, orig.entry_va_);
+  if (mod->image_end_ <= mod->image_base_ && orig.image_end_ > orig.image_base_) {
+    mod->set_image_bounds(orig.image_base_, orig.image_end_);
+  }
+  if (orig.mod_ && orig.mod_->getNamedMetadata(intrinsics::kMdPreviewStubbed) != nullptr &&
+      mod->mod_->getNamedMetadata(intrinsics::kMdPreviewStubbed) == nullptr) {
+    auto* nmd = mod->mod_->getOrInsertNamedMetadata(intrinsics::kMdPreviewStubbed);
+    nmd->addOperand(llvm::MDNode::get(*mod->ctx_, {llvm::MDString::get(*mod->ctx_, "preview_only")}));
+  }
+  return mod;
 }
 
 IRMetrics LiftedModule::metrics() const {
@@ -945,6 +969,17 @@ uint32_t LiftedModule::compact_stack_frame() {
     std::string err;
     if (!verify(&err)) {
       throw std::runtime_error("IR verification failed after compact_stack_frame: " + err);
+    }
+  }
+  return count;
+}
+
+uint32_t LiftedModule::stub_open_sites_for_preview(bool zero_clobber_regs) {
+  uint32_t count = passes::stub_open_sites_for_preview(*mod_, zero_clobber_regs);
+  if (count > 0) {
+    std::string err;
+    if (!verify(&err)) {
+      throw std::runtime_error("IR verification failed after stub_open_sites_for_preview: " + err);
     }
   }
   return count;

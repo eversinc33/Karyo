@@ -189,6 +189,15 @@ uint32_t strip_dead_timing(llvm::Module& mod);
 /// instructions in `mod`. Returns the number of call instructions rewritten.
 uint32_t strip_site_bundles(llvm::Module& mod);
 
+/// Replaces live `@karyo.jump_indirect` and `@karyo.intrinsic.unexplored` calls (and optionally
+/// `@karyo.intrinsic.clobber_reg.*` calls when `zero_clobber_regs` is true) with external preview
+/// stub calls for decompiler inspection, tagging `mod` with `!karyo.preview_stubbed` whenever any
+/// site is rewritten so production COFF codegen and binary patching refuse the tainted IR.
+/// If `out_cfg_changed` is non-null, sets `*out_cfg_changed` to true iff any CFG-terminating site
+/// (`jump_indirect` or `unexplored`) was stubbed.
+uint32_t stub_open_sites_for_preview(llvm::Module& mod, bool zero_clobber_regs = false,
+                                     bool* out_cfg_changed = nullptr);
+
 /// Clones a `LoadInst` or `StoreInst` targeting `new_ptr`, preserving alignment, atomicity,
 /// volatility, and metadata (and replacing uses for loads).
 bool clone_mem_inst_with_ptr(llvm::Instruction* mem_inst, llvm::Value* new_ptr, llvm::IRBuilderBase& B);
@@ -455,6 +464,20 @@ struct StripSiteBundlesPass : llvm::PassInfoMixin<StripSiteBundlesPass> {
   }
 };
 
+struct StubOpenSitesForPreviewPass : llvm::PassInfoMixin<StubOpenSitesForPreviewPass> {
+  bool zero_clobber_regs = false;
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    bool cfg_changed = false;
+    if (passes::stub_open_sites_for_preview(mod, zero_clobber_regs, &cfg_changed) == 0) {
+      return llvm::PreservedAnalyses::all();
+    }
+    if (cfg_changed) return llvm::PreservedAnalyses::none();
+    llvm::PreservedAnalyses pa;
+    pa.preserveSet<llvm::CFGAnalyses>();
+    return pa;
+  }
+};
+
 namespace detail {
 
 inline bool parse_pass_params(llvm::StringRef name, llvm::StringRef& base_out,
@@ -495,7 +518,8 @@ inline bool is_karyo_pass_name(llvm::StringRef name) {
          base == "forward_alloca_loads" || base == "dead_alloca_stores" || base == "dead_alloca" ||
          base == "localize_stack_frame" || base == "compact_stack_frame" || base == "scalarize_allocas" ||
          base == "prune_dead_clobber_ranges" || base == "prune_covered_switches" ||
-         base == "canonicalize_constant_calls" || base == "strip_dead_timing" || base == "strip_site_bundles";
+         base == "canonicalize_constant_calls" || base == "strip_dead_timing" || base == "strip_site_bundles" ||
+         base == "stub_open_sites_for_preview";
 }
 
 /// Register all Karyo `PassInfoMixin` passes on an LLVM `PassBuilder` so they compose natively
@@ -729,6 +753,24 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
     if (base == "strip_site_bundles") {
       if (!params.empty()) return false;
       mpm.addPass(StripSiteBundlesPass{});
+      return true;
+    }
+    if (base == "stub_open_sites_for_preview") {
+      StubOpenSitesForPreviewPass pass{};
+      for (const auto& [k, v] : params) {
+        if (k == "zero_clobber_regs") {
+          if (v == "1") {
+            pass.zero_clobber_regs = true;
+          } else if (v == "0") {
+            pass.zero_clobber_regs = false;
+          } else {
+            return false;
+          }
+        } else {
+          return false;
+        }
+      }
+      mpm.addPass(std::move(pass));
       return true;
     }
     return false;

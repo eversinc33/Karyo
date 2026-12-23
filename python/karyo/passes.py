@@ -65,6 +65,7 @@ PruneCoveredSwitches = PassSpec("prune_covered_switches")
 CanonicalizeConstantCalls = PassSpec("canonicalize_constant_calls")
 StripDeadTiming = PassSpec("strip_dead_timing")
 StripSiteBundles = PassSpec("strip_site_bundles")
+StubOpenSitesForPreview = PassSpec("stub_open_sites_for_preview")
 
 # Common LLVM passes
 Mem2Reg = PassSpec("mem2reg")

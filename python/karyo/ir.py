@@ -662,6 +662,14 @@ class LiftedIR:
             self._sync_workspace()
         return count
 
+    def stub_open_sites_for_preview(self, *, zero_clobber_regs: bool = False) -> int:
+        """Replace open `@karyo.jump_indirect`/`@karyo.intrinsic.unexplored` sites (and optionally zero
+        `@karyo.intrinsic.clobber_reg.*`) with preview-only external stubs and taint IR with `!karyo.preview_stubbed`."""
+        count = int(self._handle.stub_open_sites_for_preview(bool(zero_clobber_regs)))
+        if count > 0:
+            self._sync_workspace()
+        return count
+
     def replace_symbol_addr(
         self, inst: IRInstruction, symbol_name: str, *, erase: bool = True
     ) -> bool:
@@ -966,8 +974,13 @@ class LiftedIR:
         self._sync_workspace()
         return False, before_m
 
-    def emit_coff(self, out_path: Optional[Union[str, Path]] = None) -> bytes:
-        obj = self._handle.emit_coff()
+    def emit_coff(
+        self,
+        out_path: Optional[Union[str, Path]] = None,
+        *,
+        allow_preview: bool = False,
+    ) -> bytes:
+        obj = self._handle.emit_coff(bool(allow_preview))
         if out_path is not None:
             Path(out_path).write_bytes(obj)
         return obj

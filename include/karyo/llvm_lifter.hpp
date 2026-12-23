@@ -135,9 +135,10 @@ class LiftedModule {
   void link(const LiftedModule& other, bool internalize = false, bool always_inline = false);
   static std::unique_ptr<LiftedModule> from_bitcode(const std::vector<uint8_t>& bc, Arch arch, VA entry_va = 0);
   static std::unique_ptr<LiftedModule> from_ir(const std::string& ir_text, Arch arch, VA entry_va = 0);
+  static std::unique_ptr<LiftedModule> from_ir_like(const LiftedModule& orig, const std::string& ir_text);
 
   /// Runs an LLVM New PassManager pipeline string (e.g. "mem2reg,instcombine,gvn,dce" or "default<O2>").
-  /// Also recognizes the 25 Karyo helper passes registered in `include/karyo/llvm_passes.hpp`
+  /// Also recognizes the 26 Karyo helper passes registered in `include/karyo/llvm_passes.hpp`
   /// (with optional `<key=val;...>` parameters on supported passes):
   ///   "overlay_fold<trust_const=0|1>", "fold_luts<max_combos=N;trust_const=0|1>", "stack_promote",
   ///   "partial_reg_cleanup", "path_specialize<max_hops=N;max_iters=N>", "mba_simplify", "branch_cond_prop",
@@ -147,7 +148,7 @@ class LiftedModule {
   ///   "cleanup_split_phis", "forward_alloca_loads", "dead_alloca_stores", "dead_alloca",
   ///   "localize_stack_frame", "compact_stack_frame", "scalarize_allocas<max_bytes=N;assume_isolated_slots=0|1>",
   ///   "prune_dead_clobber_ranges", "prune_covered_switches", "canonicalize_constant_calls", "strip_dead_timing",
-  ///   "strip_site_bundles".
+  ///   "strip_site_bundles", "stub_open_sites_for_preview<zero_clobber_regs=0|1>".
   IRMetrics run_passes(const std::string& pipeline, const OverlayMap* overlay = nullptr);
 
   IRMetrics metrics() const;
@@ -190,12 +191,20 @@ class LiftedModule {
   /// Partition and compact escaped stack-frame allocas into tight frame + private allocas.
   uint32_t compact_stack_frame();
 
+  /// Replaces open `@karyo.jump_indirect`/`@karyo.intrinsic.unexplored` sites (and optionally
+  /// `@karyo.intrinsic.clobber_reg.*` calls) with preview-only external stubs, tagging the module
+  /// with `!karyo.preview_stubbed` so production COFF codegen and binary patching refuse it.
+  uint32_t stub_open_sites_for_preview(bool zero_clobber_regs = false);
+
   /// Exact lockstep boolean-domain cone evaluator over `{0, 1}` leaves (scalar & `<2 x iN>`).
   std::optional<std::vector<uint64_t>> eval_boolean_cone(uint32_t bb_index, uint32_t inst_index, bool strict_01 = true,
                                                          uint32_t max_leaves = 14) const;
 
   /// Compiles the LLVM module to a Windows COFF (.obj) relocatable object file.
-  std::vector<uint8_t> emit_coff_object() const;
+  /// When `allow_preview` is false (default), refuses modules tainted with `!karyo.preview_stubbed`
+  /// or containing forbidden intrinsics. When `allow_preview` is true, clones the module and stubs
+  /// open sites + `clobber_reg` on the clone for decompiler preview without mutating `*this`.
+  std::vector<uint8_t> emit_coff_object(bool allow_preview = false) const;
 
   /// Extracts any custom external symbol -> target VA bindings recorded in `!karyo.extern_syms`.
   std::unordered_map<std::string, VA> extern_symbols() const;

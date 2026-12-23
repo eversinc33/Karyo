@@ -6,8 +6,10 @@
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Attributes.h>
+#include <llvm/IR/CallingConv.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
@@ -16,6 +18,7 @@
 #include <llvm/IR/Module.h>
 
 #include <array>
+#include <cctype>
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
@@ -445,6 +448,263 @@ uint32_t strip_site_bundles(llvm::Module& mod) {
     old_ci->eraseFromParent();
   }
   return static_cast<uint32_t>(to_strip.size());
+}
+
+namespace {
+
+std::string format_apint_lower_hex(const llvm::APInt& ap) {
+  if (ap.getActiveBits() <= 64) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%llx", static_cast<unsigned long long>(ap.getZExtValue()));
+    return std::string(buf);
+  }
+  llvm::SmallString<32> s;
+  ap.toStringUnsigned(s, 16);
+  std::string out(s.begin(), s.end());
+  for (char& ch : out) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return out;
+}
+
+std::string format_apint_decimal(const llvm::APInt& ap) {
+  if (ap.getActiveBits() <= 64) {
+    return std::to_string(ap.getZExtValue());
+  }
+  llvm::SmallString<32> s;
+  ap.toStringUnsigned(s, 10);
+  return std::string(s.begin(), s.end());
+}
+
+llvm::Function* get_or_create_preview_stub_fn(llvm::Module& mod, const std::string& base_name,
+                                              llvm::FunctionType* fty) {
+  const unsigned prog_as = mod.getDataLayout().getProgramAddressSpace();
+  std::string cand = base_name;
+  for (uint32_t suffix = 2;; ++suffix) {
+    llvm::GlobalValue* existing = mod.getNamedValue(cand);
+    if (!existing) {
+      auto* fn = llvm::Function::Create(fty, llvm::GlobalValue::ExternalLinkage, prog_as, cand, &mod);
+      fn->setDSOLocal(true);
+      return fn;
+    }
+    if (auto* fn = llvm::dyn_cast<llvm::Function>(existing);
+        fn && fn->isDeclaration() && fn->hasExternalLinkage() && fn->hasDefaultVisibility() &&
+        !fn->hasDLLImportStorageClass() && fn->getFunctionType() == fty &&
+        fn->getCallingConv() == llvm::CallingConv::C && fn->getAddressSpace() == prog_as &&
+        fn->getAttributes().isEmpty()) {
+      fn->setDSOLocal(true);
+      return fn;
+    }
+    cand = base_name + "_" + std::to_string(suffix);
+  }
+}
+
+bool is_zeroable_clobber_type(const llvm::Type* ty) {
+  if (!ty) return false;
+  return ty->isIntOrIntVectorTy() || ty->isFPOrFPVectorTy() || ty->isPtrOrPtrVectorTy();
+}
+
+llvm::Function* called_function_any_sig(llvm::CallInst* ci) {
+  if (!ci) return nullptr;
+  llvm::Value* callee = ci->getCalledOperand();
+  if (!callee) return nullptr;
+  return llvm::dyn_cast<llvm::Function>(callee->stripPointerCasts());
+}
+
+}  // namespace
+
+uint32_t stub_open_sites_for_preview(llvm::Module& mod, bool zero_clobber_regs, bool* out_cfg_changed) {
+  if (out_cfg_changed) *out_cfg_changed = false;
+
+  struct OpenSite {
+    llvm::BasicBlock* bb = nullptr;
+    llvm::CallInst* ci = nullptr;
+    bool is_unexplored = false;
+  };
+
+  std::vector<OpenSite> sites;
+  for (llvm::Function& F : mod) {
+    if (F.isDeclaration()) continue;
+    for (llvm::BasicBlock& BB : F) {
+      for (llvm::Instruction& I : BB) {
+        auto* ci = llvm::dyn_cast<llvm::CallInst>(&I);
+        if (!ci) continue;
+        llvm::Function* callee = called_function_any_sig(ci);
+        if (!callee) continue;
+        const intrinsics::Kind kind = intrinsics::classify(callee->getName());
+        if (kind == intrinsics::Kind::JumpIndirect) {
+          if (ci->arg_size() < 1) continue;
+          llvm::Type* tgt_ty = ci->getArgOperand(0)->getType();
+          if (!llvm::FunctionType::isValidArgumentType(tgt_ty) || tgt_ty->isLabelTy() || tgt_ty->isMetadataTy() ||
+              tgt_ty->isTokenTy() || !tgt_ty->isSized()) {
+            continue;
+          }
+          sites.push_back(OpenSite{&BB, ci, /*is_unexplored=*/false});
+          break;
+        }
+        if (kind == intrinsics::Kind::Unexplored) {
+          sites.push_back(OpenSite{&BB, ci, /*is_unexplored=*/true});
+          break;
+        }
+      }
+    }
+  }
+
+  uint32_t stubbed_count = 0;
+  uint32_t fallback_sid = 0;
+  uint32_t unexplored_idx = 0;
+  bool cfg_changed = false;
+  llvm::DenseSet<llvm::Function*> touched_decls;
+
+  for (const OpenSite& site : sites) {
+    llvm::BasicBlock* BB = site.bb;
+    llvm::CallInst* ci = site.ci;
+    llvm::Function* F = BB->getParent();
+    llvm::Function* orig_callee = called_function_any_sig(ci);
+    if (orig_callee) touched_decls.insert(orig_callee);
+
+    llvm::MDNode* va_md = ci->getMetadata(intrinsics::kMdVa);
+
+    std::string base_name;
+    if (site.is_unexplored) {
+      base_name = intrinsics::kSymUnexploredPrefix.str() + std::to_string(unexplored_idx++);
+    } else {
+      std::string va_hex = "dyn";
+      if (ci->arg_size() >= 2) {
+        if (auto* va_ci = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(1))) {
+          va_hex = format_apint_lower_hex(va_ci->getValue());
+        }
+      }
+      std::string sid_str;
+      if (ci->arg_size() >= 3) {
+        if (auto* sid_ci = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(2))) {
+          sid_str = format_apint_decimal(sid_ci->getValue());
+        } else {
+          sid_str = std::to_string(fallback_sid++);
+        }
+      } else {
+        sid_str = std::to_string(fallback_sid++);
+      }
+      base_name = intrinsics::kSymOpenSitePrefix.str() + sid_str + "_" + va_hex;
+    }
+
+    if (llvm::Instruction* term = BB->getTerminator()) {
+      llvm::SmallVector<llvm::BasicBlock*, 4> succs;
+      succs.reserve(term->getNumSuccessors());
+      for (unsigned s = 0; s < term->getNumSuccessors(); ++s) {
+        succs.push_back(term->getSuccessor(s));
+      }
+      for (llvm::BasicBlock* succ : succs) {
+        succ->removePredecessor(BB, /*KeepOneInputPHIs=*/true);
+      }
+      llvm::DenseSet<llvm::BasicBlock*> unique_succs;
+      for (llvm::BasicBlock* succ : succs) {
+        if (!unique_succs.insert(succ).second) continue;
+        for (auto it = succ->begin(); it != succ->end();) {
+          auto* phi = llvm::dyn_cast<llvm::PHINode>(&*it);
+          if (!phi) break;
+          ++it;
+          if (phi->getNumIncomingValues() == 0) {
+            phi->replaceAllUsesWith(llvm::PoisonValue::get(phi->getType()));
+            phi->eraseFromParent();
+          }
+        }
+      }
+    }
+
+    // Erase instructions strictly after `ci` first so any unreachable-block def-after-use operand of
+    // `ci` is RAUW'd with PoisonValue before we read `tgt` and erase `ci`.
+    while (!BB->empty() && &BB->back() != ci) {
+      llvm::Instruction* last = &BB->back();
+      if (auto* dead_ci = llvm::dyn_cast<llvm::CallInst>(last)) {
+        if (llvm::Function* dead_callee = called_function_any_sig(dead_ci)) {
+          const auto dk = intrinsics::classify(dead_callee->getName());
+          if (dk == intrinsics::Kind::JumpIndirect || dk == intrinsics::Kind::Unexplored ||
+              dk == intrinsics::Kind::ClobberReg) {
+            touched_decls.insert(dead_callee);
+          }
+        }
+      }
+      if (!last->use_empty()) {
+        last->replaceAllUsesWith(llvm::PoisonValue::get(last->getType()));
+      }
+      last->eraseFromParent();
+    }
+
+    llvm::Value* tgt = nullptr;
+    if (!site.is_unexplored) {
+      tgt = ci->getArgOperand(0);
+      if (tgt == ci) {
+        tgt = llvm::PoisonValue::get(tgt->getType());
+      }
+    }
+    llvm::FunctionType* stub_fty = site.is_unexplored
+                                       ? llvm::FunctionType::get(F->getReturnType(), {}, false)
+                                       : llvm::FunctionType::get(F->getReturnType(), {tgt->getType()}, false);
+    llvm::Function* stub_fn = get_or_create_preview_stub_fn(mod, base_name, stub_fty);
+
+    if (!ci->use_empty()) {
+      ci->replaceAllUsesWith(llvm::PoisonValue::get(ci->getType()));
+    }
+    ci->eraseFromParent();
+
+    llvm::IRBuilder<> B(BB);
+    llvm::CallInst* stub_call = site.is_unexplored ? B.CreateCall(stub_fn) : B.CreateCall(stub_fn, {tgt});
+    if (va_md) {
+      stub_call->setMetadata(intrinsics::kMdVa, va_md);
+    }
+    if (F->getReturnType()->isVoidTy()) {
+      B.CreateRetVoid();
+    } else {
+      B.CreateRet(stub_call);
+    }
+
+    ++stubbed_count;
+    cfg_changed = true;
+  }
+
+  if (zero_clobber_regs) {
+    std::vector<llvm::CallInst*> clobber_calls;
+    for (llvm::Function& F : mod) {
+      if (F.isDeclaration()) continue;
+      for (llvm::BasicBlock& BB : F) {
+        for (llvm::Instruction& I : BB) {
+          auto* ci = llvm::dyn_cast<llvm::CallInst>(&I);
+          if (!ci) continue;
+          llvm::Function* callee = called_function_any_sig(ci);
+          if (!callee) continue;
+          if (intrinsics::classify(callee->getName()) != intrinsics::Kind::ClobberReg) continue;
+          if (!is_zeroable_clobber_type(ci->getType())) continue;
+          clobber_calls.push_back(ci);
+          touched_decls.insert(callee);
+        }
+      }
+    }
+
+    for (llvm::CallInst* ci : clobber_calls) {
+      ci->replaceAllUsesWith(llvm::Constant::getNullValue(ci->getType()));
+      ci->eraseFromParent();
+      ++stubbed_count;
+    }
+  }
+
+  for (llvm::Function* decl : touched_decls) {
+    if (decl->isDeclaration()) {
+      decl->removeDeadConstantUsers();
+      if (decl->use_empty()) {
+        decl->eraseFromParent();
+      }
+    }
+  }
+
+  if (stubbed_count > 0 && mod.getNamedMetadata(intrinsics::kMdPreviewStubbed) == nullptr) {
+    llvm::LLVMContext& ctx = mod.getContext();
+    auto* nmd = mod.getOrInsertNamedMetadata(intrinsics::kMdPreviewStubbed);
+    nmd->addOperand(llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "preview_only")}));
+  }
+
+  if (out_cfg_changed) *out_cfg_changed = cfg_changed;
+  return stubbed_count;
 }
 
 }  // namespace karyo::passes

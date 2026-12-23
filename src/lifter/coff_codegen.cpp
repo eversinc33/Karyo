@@ -6,6 +6,7 @@
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/IRBuilder.h>
@@ -14,6 +15,7 @@
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
+#include <llvm/IR/Verifier.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Support/CodeGen.h>
 #include <llvm/Support/raw_ostream.h>
@@ -28,21 +30,64 @@
 
 namespace karyo {
 
-std::vector<uint8_t> LiftedModule::emit_coff_object() const {
-  // Refuse to compile incomplete IR containing live intrinsics forbidden in COFF codegen.
-  for (const llvm::Function& F : *mod_) {
-    llvm::StringRef fname = F.getName();
-    if (!intrinsics::is_forbidden_in_coff(fname)) continue;
-    size_t live_calls = 0;
-    for (const llvm::User* U : F.users()) {
-      if (llvm::isa<llvm::CallBase>(U)) {
-        ++live_calls;
+std::vector<uint8_t> LiftedModule::emit_coff_object(bool allow_preview) const {
+  auto count_live_refs = [](const llvm::GlobalValue& gv) -> size_t {
+    size_t live = 0;
+    llvm::SmallVector<const llvm::User*, 16> work(gv.users().begin(), gv.users().end());
+    llvm::SmallPtrSet<const llvm::User*, 16> visited;
+    while (!work.empty()) {
+      const llvm::User* U = work.pop_back_val();
+      if (!visited.insert(U).second) continue;
+      if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(U)) {
+        if (const llvm::Function* parent_fn = inst->getFunction(); parent_fn && !parent_fn->isDeclaration()) {
+          ++live;
+        }
+        continue;
+      }
+      if (llvm::isa<llvm::GlobalVariable>(U)) {
+        ++live;
+        continue;
+      }
+      if (llvm::isa<llvm::Constant>(U)) {
+        for (const llvm::User* sub : U->users()) {
+          work.push_back(sub);
+        }
       }
     }
-    if (live_calls > 0) {
-      throw std::runtime_error("LiftedModule::emit_coff_object: refusing to compile incomplete IR containing " +
-                               std::to_string(live_calls) + " live `@" + fname.str() + "` call(s)");
+    return live;
+  };
+
+  auto reject_forbidden_intrinsics = [&](const llvm::Module& m) {
+    for (const llvm::GlobalValue& GV : m.global_values()) {
+      llvm::StringRef raw_name = GV.getName();
+      llvm::StringRef fname = (!raw_name.empty() && raw_name.front() == '\x01') ? raw_name.drop_front(1) : raw_name;
+      const bool is_forbidden = intrinsics::is_forbidden_in_coff(fname);
+      const bool is_preview_stub = !allow_preview && (fname.starts_with(intrinsics::kSymOpenSitePrefix) ||
+                                                      fname.starts_with(intrinsics::kSymUnexploredPrefix));
+      if (!is_forbidden && !is_preview_stub) continue;
+      const size_t live_refs = count_live_refs(GV);
+      if (live_refs > 0) {
+        if (is_preview_stub) {
+          throw std::runtime_error(
+              "LiftedModule::emit_coff_object: refusing to emit production COFF referencing "
+              "preview stub `@" +
+              fname.str() + "` (pass allow_preview=true for decompiler preview only)");
+        }
+        throw std::runtime_error("LiftedModule::emit_coff_object: refusing to compile incomplete IR containing " +
+                                 std::to_string(live_refs) + " live `@" + fname.str() + "` call(s)");
+      }
     }
+  };
+
+  if (!allow_preview && mod_->getNamedMetadata(intrinsics::kMdPreviewStubbed) != nullptr) {
+    throw std::runtime_error(
+        "LiftedModule::emit_coff_object: refusing to emit production COFF from preview-stubbed IR "
+        "(pass allow_preview=true for decompiler preview only)");
+  }
+
+  // Refuse to compile incomplete IR containing live intrinsics forbidden in COFF codegen.
+  if (!allow_preview) {
+    reject_forbidden_intrinsics(*mod_);
   }
 
   lifter_detail::init_llvm_x86_once();
@@ -69,10 +114,24 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
   cloned->setDataLayout(tm->createDataLayout());
   cloned->setTargetTriple(triple_str);
 
+  if (allow_preview) {
+    passes::strip_site_bundles(*cloned);
+    passes::stub_open_sites_for_preview(*cloned, /*zero_clobber_regs=*/true);
+    reject_forbidden_intrinsics(*cloned);
+    std::string verify_err;
+    llvm::raw_string_ostream verify_os(verify_err);
+    if (llvm::verifyModule(*cloned, &verify_os)) {
+      verify_os.flush();
+      throw std::runtime_error("LiftedModule::emit_coff_object: preview-stubbed IR failed verification: " + verify_err);
+    }
+  }
+
   // Localize any surviving synthetic concolic stack addresses recorded in `!karyo.local_frame`
   // before lowering target `addrspace(1)` accesses to native COFF codegen.
   passes::localize_stack_frame(*cloned, arch_);
-  passes::strip_site_bundles(*cloned);
+  if (!allow_preview) {
+    passes::strip_site_bundles(*cloned);
+  }
 
   // Drop surviving memory-barrier intrinsics on the codegen clone
   // so COFF output never emits external calls to a runtime stub.

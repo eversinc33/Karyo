@@ -29,7 +29,9 @@
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PassManager.h>
+#include <llvm/Object/COFF.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/MemoryBuffer.h>
 
 #include <algorithm>
 #include <cstring>
@@ -20066,5 +20068,523 @@ exit:
     ASSERT_NE(lm_lc, nullptr);
     EXPECT_EQ(karyo::passes::forward_alloca_loads(lm_lc->module()), 0u) << lm_lc->to_ir_string();
     ASSERT_TRUE(lm_lc->verify(&err)) << err;
+  }
+}
+
+namespace {
+
+std::vector<std::string> extract_coff_undef_symbols(const std::vector<uint8_t>& coff_bytes, uint16_t* machine_out) {
+  auto buf = llvm::MemoryBuffer::getMemBufferCopy(
+      llvm::StringRef(reinterpret_cast<const char*>(coff_bytes.data()), coff_bytes.size()));
+  auto expected = llvm::object::COFFObjectFile::create(buf->getMemBufferRef());
+  EXPECT_TRUE(static_cast<bool>(expected)) << (expected ? "" : llvm::toString(expected.takeError()));
+  std::vector<std::string> syms;
+  if (!expected) return syms;
+  auto& obj = **expected;
+  if (machine_out) *machine_out = obj.getMachine();
+  for (const auto& sym : obj.symbols()) {
+    auto name_or_err = sym.getName();
+    if (!name_or_err) {
+      llvm::consumeError(name_or_err.takeError());
+      continue;
+    }
+    auto sec_or_err = sym.getSection();
+    if (!sec_or_err) {
+      llvm::consumeError(sec_or_err.takeError());
+      continue;
+    }
+    if (*sec_or_err == obj.section_end()) {
+      syms.push_back(name_or_err->str());
+    }
+  }
+  return syms;
+}
+
+}  // namespace
+
+TEST(Phase2PassesTest, StubOpenSitesForPreviewHandlesBundlesPhisUnexploredClobberAndDisambiguation) {
+  // 1. Open jump_indirect with operand bundles + !karyo.va + multi-edge successor PHI + trailing non-void insts,
+  //    plus unexplored site, plus clobber_reg, plus unreachable 1-input self-loop PHI, plus duplicate (sid, va)
+  //    in a void function + global variable collision.
+  const std::string ir_text = R"(
+@__karyo_open_site_9_1000 = global i64 0
+
+declare void @karyo.jump_indirect(i64, i64, i64)
+declare void @karyo.intrinsic.unexplored(i64) #0
+declare i64 @karyo.intrinsic.clobber_reg.i64(i32, i64)
+declare void @llvm.trap()
+
+define i64 @open_fn(i1 %cond, i64 %tgt, i64 %other) {
+entry:
+  %clob = call i64 @karyo.intrinsic.clobber_reg.i64(i32 0, i64 1)
+  %t0 = add i64 %tgt, %clob
+  br i1 %cond, label %open_bb, label %unexp_bb
+
+open_bb:
+  call void @karyo.jump_indirect(i64 %t0, i64 5368713232, i64 7) [ "karyo.rsp"(i64 4096), "karyo.regs"(i64 %t0) ], !karyo.va !0
+  %dead_val = add i64 %t0, 99
+  switch i64 %other, label %merge [
+    i64 0, label %merge
+    i64 1, label %after_dead
+  ]
+
+unexp_bb:
+  call void @karyo.intrinsic.unexplored(i64 5368713264), !karyo.va !1
+  call void @llvm.trap()
+  unreachable
+
+after_dead:
+  %use_dead = add i64 %dead_val, 1
+  ret i64 %use_dead
+
+merge:
+  %p = phi i64 [ %dead_val, %open_bb ], [ %dead_val, %open_bb ]
+  ret i64 %p
+
+dead_self_loop:
+  %sp = phi i64 [ %snext, %dead_self_loop ]
+  call void @karyo.jump_indirect(i64 %sp, i64 4096, i64 9)
+  call void @karyo.intrinsic.unexplored(i64 4100)
+  %snext = add i64 %sp, 1
+  br label %dead_self_loop
+}
+
+define void @void_fn(i64 %x, i32 %y) {
+entry:
+  br i1 true, label %s1, label %s2
+
+s1:
+  call void @karyo.jump_indirect(i64 %x, i64 5368713232, i64 7)
+  unreachable
+
+s2:
+  call void @karyo.jump_indirect(i64 %x, i64 %x)
+  unreachable
+}
+
+attributes #0 = { noreturn nounwind }
+!0 = !{i64 5368713232}
+!1 = !{i64 5368713264}
+)";
+
+  // 1a. `zero_clobber_regs = false`: stubs open sites & unexplored, preserves clobber_reg, tags !karyo.preview_stubbed.
+  {
+    auto mod = karyo::LiftedModule::from_ir(ir_text, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+
+    bool cfg_changed = false;
+    uint32_t stubbed =
+        karyo::passes::stub_open_sites_for_preview(mod->module(), /*zero_clobber_regs=*/false, &cfg_changed);
+    EXPECT_EQ(stubbed, 5u);
+    EXPECT_TRUE(cfg_changed);
+    ASSERT_TRUE(mod->verify(&err)) << err;
+
+    const std::string out = mod->to_ir_string();
+    EXPECT_EQ(out.find("karyo.jump_indirect"), std::string::npos) << out;
+    EXPECT_EQ(out.find("karyo.intrinsic.unexplored"), std::string::npos) << out;
+    EXPECT_NE(out.find("karyo.intrinsic.clobber_reg.i64"), std::string::npos) << out;
+    EXPECT_NE(out.find("declare dso_local i64 @__karyo_open_site_7_140001010(i64)"), std::string::npos) << out;
+    EXPECT_NE(out.find("declare dso_local void @__karyo_open_site_7_140001010_2(i64)"), std::string::npos) << out;
+    EXPECT_NE(out.find("declare dso_local i64 @__karyo_open_site_9_1000_2(i64)"), std::string::npos) << out;
+    EXPECT_NE(out.find("declare dso_local void @__karyo_open_site_0_dyn(i64)"), std::string::npos) << out;
+    EXPECT_NE(out.find("declare dso_local i64 @__karyo_unexplored_0()"), std::string::npos) << out;
+    EXPECT_NE(out.find("!karyo.preview_stubbed"), std::string::npos) << out;
+    EXPECT_EQ(out.find("karyo.rsp"), std::string::npos) << out;
+
+    // Verify `!karyo.va` was preserved onto stub calls in `open_bb` and `unexp_bb`.
+    const llvm::Function* open_fn = mod->module().getFunction("open_fn");
+    ASSERT_NE(open_fn, nullptr);
+    bool saw_open_va = false;
+    bool saw_unexp_va = false;
+    for (const llvm::BasicBlock& BB : *open_fn) {
+      for (const llvm::Instruction& I : BB) {
+        auto* ci = llvm::dyn_cast<llvm::CallInst>(&I);
+        if (!ci || !ci->getCalledFunction()) continue;
+        if (ci->getCalledFunction()->getName() == "__karyo_open_site_7_140001010") {
+          saw_open_va = (ci->getMetadata(karyo::intrinsics::kMdVa) != nullptr);
+        } else if (ci->getCalledFunction()->getName() == "__karyo_unexplored_0") {
+          saw_unexp_va = (ci->getMetadata(karyo::intrinsics::kMdVa) != nullptr);
+        }
+      }
+    }
+    EXPECT_TRUE(saw_open_va);
+    EXPECT_TRUE(saw_unexp_va);
+
+    // Production COFF MUST refuse preview-stubbed IR!
+    EXPECT_THROW((void)mod->emit_coff_object(false), std::runtime_error);
+    // Preview COFF MUST succeed (also zeroing surviving clobber_reg on the clone without mutating `mod`)!
+    auto preview_obj = mod->emit_coff_object(/*allow_preview=*/true);
+    uint16_t machine = 0;
+    auto syms = extract_coff_undef_symbols(preview_obj, &machine);
+    EXPECT_EQ(machine, 0x8664u);
+    EXPECT_NE(std::find(syms.begin(), syms.end(), "__karyo_open_site_7_140001010"), syms.end());
+    EXPECT_NE(std::find(syms.begin(), syms.end(), "__karyo_open_site_7_140001010_2"), syms.end());
+    EXPECT_NE(std::find(syms.begin(), syms.end(), "__karyo_unexplored_0"), syms.end());
+    EXPECT_NE(mod->to_ir_string().find("karyo.intrinsic.clobber_reg.i64"), std::string::npos);
+  }
+
+  // 1b. `zero_clobber_regs = true` via NewPM pipeline syntax (`stub_open_sites_for_preview<zero_clobber_regs=1>`).
+  {
+    auto mod = karyo::LiftedModule::from_ir(ir_text, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    mod->run_passes("stub_open_sites_for_preview<zero_clobber_regs=1>");
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    const std::string out = mod->to_ir_string();
+    EXPECT_EQ(out.find("karyo.intrinsic.clobber_reg"), std::string::npos) << out;
+    EXPECT_NE(out.find("!karyo.preview_stubbed"), std::string::npos) << out;
+    EXPECT_THROW((void)mod->emit_coff_object(false), std::runtime_error);
+  }
+
+  // 1c. Invalid pipeline parameters must be rejected cleanly.
+  {
+    auto mod = karyo::LiftedModule::from_ir("define i64 @f() { ret i64 0 }", karyo::Arch::X86_64, 0x140001000ULL);
+    EXPECT_THROW(mod->run_passes("stub_open_sites_for_preview<zero_clobber_regs=2>"), std::runtime_error);
+    EXPECT_THROW(mod->run_passes("stub_open_sites_for_preview<unknown=1>"), std::runtime_error);
+  }
+
+  // 1d. PreservedAnalyses: 0 changes -> all; clobber-only zeroing -> CFGAnalyses preserved; open-site -> none.
+  {
+    auto clean = karyo::LiftedModule::from_ir("define i64 @f(i64 %x) { ret i64 %x }", karyo::Arch::X86_64);
+    llvm::ModuleAnalysisManager mam;
+    karyo::StubOpenSitesForPreviewPass p0{{}, false};
+    auto pa0 = p0.run(clean->module(), mam);
+    EXPECT_TRUE(pa0.areAllPreserved());
+    EXPECT_EQ(clean->module().getNamedMetadata(karyo::intrinsics::kMdPreviewStubbed), nullptr);
+
+    const std::string clob_only = R"(
+declare i64 @karyo.intrinsic.clobber_reg.i64(i32, i64)
+define i64 @f() {
+  %v = call i64 @karyo.intrinsic.clobber_reg.i64(i32 0, i64 1)
+  ret i64 %v
+}
+)";
+    auto mod_clob = karyo::LiftedModule::from_ir(clob_only, karyo::Arch::X86_64);
+    karyo::StubOpenSitesForPreviewPass p1{{}, true};
+    auto pa1 = p1.run(mod_clob->module(), mam);
+    EXPECT_FALSE(pa1.areAllPreserved());
+    EXPECT_TRUE(pa1.getChecker<llvm::DominatorTreeAnalysis>().preservedSet<llvm::CFGAnalyses>());
+    EXPECT_NE(mod_clob->module().getNamedMetadata(karyo::intrinsics::kMdPreviewStubbed), nullptr);
+    EXPECT_THROW((void)mod_clob->emit_coff_object(false), std::runtime_error);
+
+    const std::string ji_only = R"(
+declare void @karyo.jump_indirect(i64, i64, i64)
+define i64 @f(i64 %x) {
+  call void @karyo.jump_indirect(i64 %x, i64 4096, i64 1)
+  unreachable
+}
+)";
+    auto mod_ji = karyo::LiftedModule::from_ir(ji_only, karyo::Arch::X86_64);
+    auto pa2 = p0.run(mod_ji->module(), mam);
+    EXPECT_FALSE(pa2.areAllPreserved());
+    EXPECT_FALSE(pa2.getChecker<llvm::DominatorTreeAnalysis>().preservedSet<llvm::CFGAnalyses>());
+  }
+}
+
+TEST(Phase2PatcherTest, PreviewCoffSafetyGuardsX64X86AndLinkTaintPropagation) {
+  // 1. Non-mutating preview COFF on both x86-64 and x86-32.
+  {
+    const std::string ir64 = R"(
+declare void @karyo.jump_indirect(i64, i64, i64)
+declare i64 @karyo.intrinsic.clobber_reg.i64(i32, i64)
+define i64 @sub_140001000(i64 %x) {
+entry:
+  %c = call i64 @karyo.intrinsic.clobber_reg.i64(i32 0, i64 1)
+  %t = add i64 %x, %c
+  call void @karyo.jump_indirect(i64 %t, i64 5368713232, i64 3) [ "karyo.rsp"(i64 4096) ]
+  unreachable
+}
+)";
+    auto mod64 = karyo::LiftedModule::from_ir(ir64, karyo::Arch::X86_64, 0x140001000ULL);
+    const std::string before64 = mod64->to_ir_string();
+    EXPECT_THROW((void)mod64->emit_coff_object(false), std::runtime_error);
+    auto obj64 = mod64->emit_coff_object(/*allow_preview=*/true);
+    EXPECT_EQ(mod64->to_ir_string(), before64);
+    EXPECT_EQ(mod64->module().getNamedMetadata(karyo::intrinsics::kMdPreviewStubbed), nullptr);
+    uint16_t m64 = 0;
+    auto syms64 = extract_coff_undef_symbols(obj64, &m64);
+    EXPECT_EQ(m64, 0x8664u);
+    EXPECT_NE(std::find(syms64.begin(), syms64.end(), "__karyo_open_site_3_140001010"), syms64.end());
+
+    const std::string ir32 = R"(
+declare void @karyo.jump_indirect(i32, i32, i64)
+declare i32 @karyo.intrinsic.clobber_reg.i32(i32, i64)
+define i32 @sub_401000(i32 %x) {
+entry:
+  %c = call i32 @karyo.intrinsic.clobber_reg.i32(i32 0, i64 1)
+  %t = add i32 %x, %c
+  call void @karyo.jump_indirect(i32 %t, i32 4198432, i64 5)
+  unreachable
+}
+)";
+    auto mod32 = karyo::LiftedModule::from_ir(ir32, karyo::Arch::X86, 0x00401000ULL);
+    const std::string before32 = mod32->to_ir_string();
+    EXPECT_THROW((void)mod32->emit_coff_object(false), std::runtime_error);
+    auto obj32 = mod32->emit_coff_object(/*allow_preview=*/true);
+    EXPECT_EQ(mod32->to_ir_string(), before32);
+    uint16_t m32 = 0;
+    auto syms32 = extract_coff_undef_symbols(obj32, &m32);
+    EXPECT_EQ(m32, 0x014Cu);
+    EXPECT_NE(std::find(syms32.begin(), syms32.end(), "___karyo_open_site_5_401020"), syms32.end());
+  }
+
+  // 2. Preview mode MUST still reject EntryReg, X86SysInsn, X86Userop, and unknown karyo.intrinsic.*.
+  {
+    const std::vector<std::string> forbidden_cases = {
+        R"(
+declare i64 @karyo.intrinsic.entry_reg(i32)
+define i64 @f() {
+  %r = call i64 @karyo.intrinsic.entry_reg(i32 0)
+  ret i64 %r
+}
+)",
+        R"(
+declare i64 @karyo.x86.sys_insn(i64)
+define i64 @f() {
+  %r = call i64 @karyo.x86.sys_insn(i64 4096)
+  ret i64 %r
+}
+)",
+        R"(
+declare i64 @karyo.x86.userop.wrmsr(i64)
+define i64 @f(i64 %x) {
+  %r = call i64 @karyo.x86.userop.wrmsr(i64 %x)
+  ret i64 %r
+}
+)",
+        R"(
+declare i64 @karyo.intrinsic.mystery(i64)
+define i64 @f(i64 %x) {
+  %r = call i64 @karyo.intrinsic.mystery(i64 %x)
+  ret i64 %r
+}
+)",
+    };
+    for (const auto& ir : forbidden_cases) {
+      auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+      ASSERT_NE(mod, nullptr);
+      EXPECT_THROW((void)mod->emit_coff_object(/*allow_preview=*/true), std::runtime_error) << ir;
+    }
+  }
+
+  // 3. Linking a preview-stubbed module into a clean module MUST propagate `!karyo.preview_stubbed`.
+  {
+    auto clean = karyo::LiftedModule::from_ir(R"(
+declare i64 @callee(i64)
+define i64 @caller(i64 %x) {
+  %r = call i64 @callee(i64 %x)
+  ret i64 %r
+}
+)",
+                                              karyo::Arch::X86_64, 0x140001000ULL);
+    auto preview = karyo::LiftedModule::from_ir(R"(
+declare void @karyo.jump_indirect(i64, i64, i64)
+define i64 @callee(i64 %x) {
+  call void @karyo.jump_indirect(i64 %x, i64 5368713232, i64 11)
+  unreachable
+}
+)",
+                                                karyo::Arch::X86_64, 0x140002000ULL);
+    EXPECT_EQ(preview->stub_open_sites_for_preview(), 1u);
+    ASSERT_NE(preview->module().getNamedMetadata(karyo::intrinsics::kMdPreviewStubbed), nullptr);
+    ASSERT_EQ(clean->module().getNamedMetadata(karyo::intrinsics::kMdPreviewStubbed), nullptr);
+
+    clean->link(*preview, /*internalize=*/true, /*always_inline=*/false);
+    EXPECT_NE(clean->module().getNamedMetadata(karyo::intrinsics::kMdPreviewStubbed), nullptr);
+    EXPECT_THROW((void)clean->emit_coff_object(false), std::runtime_error);
+    auto obj = clean->emit_coff_object(/*allow_preview=*/true);
+    EXPECT_FALSE(obj.empty());
+  }
+
+  // 4. `Project::patch_binary` MUST refuse preview-stubbed IR stored in workspace!
+  {
+    auto pe_bytes = build_pe64_for_patch({0x48, 0x89, 0xC8, 0xC3});
+    auto tmp_dir = std::filesystem::temp_directory_path() / "karyo_preview_patch_guard";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    auto pe_path = tmp_dir / "base.exe";
+    auto ws_dir = tmp_dir / "ws";
+    auto out_pe = tmp_dir / "patched.exe";
+    {
+      std::ofstream ofs(pe_path, std::ios::binary);
+      ofs.write(reinterpret_cast<const char*>(pe_bytes.data()), static_cast<std::streamsize>(pe_bytes.size()));
+    }
+    auto proj = karyo::Project::create(pe_path.string(), ws_dir.string(), false);
+    auto mod = karyo::LiftedModule::from_ir(R"(
+declare void @karyo.jump_indirect(i64, i64, i64)
+define i64 @sub_140001000(i64 %x) {
+  call void @karyo.jump_indirect(i64 %x, i64 5368713232, i64 1)
+  unreachable
+}
+)",
+                                            karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_EQ(mod->stub_open_sites_for_preview(), 1u);
+    proj->workspace().save_function_ir(0x140001000ULL, mod->to_bitcode(), mod->metrics());
+    EXPECT_THROW((void)proj->patch_binary(out_pe.string(), {0x140001000ULL}), std::runtime_error);
+    EXPECT_FALSE(std::filesystem::exists(out_pe));
+
+    // `Project::verify_by_emulation` MUST also refuse preview-stubbed IR (both direct candidate and workspace-saved).
+    EXPECT_THROW((void)proj->verify_by_emulation(0x140001000ULL, {}, mod.get()), std::runtime_error);
+    EXPECT_THROW((void)proj->verify_by_emulation(0x140001000ULL, {}), std::runtime_error);
+
+    // `PEPatcher::patch_pe_bytes` MUST refuse raw preview COFF bytes even when `extra_symbols` supplies the stub.
+    auto preview_coff = mod->emit_coff_object(/*allow_preview=*/true);
+    karyo::FunctionPatchSpec pspec;
+    pspec.original_va = 0x140001000ULL;
+    pspec.symbol_name = "sub_140001000";
+    pspec.coff_object = preview_coff;
+    EXPECT_THROW((void)karyo::PEPatcher::patch_pe_bytes(pe_bytes, {pspec}, out_pe.string(),
+                                                        {{"__karyo_open_site_1_140001010", 0x140001000ULL}}),
+                 std::runtime_error);
+    EXPECT_FALSE(std::filesystem::exists(out_pe));
+    std::filesystem::remove_all(tmp_dir);
+  }
+
+  // 5. Adversarial LLVM IR soundness regressions:
+  //    (a) def-after-use target and self-referential non-void jump_indirect in unreachable blocks (no UAF/crash),
+  //    (b) LabelTy target fails closed cleanly without invalid FunctionType,
+  //    (c) pre-existing incompatible attributes/linkage (`inalloca`, `preallocated`, `inreg`, `extern_weak`)
+  //    disambiguate, (d) ConstantExpr-wrapped and GlobalAlias-wrapped forbidden intrinsics are rejected in both modes,
+  //    (e) metadata-stripped preview stub symbols are still rejected in production COFF, and `from_ir_like` preserves
+  //        `!karyo.preview_stubbed` taint.
+  {
+    std::string err;
+    // (a) Unreachable def-after-use + self-referential non-void jump_indirect
+    auto mod_uaf1 = karyo::LiftedModule::from_ir(R"(
+declare void @karyo.jump_indirect(i64, i64, i64)
+define i64 @f(i64 %a) {
+entry:
+  ret i64 %a
+dead:
+  call void @karyo.jump_indirect(i64 %after_ci, i64 4096, i64 1)
+  %after_ci = add i64 %a, 1
+  unreachable
+}
+)",
+                                                 karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_uaf1, nullptr);
+    EXPECT_EQ(mod_uaf1->stub_open_sites_for_preview(), 1u);
+    EXPECT_TRUE(mod_uaf1->verify(&err)) << err;
+    EXPECT_FALSE(mod_uaf1->emit_coff_object(/*allow_preview=*/true).empty());
+
+    auto mod_uaf2 = karyo::LiftedModule::from_ir(R"(
+declare i64 @karyo.jump_indirect(i64, i64, i64)
+define i64 @f(i64 %a) {
+entry:
+  ret i64 %a
+dead:
+  %x = call i64 @karyo.jump_indirect(i64 %x, i64 4096, i64 1)
+  unreachable
+}
+)",
+                                                 karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_uaf2, nullptr);
+    EXPECT_EQ(mod_uaf2->stub_open_sites_for_preview(), 1u);
+    EXPECT_TRUE(mod_uaf2->verify(&err)) << err;
+    EXPECT_FALSE(mod_uaf2->emit_coff_object(/*allow_preview=*/true).empty());
+
+    // (b) LabelTy target must not emit invalid FunctionType and must fail closed in preview COFF.
+    auto mod_lbl = karyo::LiftedModule::from_ir(R"(
+declare void @karyo.jump_indirect(...)
+define i64 @f() {
+entry:
+  call void (...) @karyo.jump_indirect(label %entry)
+  unreachable
+}
+)",
+                                                karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_lbl, nullptr);
+    EXPECT_EQ(mod_lbl->stub_open_sites_for_preview(), 0u);
+    EXPECT_TRUE(mod_lbl->verify(&err)) << err;
+    EXPECT_THROW((void)mod_lbl->emit_coff_object(/*allow_preview=*/true), std::runtime_error);
+
+    // (c) Existing declarations with incompatible ABI attributes or linkage must disambiguate to `_2`.
+    auto mod_attrs = karyo::LiftedModule::from_ir(R"(
+declare void @__karyo_open_site_1_1000(ptr inalloca(i64))
+declare void @__karyo_open_site_2_1000(ptr preallocated(i64))
+declare extern_weak i64 @__karyo_open_site_3_1000(i64)
+declare i32 @__karyo_open_site_4_1000(i32 inreg)
+declare void @karyo.jump_indirect(ptr, i64, i64)
+
+define void @f_ptr(ptr %p, i1 %c) {
+entry:
+  br i1 %c, label %b1, label %b2
+b1:
+  call void @karyo.jump_indirect(ptr %p, i64 4096, i64 1)
+  unreachable
+b2:
+  call void @karyo.jump_indirect(ptr %p, i64 4096, i64 2)
+  unreachable
+}
+
+define i64 @f_weak(i64 %x) {
+entry:
+  call void @karyo.jump_indirect(i64 %x, i64 4096, i64 3)
+  unreachable
+}
+
+define i32 @f_inreg(i32 %x) {
+entry:
+  call void @karyo.jump_indirect(i32 %x, i64 4096, i64 4)
+  unreachable
+}
+)",
+                                                  karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_attrs, nullptr);
+    EXPECT_EQ(mod_attrs->stub_open_sites_for_preview(), 4u);
+    EXPECT_TRUE(mod_attrs->verify(&err)) << err;
+    const std::string attrs_ir = mod_attrs->to_ir_string();
+    EXPECT_NE(attrs_ir.find("declare dso_local void @__karyo_open_site_1_1000_2(ptr)"), std::string::npos) << attrs_ir;
+    EXPECT_NE(attrs_ir.find("declare dso_local void @__karyo_open_site_2_1000_2(ptr)"), std::string::npos) << attrs_ir;
+    EXPECT_NE(attrs_ir.find("declare dso_local i64 @__karyo_open_site_3_1000_2(i64)"), std::string::npos) << attrs_ir;
+    EXPECT_NE(attrs_ir.find("declare dso_local i32 @__karyo_open_site_4_1000_2(i32)"), std::string::npos) << attrs_ir;
+    EXPECT_NE(attrs_ir.find("declare extern_weak i64 @__karyo_open_site_3_1000(i64)"), std::string::npos) << attrs_ir;
+    EXPECT_FALSE(mod_attrs->emit_coff_object(/*allow_preview=*/true).empty());
+
+    // (d) ConstantExpr and GlobalAlias wrapped forbidden intrinsics fail closed in both modes.
+    auto mod_ce = karyo::LiftedModule::from_ir(R"(
+declare i64 @karyo.intrinsic.entry_reg(i32)
+define i64 @f() {
+  %r = call addrspace(1) i64 addrspacecast (ptr @karyo.intrinsic.entry_reg to ptr addrspace(1))(i32 0)
+  ret i64 %r
+}
+)",
+                                               karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_ce, nullptr);
+    EXPECT_THROW((void)mod_ce->emit_coff_object(false), std::runtime_error);
+    EXPECT_THROW((void)mod_ce->emit_coff_object(true), std::runtime_error);
+
+    auto mod_alias = karyo::LiftedModule::from_ir(R"(
+declare i64 @karyo.intrinsic.entry_reg(i32)
+@a = alias i64 (i32), ptr @karyo.intrinsic.entry_reg
+define i64 @f() {
+  %r = call i64 @a(i32 0)
+  ret i64 %r
+}
+)",
+                                                  karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_alias, nullptr);
+    EXPECT_THROW((void)mod_alias->emit_coff_object(false), std::runtime_error);
+    EXPECT_THROW((void)mod_alias->emit_coff_object(true), std::runtime_error);
+
+    // (e) Metadata-stripped preview stub symbols rejected in production COFF; `from_ir_like` preserves taint.
+    auto mod_stripped = karyo::LiftedModule::from_ir(R"(
+declare dso_local i64 @__karyo_open_site_1_1000(i64)
+define i64 @f(i64 %x) {
+  %r = call i64 @__karyo_open_site_1_1000(i64 %x)
+  ret i64 %r
+}
+)",
+                                                     karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_stripped, nullptr);
+    EXPECT_THROW((void)mod_stripped->emit_coff_object(false), std::runtime_error);
+    EXPECT_FALSE(mod_stripped->emit_coff_object(true).empty());
+
+    auto mod_like = karyo::LiftedModule::from_ir_like(*mod_uaf1, "define i64 @f(i64 %a) { ret i64 %a }");
+    ASSERT_NE(mod_like, nullptr);
+    EXPECT_NE(mod_like->module().getNamedMetadata(karyo::intrinsics::kMdPreviewStubbed), nullptr);
+    EXPECT_THROW((void)mod_like->emit_coff_object(false), std::runtime_error);
   }
 }
