@@ -11028,15 +11028,15 @@ merge:
     auto opt = karyo::LiftedModule::from_ir(ir_slice, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(orig, nullptr);
     ASSERT_NE(opt, nullptr);
-    EXPECT_GE(karyo::passes::scalarize_allocas(opt->module(), 128), 2u);
+    EXPECT_GE(karyo::passes::scalarize_allocas(opt->module(), 128), 3u);
     opt->run_passes("function(mem2reg,instcombine,dce)");
     std::string err;
     ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
     const std::string out = opt->to_ir_string();
-    // Clean slices [64, 72) and [80, 88) must be promoted completely to SSA, while blocked [16, 24) remains on %stk.
+    // Clean slices [64, 72) and [80, 88), plus lowered 2-arm select-ptr slice [16, 24), all promote to SSA.
     EXPECT_EQ(out.find("i64 64"), std::string::npos) << out;
     EXPECT_EQ(out.find("i64 80"), std::string::npos) << out;
-    EXPECT_NE(out.find("load i64, ptr %p16"), std::string::npos) << out;
+    EXPECT_EQ(out.find("load i64, ptr %p16"), std::string::npos) << out;
     verify_smt(*orig, *opt);
 
     // Clobber range `[32, 48)` must block `[32, 48)` while allowing disjoint `[64, 72)` to promote.
@@ -12482,8 +12482,9 @@ entry:
     EXPECT_NE(lm->to_ir_string().find("alloca i32"), std::string::npos) << lm->to_ir_string();
   }
 
-  // 1b. Negative: `scalarize_allocas` MUST refuse to split when a dynamic GEP has negative
-  //     (`raw_smin < 0`) or past-end (`hi_excl > alloc_bytes`) offsets.
+  // 1b. Non-sign-wrapped downward dynamic GEP (`[-16, 51)`) clamps to `[0, 51)` so disjoint `[128, 132)`
+  //     soundly splits while `%pdyn` stays on `%buf`; sign-wrapping and past-end (`hi_excl > alloc_bytes`)
+  //     dynamic GEPs MUST still fail closed and refuse splitting.
   {
     const std::string ir_scal_neg = R"(
 define i32 @dyn_gep_scalarize_oob_neg(i64 %raw, i32 %v) {
@@ -12500,6 +12501,31 @@ entry:
 }
 )";
     auto lm = karyo::LiftedModule::from_ir(ir_scal_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm->module(), 128), 1u) << lm->to_ir_string();
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm->module(), 128), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("alloca i32"), std::string::npos) << out;
+    EXPECT_NE(out.find("store i32 7, ptr %pdyn"), std::string::npos) << out;
+  }
+
+  {
+    const std::string ir_scal_wrap = R"(
+define i32 @dyn_gep_scalarize_sign_wrap(i64 %raw, i32 %v) {
+entry:
+  %buf = alloca [256 x i8], align 16
+  %p128 = getelementptr i8, ptr %buf, i64 128
+  store i32 %v, ptr %p128
+  %m = and i64 %raw, 4611686018427387903
+  %idx = add i64 %m, 4611686018427387904
+  %pdyn = getelementptr i8, ptr %buf, i64 %idx
+  store i32 7, ptr %pdyn
+  %l128 = load i32, ptr %p128
+  ret i32 %l128
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_scal_wrap, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(lm, nullptr);
     EXPECT_EQ(karyo::passes::scalarize_allocas(lm->module(), 128), 0u) << lm->to_ir_string();
     ASSERT_TRUE(lm->verify(&err)) << err;
@@ -14188,17 +14214,20 @@ entry:
     ASSERT_NE(lm_def, nullptr);
     EXPECT_EQ(karyo::passes::scalarize_allocas(lm_def->module(), 128, false), 0u);
 
-    // Opt-in mode via pipeline string splits [0x200, 0x208) and [0x210, 0x218).
+    // Opt-in mode lowers 2-arm select-ptr store [0x100]/[0x108] (+1) and splits [0x100, 0x108),
+    // [0x108, 0x110), [0x200, 0x208), and [0x210, 0x218) (+4 = 5 total), while leaving dynamic
+    // range [0x120, 0x140) blocked on %karyo_cstack.
     auto lm_opt = karyo::LiftedModule::from_ir(ir_optin, karyo::Arch::X86, 0x00401000ULL);
     ASSERT_NE(lm_opt, nullptr);
-    EXPECT_EQ(karyo::passes::scalarize_allocas(lm_opt->module(), 128, true), 2u) << lm_opt->to_ir_string();
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm_opt->module(), 128, true), 5u) << lm_opt->to_ir_string();
     EXPECT_EQ(karyo::passes::scalarize_allocas(lm_opt->module(), 128, true), 0u) << lm_opt->to_ir_string();
     lm_opt->run_passes("function(sroa,dse,instcombine,dce)");
     ASSERT_TRUE(lm_opt->verify(&err)) << err << "\n" << lm_opt->to_ir_string();
     const std::string out = lm_opt->to_ir_string();
     EXPECT_NE(out.find("ptrtoint ptr %karyo_cstack to i32"), std::string::npos) << out;
     EXPECT_NE(out.find("call void @ext(i32 %base)"), std::string::npos) << out;
-    EXPECT_NE(out.find("load i64, ptr %p100"), std::string::npos) << out;
+    EXPECT_NE(out.find("store i64 22, ptr %pdyn"), std::string::npos) << out;
+    EXPECT_EQ(out.find("load i64, ptr %p100"), std::string::npos) << out;
     EXPECT_EQ(out.find("i32 512"), std::string::npos) << out;
     EXPECT_EQ(out.find("i32 528"), std::string::npos) << out;
 

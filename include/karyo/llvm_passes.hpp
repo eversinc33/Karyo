@@ -161,8 +161,9 @@ uint32_t split_overlapping_allocas(llvm::Module& mod);
 /// byte-granular accesses into per-byte `i8` allocas.
 uint32_t scalarize_small_byte_allocas(llvm::Module& mod, uint64_t max_bytes = 128);
 
-/// Runs `split_overlapping_allocas`, `split_non_aliasing_alloca_slices` (with optional opt-in
-/// `assume_isolated_slots`), and `scalarize_small_byte_allocas`.
+/// Runs `split_overlapping_allocas`, 2-arm constant-offset `select ptr` access lowering,
+/// `split_non_aliasing_alloca_slices` (with optional opt-in `assume_isolated_slots`), and
+/// `scalarize_small_byte_allocas`.
 uint32_t scalarize_allocas(llvm::Module& mod, uint64_t max_bytes = 128, bool assume_isolated_slots = false);
 
 /// Erases `@karyo.intrinsic.clobber_range` barriers on non-escaping static allocas when no
