@@ -90,24 +90,38 @@ struct LinearForm {
   std::vector<std::pair<llvm::Value*, llvm::APInt>> terms;
   llvm::APInt const_term;
   bool had_duplicate_var = false;
+  unsigned nonzero_const_count = 0;
 };
 
 LinearForm collect_linear(llvm::Value* root, unsigned bw, bool allow_multi_use_root,
                           bool allow_multi_use_addsub = false, const llvm::Instruction* ctx_inst = nullptr,
-                          const llvm::DominatorTree* dt = nullptr) {
+                          const llvm::DominatorTree* dt = nullptr, int max_depth = 8,
+                          bool* out_saw_poison_flag = nullptr, bool* out_dropped_non_noundef = nullptr) {
   LinearForm lf;
   lf.const_term = llvm::APInt::getZero(bw);
+  if (out_saw_poison_flag) *out_saw_poison_flag = false;
+  if (out_dropped_non_noundef) *out_dropped_non_noundef = false;
   std::vector<std::pair<llvm::Value*, llvm::APInt>> raw;
 
-  std::function<void(llvm::Value*, llvm::APInt, int, std::vector<std::pair<llvm::Value*, llvm::APInt>>&, llvm::APInt&)>
+  std::function<void(llvm::Value*, llvm::APInt, int, std::vector<std::pair<llvm::Value*, llvm::APInt>>&, llvm::APInt&,
+                     unsigned&)>
       walk = [&](llvm::Value* v, llvm::APInt coeff, int depth,
-                 std::vector<std::pair<llvm::Value*, llvm::APInt>>& dst_raw, llvm::APInt& dst_const) {
-        if (coeff.isZero()) return;
-        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
-          dst_const += coeff * ci->getValue();
+                 std::vector<std::pair<llvm::Value*, llvm::APInt>>& dst_raw, llvm::APInt& dst_const,
+                 unsigned& dst_nz_consts) {
+        if (coeff.isZero()) {
+          if (out_dropped_non_noundef && !llvm::isa<llvm::ConstantInt>(v) &&
+              (!ctx_inst || !dt || !llvm::isGuaranteedNotToBeUndefOrPoison(v, /*AC=*/nullptr, ctx_inst, dt))) {
+            *out_dropped_non_noundef = true;
+          }
           return;
         }
-        if (depth < 8 && dst_raw.size() < 24) {
+        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+          llvm::APInt scaled = coeff * ci->getValue();
+          if (!scaled.isZero()) ++dst_nz_consts;
+          dst_const += scaled;
+          return;
+        }
+        if (depth < max_depth && dst_raw.size() < 24) {
           if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
             const bool is_disjoint_or =
                 bo->getOpcode() == llvm::Instruction::Or && llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint();
@@ -128,28 +142,33 @@ LinearForm collect_linear(llvm::Value* root, unsigned bw, bool allow_multi_use_r
               }
             }
             if (is_add_sub || is_mul_const) {
-              const bool single_or_root =
-                  (depth == 0 && allow_multi_use_root) || bo->hasOneUse() || (is_mul_const && !allow_multi_use_addsub);
+              const bool single_or_root = (depth == 0 && allow_multi_use_root) || bo->hasOneUse();
               auto expand_into = [&](std::vector<std::pair<llvm::Value*, llvm::APInt>>& target_raw,
-                                     llvm::APInt& target_const) {
+                                     llvm::APInt& target_const, unsigned& target_nz_consts) {
+                if (out_saw_poison_flag && ir::extract_binop_flags(bo) != ir::kEvalNone) {
+                  *out_saw_poison_flag = true;
+                }
                 if (is_mul_const) {
-                  walk(mul_dyn, coeff * mul_c, depth + 1, target_raw, target_const);
+                  walk(mul_dyn, coeff * mul_c, depth + 1, target_raw, target_const, target_nz_consts);
                 } else if (bo->getOpcode() == llvm::Instruction::Add || is_disjoint_or) {
-                  walk(bo->getOperand(0), coeff, depth + 1, target_raw, target_const);
-                  walk(bo->getOperand(1), coeff, depth + 1, target_raw, target_const);
+                  walk(bo->getOperand(0), coeff, depth + 1, target_raw, target_const, target_nz_consts);
+                  walk(bo->getOperand(1), coeff, depth + 1, target_raw, target_const, target_nz_consts);
                 } else {
-                  walk(bo->getOperand(0), coeff, depth + 1, target_raw, target_const);
-                  walk(bo->getOperand(1), -coeff, depth + 1, target_raw, target_const);
+                  walk(bo->getOperand(0), coeff, depth + 1, target_raw, target_const, target_nz_consts);
+                  walk(bo->getOperand(1), -coeff, depth + 1, target_raw, target_const, target_nz_consts);
                 }
               };
               if (single_or_root) {
-                expand_into(dst_raw, dst_const);
+                expand_into(dst_raw, dst_const, dst_nz_consts);
                 return;
               }
-              if (allow_multi_use_addsub && depth < 6 && ctx_inst && dt) {
+              if ((allow_multi_use_addsub || is_mul_const) && depth < std::min(max_depth, 6) && ctx_inst && dt) {
                 std::vector<std::pair<llvm::Value*, llvm::APInt>> probe_raw;
                 llvm::APInt probe_const = llvm::APInt::getZero(bw);
-                expand_into(probe_raw, probe_const);
+                unsigned probe_nz_consts = 0;
+                bool prev_pf = out_saw_poison_flag ? *out_saw_poison_flag : false;
+                bool prev_drop = out_dropped_non_noundef ? *out_dropped_non_noundef : false;
+                expand_into(probe_raw, probe_const, probe_nz_consts);
                 bool safe_leaves = true;
                 for (const auto& [pv, pc] : probe_raw) {
                   if (!pc.isZero() && !llvm::isGuaranteedNotToBeUndefOrPoison(pv, /*AC=*/nullptr, ctx_inst, dt)) {
@@ -159,17 +178,20 @@ LinearForm collect_linear(llvm::Value* root, unsigned bw, bool allow_multi_use_r
                 }
                 if (safe_leaves && dst_raw.size() + probe_raw.size() <= 24) {
                   dst_const += probe_const;
+                  dst_nz_consts += probe_nz_consts;
                   for (auto& p : probe_raw)
                     dst_raw.push_back(std::move(p));
                   return;
                 }
+                if (out_saw_poison_flag) *out_saw_poison_flag = prev_pf;
+                if (out_dropped_non_noundef) *out_dropped_non_noundef = prev_drop;
               }
             }
           }
         }
         dst_raw.emplace_back(v, coeff);
       };
-  walk(root, llvm::APInt(bw, 1), 0, raw, lf.const_term);
+  walk(root, llvm::APInt(bw, 1), 0, raw, lf.const_term, lf.nonzero_const_count);
 
   for (auto& [val, coeff] : raw) {
     bool found = false;
@@ -1229,29 +1251,176 @@ llvm::Value* try_simplify_bool_lerp(llvm::Instruction* I, unsigned bw, llvm::Typ
   return try_lerp(op1, op0, true);
 }
 
+// Cancels same-block PHI pairs `(PA, PB)` in linear form `lf` when `cA * PA + cB * PB` reduces
+// to the same constant `K` on every reachable incoming edge (unconditionally, or inductively on
+// a natural loop header where every dominated backedge preserves `cA * PA + cB * PB + 0`),
+// guarding `freeze_cone` poison flags and `undef`/poison on all cancelled terms.
+llvm::Value* try_simplify_correlated_phi_pair(llvm::Instruction* I, LinearForm& lf, bool lf_saw_poison_flag,
+                                              unsigned bw, llvm::Type* ity, const llvm::DominatorTree& DT,
+                                              const llvm::DenseSet<const llvm::Value*>& freeze_cone,
+                                              llvm::IRBuilder<>& B) {
+  if (bw < 2 || bw > 128 || lf.terms.size() < 2) return nullptr;
+  const bool forbid_poison = freeze_cone.contains(I);
+  if (forbid_poison && (lf_saw_poison_flag || ir::extract_binop_flags(I) != ir::kEvalNone)) return nullptr;
+
+  for (size_t i = 0; i < lf.terms.size(); ++i) {
+    const llvm::APInt& cA = lf.terms[i].second;
+    if (cA.isZero()) continue;
+    auto* PA = llvm::dyn_cast<llvm::PHINode>(lf.terms[i].first);
+    if (!PA || PA->getNumIncomingValues() < 2) continue;
+    llvm::BasicBlock* H = PA->getParent();
+    if (!H || !DT.isReachableFromEntry(H)) continue;
+
+    for (size_t j = i + 1; j < lf.terms.size(); ++j) {
+      const llvm::APInt& cB = lf.terms[j].second;
+      if (cB.isZero()) continue;
+      auto* PB = llvm::dyn_cast<llvm::PHINode>(lf.terms[j].first);
+      if (!PB || PB == PA || PB->getParent() != H || PB->getNumIncomingValues() != PA->getNumIncomingValues()) {
+        continue;
+      }
+
+      std::optional<llvm::APInt> common_K;
+      bool all_ok = true;
+      llvm::SmallPtrSet<llvm::BasicBlock*, 8> seen_ibs;
+
+      for (unsigned idx = 0; idx < PA->getNumIncomingValues(); ++idx) {
+        llvm::BasicBlock* ib = PA->getIncomingBlock(idx);
+        if (!ib || !DT.isReachableFromEntry(ib) || !seen_ibs.insert(ib).second) continue;
+        if (PB->getBasicBlockIndex(ib) < 0) {
+          all_ok = false;
+          break;
+        }
+        llvm::Instruction* ib_term = ib->getTerminator();
+        if (!ib_term) {
+          all_ok = false;
+          break;
+        }
+        llvm::Value* va = PA->getIncomingValue(idx);
+        llvm::Value* vb = PB->getIncomingValueForBlock(ib);
+        if (!va || !vb) {
+          all_ok = false;
+          break;
+        }
+
+        bool pa_pf = false, pb_pf = false;
+        bool pa_drop = false, pb_drop = false;
+        LinearForm la = collect_linear(va, bw, /*allow_multi_use_root=*/true, /*allow_multi_use_addsub=*/true, ib_term,
+                                       &DT, /*max_depth=*/6, &pa_pf, &pa_drop);
+        LinearForm lb = collect_linear(vb, bw, /*allow_multi_use_root=*/true, /*allow_multi_use_addsub=*/true, ib_term,
+                                       &DT, /*max_depth=*/6, &pb_pf, &pb_drop);
+        if (pa_drop || pb_drop || (forbid_poison && (pa_pf || pb_pf))) {
+          all_ok = false;
+          break;
+        }
+
+        LinearForm arm_lf;
+        arm_lf.const_term = cA * la.const_term + cB * lb.const_term;
+        bool cancelled_safe = true;
+        auto add_scaled = [&](const LinearForm& src, const llvm::APInt& scale) {
+          for (const auto& [sv, sc] : src.terms) {
+            llvm::APInt prod = scale * sc;
+            if (sc.isZero() || prod.isZero()) {
+              if (!llvm::isGuaranteedNotToBeUndefOrPoison(sv, /*AC=*/nullptr, ib_term, &DT)) {
+                cancelled_safe = false;
+              }
+              continue;
+            }
+            bool found = false;
+            for (auto& [dv, dc] : arm_lf.terms) {
+              if (dv == sv) {
+                dc += prod;
+                found = true;
+                break;
+              }
+            }
+            if (!found) arm_lf.terms.emplace_back(sv, prod);
+          }
+        };
+        add_scaled(la, cA);
+        add_scaled(lb, cB);
+
+        for (const auto& [av, ac] : arm_lf.terms) {
+          if (ac.isZero() && !llvm::isGuaranteedNotToBeUndefOrPoison(av, /*AC=*/nullptr, ib_term, &DT)) {
+            cancelled_safe = false;
+            break;
+          }
+        }
+        if (!cancelled_safe) {
+          all_ok = false;
+          break;
+        }
+        normalize_linear(arm_lf);
+
+        if (arm_lf.terms.empty()) {
+          if (!common_K) {
+            common_K = arm_lf.const_term;
+          } else if (*common_K != arm_lf.const_term) {
+            all_ok = false;
+            break;
+          }
+        } else if (DT.dominates(H, ib)) {
+          // Inductive preservation on a dominated backedge: `cA * PA[ib] + cB * PB[ib] == cA * PA + cB * PB`.
+          if (!arm_lf.const_term.isZero() || arm_lf.terms.size() != 2) {
+            all_ok = false;
+            break;
+          }
+          const bool direct_match = (arm_lf.terms[0].first == PA && arm_lf.terms[0].second == cA &&
+                                     arm_lf.terms[1].first == PB && arm_lf.terms[1].second == cB);
+          const bool swapped_match = (arm_lf.terms[0].first == PB && arm_lf.terms[0].second == cB &&
+                                      arm_lf.terms[1].first == PA && arm_lf.terms[1].second == cA);
+          if (!direct_match && !swapped_match) {
+            all_ok = false;
+            break;
+          }
+        } else {
+          all_ok = false;
+          break;
+        }
+      }
+
+      if (all_ok && common_K) {
+        lf.terms[i].second = llvm::APInt::getZero(bw);
+        lf.terms[j].second = llvm::APInt::getZero(bw);
+        lf.const_term += *common_K;
+        normalize_linear(lf);
+        return build_linear(lf, ity, B);
+      }
+    }
+  }
+  return nullptr;
+}
+
 llvm::Value* try_simplify_add_sub_linear(llvm::Instruction* I, const llvm::DataLayout& dl,
-                                         const llvm::DominatorTree& DT, llvm::IRBuilder<>& B) {
+                                         const llvm::DominatorTree& DT,
+                                         const llvm::DenseSet<const llvm::Value*>& freeze_cone, llvm::IRBuilder<>& B) {
+  const bool is_disjoint_or =
+      I->getOpcode() == llvm::Instruction::Or && llvm::cast<llvm::PossiblyDisjointInst>(I)->isDisjoint();
   if (!I->getType()->isIntegerTy() ||
-      (I->getOpcode() != llvm::Instruction::Add && I->getOpcode() != llvm::Instruction::Sub)) {
+      (I->getOpcode() != llvm::Instruction::Add && I->getOpcode() != llvm::Instruction::Sub && !is_disjoint_or)) {
     return nullptr;
   }
   unsigned bw = I->getType()->getIntegerBitWidth();
   llvm::Type* ity = I->getType();
-  LinearForm lf = collect_linear(I, bw, true);
+  bool lf_poison_flag = false;
+  bool lf_dropped_non_noundef = false;
+  LinearForm lf = collect_linear(I, bw, true, false, I, &DT, 8, &lf_poison_flag, &lf_dropped_non_noundef);
 
-  // Ring-linear cancellation: x*C + x*(-C) -> 0, (x*C + K) + x*(-C) -> K.
-  if (lf.had_duplicate_var) {
+  // Ring-linear cancellation: x*C + x*(-C) -> 0, (x*C + K) + x*(-C) -> K,
+  // and additive constant merging `(x + C1) + C2 -> x + (C1 + C2)`.
+  const bool forbid_root_poison =
+      freeze_cone.contains(I) && (is_disjoint_or || lf_poison_flag || lf_dropped_non_noundef);
+  if (!forbid_root_poison && (lf.had_duplicate_var || (lf.nonzero_const_count >= 2 && !freeze_cone.contains(I)))) {
     size_t nonzero_vars = 0;
     for (const auto& [v, c] : lf.terms) {
       if (!c.isZero()) ++nonzero_vars;
     }
-    if (nonzero_vars < lf.terms.size() || lf.terms.size() == 1) {
+    if (lf.nonzero_const_count >= 2 || nonzero_vars < lf.terms.size() || lf.terms.size() == 1) {
       return build_linear(lf, ity, B);
     }
   }
 
   // Disjoint-mask recombination: (X & m1) + (X & m2) -> X & (m1 | m2) when (m1 & m2) == 0.
-  if (lf.terms.size() >= 2) {
+  if (!forbid_root_poison && lf.terms.size() >= 2) {
     for (size_t i = 0; i < lf.terms.size(); ++i) {
       if (lf.terms[i].second.isZero()) continue;
       llvm::Value* x1 = nullptr;
@@ -1272,7 +1441,27 @@ llvm::Value* try_simplify_add_sub_linear(llvm::Instruction* I, const llvm::DataL
     }
   }
 
-  if (auto* r = try_simplify_select_linear(I, lf, bw, ity, dl, DT, B)) return r;
+  if (auto* r = try_simplify_correlated_phi_pair(I, lf, lf_poison_flag || lf_dropped_non_noundef, bw, ity, DT,
+                                                 freeze_cone, B)) {
+    return r;
+  }
+  {
+    bool lf_multi_pf = false;
+    bool lf_multi_drop = false;
+    LinearForm lf_multi = collect_linear(I, bw, /*allow_multi_use_root=*/true, /*allow_multi_use_addsub=*/true, I, &DT,
+                                         8, &lf_multi_pf, &lf_multi_drop);
+    if (!linear_forms_equal(lf_multi, lf)) {
+      if (auto* r = try_simplify_correlated_phi_pair(I, lf_multi, lf_multi_pf || lf_multi_drop, bw, ity, DT,
+                                                     freeze_cone, B)) {
+        return r;
+      }
+    }
+  }
+
+  if (!forbid_root_poison) {
+    if (auto* r = try_simplify_select_linear(I, lf, bw, ity, dl, DT, B)) return r;
+  }
+  if (is_disjoint_or) return nullptr;
   return try_simplify_bool_lerp(I, bw, ity, dl, B);
 }
 
@@ -2068,6 +2257,7 @@ uint32_t simplify_mba(llvm::Module& mod) {
     llvm::DominatorTree DT(F);
     total += cse_assoc_i1_logic(F, DT);
     total += unencode_odd_mul_loop_ivs(F, DT);
+    llvm::DenseSet<const llvm::Value*> freeze_cone = ir::collect_freeze_cone(F);
 
     std::deque<llvm::Instruction*> worklist;
     std::unordered_set<llvm::Instruction*> in_wl;
@@ -2122,15 +2312,19 @@ uint32_t simplify_mba(llvm::Module& mod) {
         replacement = try_simplify_split_carry_add(I, dl, B);
       }
       if (!replacement) {
-        replacement = try_simplify_add_sub_linear(I, dl, DT, B);
+        replacement = try_simplify_add_sub_linear(I, dl, DT, freeze_cone, B);
       }
       if (replacement && replacement != I) {
         for (llvm::User* u : I->users()) {
           if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && ui != I) push_inst(ui);
         }
         if (auto* ri = llvm::dyn_cast<llvm::Instruction>(replacement)) push_inst(ri);
+        const bool was_in_freeze_cone = freeze_cone.erase(I);
         I->replaceAllUsesWith(replacement);
         I->eraseFromParent();
+        if (was_in_freeze_cone) {
+          freeze_cone = ir::collect_freeze_cone(F);
+        }
         ++total;
       }
     }

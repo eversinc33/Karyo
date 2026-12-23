@@ -18186,3 +18186,1044 @@ entry:
     EXPECT_NE(out.find("call i64 @__karyo_iat_ZwClose(i64 %hmod)"), std::string::npos) << out;
   }
 }
+
+TEST(Phase2PassTest, OverlayFoldMixedConstNonConstSelectLoweringAndGuards) {
+  karyo::OverlayMap ov;
+  // 0x140002000 -> 0x11223344 (i32 = 287454020)
+  ov.add_region(0x140002000ULL, {0x44, 0x33, 0x22, 0x11}, karyo::MemoryMutability::Constant, ".rdata");
+  // 0x140003000 -> Mutable (not foldable)
+  ov.add_region(0x140003000ULL, {0xAA, 0xBB, 0xCC, 0xDD}, karyo::MemoryMutability::Mutable, ".data");
+
+  // 1. Fast in-place static-alloca path: zero CFG split, CFGAnalyses preserved, !karyo.va copied,
+  //    handles both `inttoptr(select(c, const_va, alloca_int + off))` and `select(c, const_ptr, ascast(gep))`.
+  {
+    const std::string ir = R"(
+define i32 @mixed_alloca_fast(i1 noundef %c, i32 %v) {
+entry:
+  %buf = alloca [32 x i8], align 16
+  %slot = getelementptr inbounds i8, ptr %buf, i64 8
+  store i32 %v, ptr %slot, align 4
+  %base_i = ptrtoint ptr %buf to i64
+  %off_i = add i64 %base_i, 8
+  %sel_i = select i1 %c, i64 5368717312, i64 %off_i
+  %p1 = inttoptr i64 %sel_i to ptr addrspace(1)
+  %ld1 = load i32, ptr addrspace(1) %p1, align 4, !karyo.va !0
+  ret i32 %ld1
+}
+
+define i32 @mixed_alloca_ascast_fast(i1 noundef %c) {
+entry:
+  %buf = alloca [32 x i8], align 16
+  %slot = getelementptr inbounds i8, ptr %buf, i64 8
+  %slot_as1 = addrspacecast ptr %slot to ptr addrspace(1)
+  %p2 = select i1 %c, ptr addrspace(1) %slot_as1, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1))
+  %ld2 = load i32, ptr addrspace(1) %p2, align 4, !karyo.va !1
+  ret i32 %ld2
+}
+!0 = !{i64 5368713216}
+!1 = !{i64 5368713224}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+
+    llvm::ModuleAnalysisManager mam;
+    karyo::OverlayFoldPass pass{{}, karyo::Arch::X86_64, &ov, /*trust_const=*/false};
+    llvm::PreservedAnalyses pa = pass.run(opt->module(), mam);
+    auto pac = pa.getChecker<llvm::DominatorTreeAnalysis>();
+    EXPECT_TRUE(pac.preservedSet<llvm::CFGAnalyses>());
+
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    const std::string out = opt->to_ir_string();
+    EXPECT_EQ(opt->module().getFunction("mixed_alloca_fast")->size(), 1u) << out;
+    EXPECT_EQ(opt->module().getFunction("mixed_alloca_ascast_fast")->size(), 1u) << out;
+    EXPECT_EQ(out.find("load i32, ptr addrspace(1)"), std::string::npos) << out;
+    EXPECT_NE(out.find("load i32, ptr %ov.alloca"), std::string::npos) << out;
+    EXPECT_NE(out.find("align 1, !karyo.va"), std::string::npos) << out;
+    EXPECT_NE(out.find("select i1 %c, i32 287454020, i32 %ov.ld"), std::string::npos) << out;
+    EXPECT_NE(out.find("select i1 %c, i32 %ov.ld, i32 287454020"), std::string::npos) << out;
+
+    // Composing with `forward_alloca_loads` + `O2` collapses the entire function to `select %c, const, %v`.
+    auto opt_f = karyo::LiftedModule::from_ir(R"(
+define i32 @mixed_alloca_fast(i1 noundef %c, i32 %v) {
+entry:
+  %buf = alloca [32 x i8], align 16
+  %slot = getelementptr inbounds i8, ptr %buf, i64 8
+  store i32 %v, ptr %slot, align 4
+  %base_i = ptrtoint ptr %buf to i64
+  %off_i = add i64 %base_i, 8
+  %sel_i = select i1 %c, i64 5368717312, i64 %off_i
+  %p1 = inttoptr i64 %sel_i to ptr addrspace(1)
+  %ld1 = load i32, ptr addrspace(1) %p1, align 4
+  ret i32 %ld1
+}
+)",
+                                              karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_f, nullptr);
+    bool cfg_changed = false;
+    ASSERT_EQ(karyo::passes::fold_overlay_constants(opt_f->module(), karyo::Arch::X86_64, ov, false, &cfg_changed), 1u);
+    EXPECT_FALSE(cfg_changed);
+    opt_f->run_passes("function(sroa,instcombine<max-iterations=4>,adce)", &ov);
+    ASSERT_TRUE(opt_f->verify(&err)) << err << "\n" << opt_f->to_ir_string();
+    const std::string opt_f_out = opt_f->to_ir_string();
+    EXPECT_EQ(opt_f_out.find("load "), std::string::npos) << opt_f_out;
+    EXPECT_NE(opt_f_out.find("select i1 %c, i32 287454020, i32 %v"), std::string::npos) << opt_f_out;
+  }
+
+  // 2. General 1-arm diamond CFG split (arbitrary addrspace(1) ptr, out-of-bounds alloca, and lifetime.end):
+  //    OverlayFoldPass must NOT preserve CFGAnalyses; non-const arm stays in guarded `load_bb`;
+  //    unannotated `cond` gets `freeze` before `br i1`; `noundef` `cond` avoids redundant `freeze`.
+  {
+    const std::string ir = R"(
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
+
+define i32 @mixed_diamond_noundef(i1 noundef %c, ptr addrspace(1) %dyn) {
+entry:
+  %p = select i1 %c, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1)), ptr addrspace(1) %dyn
+  %v = load i32, ptr addrspace(1) %p, align 4, !karyo.va !0
+  ret i32 %v
+}
+
+define i32 @mixed_diamond_maybe_undef(i1 %c, i64 %dyn_addr) {
+entry:
+  %a = select i1 %c, i64 %dyn_addr, i64 5368717312
+  %p = inttoptr i64 %a to ptr addrspace(1)
+  %v = load i32, ptr addrspace(1) %p, align 4, !karyo.va !0
+  ret i32 %v
+}
+
+define i32 @mixed_alloca_oob_and_lifetime(i1 noundef %c) {
+entry:
+  %buf = alloca [8 x i8], align 8
+  %buf2 = alloca [16 x i8], align 8
+  %b_i = ptrtoint ptr %buf to i64
+  %oob_i = add i64 %b_i, 6
+  %a1 = select i1 %c, i64 5368717312, i64 %oob_i
+  %p1 = inttoptr i64 %a1 to ptr addrspace(1)
+  %v1 = load i32, ptr addrspace(1) %p1, align 4
+  %b2_i = ptrtoint ptr %buf2 to i64
+  %a2 = select i1 %c, i64 5368717312, i64 %b2_i
+  %p2 = inttoptr i64 %a2 to ptr addrspace(1)
+  %v2 = load i32, ptr addrspace(1) %p2, align 4
+  call void @llvm.lifetime.end.p0(i64 16, ptr %buf2)
+  %sum = add i32 %v1, %v2
+  ret i32 %sum
+}
+!0 = !{i64 5368713216}
+)";
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt, nullptr);
+
+    llvm::ModuleAnalysisManager mam;
+    karyo::OverlayFoldPass pass{{}, karyo::Arch::X86_64, &ov, /*trust_const=*/false};
+    llvm::PreservedAnalyses pa = pass.run(opt->module(), mam);
+    auto pac = pa.getChecker<llvm::DominatorTreeAnalysis>();
+    EXPECT_FALSE(pac.preservedSet<llvm::CFGAnalyses>());
+
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    const std::string out = opt->to_ir_string();
+
+    // Verify Bitwuzla SMT equivalence on the 1-arm diamond CFG split (`mixed_diamond_noundef`).
+    auto orig_d = karyo::LiftedModule::from_ir(R"(
+define i32 @mixed_diamond_noundef(i1 noundef %c, ptr addrspace(1) %dyn) {
+entry:
+  %p = select i1 %c, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1)), ptr addrspace(1) %dyn
+  %v = load i32, ptr addrspace(1) %p, align 4
+  ret i32 %v
+}
+)",
+                                               karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt_d = karyo::LiftedModule::from_ir(orig_d->to_ir_string(), karyo::Arch::X86_64, 0x140001000ULL);
+    bool d_cfg_changed = false;
+    ASSERT_EQ(karyo::passes::fold_overlay_constants(opt_d->module(), karyo::Arch::X86_64, ov, false, &d_cfg_changed),
+              1u);
+    EXPECT_TRUE(d_cfg_changed);
+    karyo::EquivOptions eq_opts;
+    eq_opts.overlay = &ov;
+    eq_opts.timeout_ms = 5000;
+    auto eq_d = karyo::SmtEngine::verify_equiv(*orig_d, *opt_d, eq_opts);
+    EXPECT_TRUE(eq_d.equivalent) << eq_d.reason << "\n" << opt_d->to_ir_string();
+
+    // `mixed_diamond_noundef`: 3 blocks (entry, .ovload, .ovjoin), no `freeze`.
+    auto* f_nd = opt->module().getFunction("mixed_diamond_noundef");
+    ASSERT_NE(f_nd, nullptr);
+    EXPECT_EQ(f_nd->size(), 3u) << out;
+    bool nd_has_freeze = false;
+    for (auto& bb : *f_nd) {
+      for (auto& inst : bb) {
+        if (llvm::isa<llvm::FreezeInst>(&inst)) nd_has_freeze = true;
+      }
+    }
+    EXPECT_FALSE(nd_has_freeze) << out;
+
+    // `mixed_diamond_maybe_undef`: 3 blocks, MUST freeze unannotated `i1 %c` before `br i1`.
+    auto* f_mu = opt->module().getFunction("mixed_diamond_maybe_undef");
+    ASSERT_NE(f_mu, nullptr);
+    EXPECT_EQ(f_mu->size(), 3u) << out;
+    bool mu_has_freeze = false;
+    for (auto& bb : *f_mu) {
+      for (auto& inst : bb) {
+        if (llvm::isa<llvm::FreezeInst>(&inst)) mu_has_freeze = true;
+      }
+    }
+    EXPECT_TRUE(mu_has_freeze) << out;
+
+    // Both OOB alloca and lifetime.end alloca must NOT use the fast in-place path: they diamond-split.
+    auto* f_oob = opt->module().getFunction("mixed_alloca_oob_and_lifetime");
+    ASSERT_NE(f_oob, nullptr);
+    EXPECT_EQ(f_oob->size(), 5u) << out;
+  }
+
+  // 3. `trust_const=false` vs `true` with preceding unknown write + static overlapping write guard.
+  {
+    const std::string ir = R"(
+define i32 @mixed_trust_const(i1 noundef %c, ptr addrspace(1) %w, ptr addrspace(1) %dyn) {
+entry:
+  store i32 7, ptr addrspace(1) %w, align 4
+  %p = select i1 %c, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1)), ptr addrspace(1) %dyn
+  %v = load i32, ptr addrspace(1) %p, align 4
+  ret i32 %v
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    bool cfg_changed = false;
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), karyo::Arch::X86_64, ov, false, &cfg_changed), 0u);
+    EXPECT_FALSE(cfg_changed);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), karyo::Arch::X86_64, ov, true, &cfg_changed), 1u);
+    EXPECT_TRUE(cfg_changed);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+  }
+  {
+    const std::string ir_static_overlap = R"(
+define i32 @mixed_static_overlap(i1 noundef %c, ptr addrspace(1) %dyn) {
+entry:
+  store i32 7, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1)), align 4
+  %p = select i1 %c, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1)), ptr addrspace(1) %dyn
+  %v = load i32, ptr addrspace(1) %p, align 4
+  ret i32 %v
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir_static_overlap, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    bool cfg_changed = false;
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), karyo::Arch::X86_64, ov, true, &cfg_changed), 0u);
+    EXPECT_FALSE(cfg_changed);
+  }
+
+  // 4. Undef condition multi-use guard: must NOT split/fold when `choice` has >1 user and `cond` may be `undef`,
+  //    or when `cond` is literal `undef`.
+  {
+    const std::string ir_neg = R"(
+define i32 @mixed_undef_multi_use(i1 %c, i64 %dyn) {
+entry:
+  %a = select i1 %c, i64 5368717312, i64 %dyn
+  %p = inttoptr i64 %a to ptr addrspace(1)
+  %v = load i32, ptr addrspace(1) %p, align 4
+  %eq = icmp eq i64 %a, 5368717312
+  %z = zext i1 %eq to i32
+  %r = add i32 %v, %z
+  ret i32 %r
+}
+
+define i32 @mixed_literal_undef(ptr addrspace(1) %dyn) {
+entry:
+  %p = select i1 undef, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1)), ptr addrspace(1) %dyn
+  %v = load i32, ptr addrspace(1) %p, align 4
+  ret i32 %v
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    bool cfg_changed = false;
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), karyo::Arch::X86_64, ov, false, &cfg_changed), 0u);
+    EXPECT_FALSE(cfg_changed);
+  }
+}
+
+TEST(Phase2PassTest, CorrelatedPhiCancellationAndSelectBackedgeCanonicalization) {
+  // 1. Same-block PHI pair additive cancellation: unconditional diamond + inductive loop-invariant pair + or disjoint.
+  {
+    const std::string ir = R"(
+define i64 @phi_pair_uncond(i1 noundef %c, i64 noundef %x, i64 noundef %y) {
+entry:
+  br i1 %c, label %left, label %right
+left:
+  %a1 = add i64 %x, 12
+  %b1 = sub i64 30, %x
+  br label %join
+right:
+  %a2 = sub i64 %y, 8
+  %b2 = sub i64 50, %y
+  br label %join
+join:
+  %pa = phi i64 [ %a1, %left ], [ %a2, %right ]
+  %pb = phi i64 [ %b1, %left ], [ %b2, %right ]
+  %sum = add i64 %pa, %pb
+  ret i64 %sum
+}
+
+define i64 @phi_pair_inductive_loop(i64 noundef %x, i64 noundef %step, i64 noundef %n) {
+entry:
+  %a0 = add i64 %x, 10
+  %b0 = sub i64 90, %x
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+  %pa = phi i64 [ %a0, %entry ], [ %pa_next, %loop ]
+  %pb = phi i64 [ %b0, %entry ], [ %pb_next, %loop ]
+  %inv = add i64 %pa, %pb
+  %pa_next = add i64 %pa, %step
+  %pb_next = sub i64 %pb, %step
+  %inext = add i64 %i, 1
+  %done = icmp eq i64 %inext, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i64 %inv
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_GE(karyo::passes::simplify_mba(opt->module()), 2u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    const std::string out = opt->to_ir_string();
+    EXPECT_NE(out.find("ret i64 42"), std::string::npos) << out;
+    EXPECT_NE(out.find("ret i64 100"), std::string::npos) << out;
+    EXPECT_EQ(karyo::passes::simplify_mba(opt->module()), 0u);
+
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 5000;
+    // Verify acyclic function via Bitwuzla.
+    auto orig_u = karyo::LiftedModule::from_ir(R"(
+define i64 @phi_pair_uncond(i1 noundef %c, i64 noundef %x, i64 noundef %y) {
+entry:
+  br i1 %c, label %left, label %right
+left:
+  %a1 = add i64 %x, 12
+  %b1 = sub i64 30, %x
+  br label %join
+right:
+  %a2 = sub i64 %y, 8
+  %b2 = sub i64 50, %y
+  br label %join
+join:
+  %pa = phi i64 [ %a1, %left ], [ %a2, %right ]
+  %pb = phi i64 [ %b1, %left ], [ %b2, %right ]
+  %sum = add i64 %pa, %pb
+  ret i64 %sum
+}
+)",
+                                               karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt_u = karyo::LiftedModule::from_ir(orig_u->to_ir_string(), karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_EQ(karyo::passes::simplify_mba(opt_u->module()), 1u);
+    auto eq = karyo::SmtEngine::verify_equiv(*orig_u, *opt_u, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason;
+  }
+
+  // 2. Adversarial negative guards for PHI pair cancellation: undef cancelled leaf, freeze_cone poison flag,
+  //    and non-preserving backedge must NOT fold.
+  {
+    const std::string ir_neg = R"(
+define i64 @phi_pair_undef_leaf(i1 noundef %c, i64 %x, i64 noundef %y) {
+entry:
+  br i1 %c, label %left, label %right
+left:
+  %a1 = add i64 %x, 12
+  %b1 = sub i64 30, %x
+  br label %join
+right:
+  %a2 = sub i64 %y, 8
+  %b2 = sub i64 50, %y
+  br label %join
+join:
+  %pa = phi i64 [ %a1, %left ], [ %a2, %right ]
+  %pb = phi i64 [ %b1, %left ], [ %b2, %right ]
+  %sum = add i64 %pa, %pb
+  ret i64 %sum
+}
+
+define i64 @phi_pair_freeze_nsw(i1 noundef %c, i64 noundef %x, i64 noundef %y) {
+entry:
+  br i1 %c, label %left, label %right
+left:
+  %a1 = add nsw i64 %x, 12
+  %b1 = sub i64 30, %x
+  br label %join
+right:
+  %a2 = sub i64 %y, 8
+  %b2 = sub i64 50, %y
+  br label %join
+join:
+  %pa = phi i64 [ %a1, %left ], [ %a2, %right ]
+  %pb = phi i64 [ %b1, %left ], [ %b2, %right ]
+  %sum = add i64 %pa, %pb
+  %fr = freeze i64 %sum
+  ret i64 %fr
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(mod->module()), 0u) << mod->to_ir_string();
+  }
+
+  // 3. Correlated `select`-backedge PHI canonicalization (`>= 2` PHIs + `zext i1` + `add(select, K)` + `not %c`)
+  //    and idempotence + `undef` condition & mismatched-polarity negative guards.
+  {
+    const std::string ir = R"(
+define i64 @corr_select_phis(i64 noundef %n, i64 noundef %v_hi) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %p1 = phi i64 [ 10, %entry ], [ %s1, %body ]
+  %p2 = phi i64 [ 0, %entry ], [ %z2, %body ]
+  %p3 = phi i64 [ 100, %entry ], [ %a3, %body ]
+  %p4 = phi i64 [ 7, %entry ], [ %s4, %body ]
+  %done = icmp eq i64 %i, %n
+  br i1 %done, label %exit, label %body
+body:
+  %inext = add i64 %i, 1
+  %cond = icmp eq i64 %inext, 3
+  %ncond = xor i1 %cond, true
+  %s1 = select i1 %cond, i64 %v_hi, i64 10
+  %z2 = zext i1 %cond to i64
+  %s3 = select i1 %cond, i64 50, i64 90
+  %a3 = add i64 %s3, 10
+  %s4 = select i1 %ncond, i64 7, i64 99
+  br label %loop
+exit:
+  %r1 = add i64 %p1, %p2
+  %r2 = add i64 %p3, %p4
+  %r = add i64 %r1, %r2
+  ret i64 %r
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::cleanup_split_phis(mod->module()), 4u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+    const std::string out = mod->to_ir_string();
+    EXPECT_NE(out.find("%corr.cond = phi i1 [ false, %entry ], [ %cond, %body ]"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%p1 = phi"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%p2 = phi"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%p3 = phi"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%p4 = phi"), std::string::npos) << out;
+    EXPECT_EQ(karyo::passes::cleanup_split_phis(mod->module()), 0u);
+  }
+
+  // 4. Negative guards for correlated select-backedge PHI canonicalization:
+  //    (a) unannotated `i1 %c` (may be `undef`), (b) mismatched polarity group (3 distinct states),
+  //    (c) `add nsw` overflowing select arm, (d) `zext nneg i1`.
+  {
+    const std::string ir_neg = R"(
+define i64 @corr_neg_undef_cond(i1 %c, i64 noundef %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %p1 = phi i64 [ 10, %entry ], [ %s1, %body ]
+  %p2 = phi i64 [ 20, %entry ], [ %s2, %body ]
+  %done = icmp eq i64 %i, %n
+  br i1 %done, label %exit, label %body
+body:
+  %inext = add i64 %i, 1
+  %s1 = select i1 %c, i64 30, i64 10
+  %s2 = select i1 %c, i64 40, i64 20
+  br label %loop
+exit:
+  %r = add i64 %p1, %p2
+  ret i64 %r
+}
+
+define i64 @corr_neg_mismatched_polarity(i1 noundef %c, i64 noundef %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %p1 = phi i64 [ 10, %entry ], [ %s1, %body ]
+  %p2 = phi i64 [ 100, %entry ], [ %s2, %body ]
+  %done = icmp eq i64 %i, %n
+  br i1 %done, label %exit, label %body
+body:
+  %inext = add i64 %i, 1
+  %s1 = select i1 %c, i64 20, i64 10
+  %s2 = select i1 %c, i64 100, i64 200
+  br label %loop
+exit:
+  %r = add i64 %p1, %p2
+  ret i64 %r
+}
+
+define i32 @corr_neg_nsw_and_nneg(i1 noundef %c, i32 noundef %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inext, %body ]
+  %p1 = phi i32 [ 1, %entry ], [ %a1, %body ]
+  %p2 = phi i32 [ 0, %entry ], [ %z2, %body ]
+  %done = icmp eq i32 %i, %n
+  br i1 %done, label %exit, label %body
+body:
+  %inext = add i32 %i, 1
+  %s1 = select i1 %c, i32 2147483647, i32 0
+  %a1 = add nsw i32 %s1, 1
+  %z2 = zext nneg i1 %c to i32
+  br label %loop
+exit:
+  %r = add i32 %p1, %p2
+  ret i32 %r
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::cleanup_split_phis(mod->module()), 0u) << mod->to_ir_string();
+  }
+}
+
+TEST(Phase2PassTest, CorrelatedSelectDiamondPhiAndLoopExitSpecialization) {
+  // 1. Intra-block correlated sibling constant-arm selects & 1-arm diamond PHI + SMT equivalence.
+  {
+    const std::string ir = R"(
+define i64 @corr_sel_and_diamond(i1 noundef %c, i64 noundef %x, i64 noundef %y, ptr addrspace(1) %p) {
+entry:
+  br i1 %c, label %join, label %side
+side:
+  %ld = load i64, ptr addrspace(1) %p, align 8
+  br label %join
+join:
+  %phi_v = phi i64 [ 40, %entry ], [ %ld, %side ]
+  %s1 = select i1 %c, i64 10, i64 %x
+  %t1 = add i64 %phi_v, %s1
+  %s2 = select i1 %c, i64 %t1, i64 %y
+  %eq50 = icmp eq i64 %s2, 50
+  %and_c = and i1 %c, %eq50
+  %z = zext i1 %and_c to i64
+  %out = add i64 %s2, %z
+  ret i64 %out
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_GT(karyo::passes::propagate_branch_conditions(opt->module()), 0u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    const std::string out = opt->to_ir_string();
+    EXPECT_NE(out.find("select i1 %c, i64 50, i64 %y"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%and_c = and"), std::string::npos) << out;
+    EXPECT_EQ(karyo::passes::propagate_branch_conditions(opt->module()), 0u);
+
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 5000;
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\n" << out;
+  }
+
+  // 2. Negative guards for intra-block correlated selects: unannotated `i1 %c` without dominating `br`
+  //    and `freeze_cone` poison-absorbing arm must NOT fold.
+  {
+    const std::string ir_neg = R"(
+define i64 @corr_sel_undef_cond(i1 %c, i64 %x, i64 %y) {
+entry:
+  %s1 = select i1 %c, i64 42, i64 %x
+  %t = add i64 %s1, 8
+  %s2 = select i1 %c, i64 %t, i64 %y
+  %r = add i64 %s1, %s2
+  ret i64 %r
+}
+
+define i64 @corr_sel_freeze_poison(i1 noundef %c, i64 %x, i64 %maybe_poison) {
+entry:
+  %s1 = select i1 %c, i64 0, i64 %x
+  %m = mul i64 %s1, %maybe_poison
+  %s2 = select i1 %c, i64 %m, i64 99
+  %fr = freeze i64 %s2
+  ret i64 %fr
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::propagate_branch_conditions(mod->module()), 0u) << mod->to_ir_string();
+  }
+
+  // 3. Loop-exit `phi i1` backedge entailment specialization: constant propagation, loop-invariant
+  //    Value* alias, `select i1 %bphi`, dominated exit child block, and exact iteration-step alignment.
+  {
+    const std::string ir = R"(
+declare i64 @step_val(i64)
+
+define i64 @loop_exit_phi_i1(i64 noundef %arg_keep, i1 noundef %flag) {
+entry:
+  br label %header
+header:
+  %bphi = phi i1 [ false, %entry ], [ %done, %body ]
+  %i    = phi i64 [ 0, %entry ], [ %i_next, %body ]
+  %prev = phi i64 [ 0, %entry ], [ %i, %body ]
+  %res  = phi i64 [ 0, %entry ], [ %res_next, %body ]
+  %keep = phi i64 [ 999, %entry ], [ %keep_next, %body ]
+  %sel  = select i1 %bphi, i64 %res, i64 777
+  br i1 %bphi, label %exit, label %body
+body:
+  %v = call i64 @step_val(i64 %i)
+  %i_next = add i64 %i, 1
+  %done = icmp eq i64 %i, 5
+  %res_next = add i64 %i, 100
+  %keep_next = select i1 %done, i64 %arg_keep, i64 %v
+  br label %header
+exit:
+  %lcssa_i = phi i64 [ %i, %header ]
+  br i1 %flag, label %exit_child, label %exit_alt
+exit_child:
+  %s1 = add i64 %lcssa_i, %prev
+  %s2 = add i64 %sel, %keep
+  %out = add i64 %s1, %s2
+  ret i64 %out
+exit_alt:
+  ret i64 %prev
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_GT(karyo::passes::propagate_branch_conditions(mod->module()), 0u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+    const std::string out = mod->to_ir_string();
+    // On exit: %i == 6 (NOT 5!), %prev == 5, %res == 105, %sel == 105, %keep == %arg_keep.
+    EXPECT_NE(out.find("phi i64 [ 6, %header ]"), std::string::npos) << out;
+    EXPECT_NE(out.find("ret i64 5"), std::string::npos) << out;
+    EXPECT_NE(out.find("add i64 105, %arg_keep"), std::string::npos) << out;
+    EXPECT_EQ(karyo::passes::propagate_branch_conditions(mod->module()), 0u);
+  }
+
+  // 4. Adversarial negative guards for `specialize_phi_loop_exits`:
+  //    (a) `Back`-local value does not dominate `ExitBB` (must NOT violate SSA dominance),
+  //    (b) `Pre` CAN enter `ExitBB`, (c) `undef` backedge with header observation, (d) `freeze_cone`.
+  {
+    const std::string ir_neg = R"(
+declare i64 @gen()
+declare void @obs(i64)
+
+define i64 @exit_neg_back_local_dom() {
+entry:
+  br label %header
+header:
+  %bphi = phi i1 [ false, %entry ], [ %done, %body ]
+  %p = phi i64 [ 0, %entry ], [ %p_next, %body ]
+  br i1 %bphi, label %exit, label %body
+body:
+  %local = call i64 @gen()
+  %done = icmp eq i64 %local, 7
+  %p_next = select i1 %done, i64 %local, i64 0
+  br label %header
+exit:
+  ret i64 %p
+}
+
+define i64 @exit_neg_pre_enters_exit(i64 noundef %x) {
+entry:
+  br label %header
+header:
+  %bphi = phi i1 [ true, %entry ], [ %done, %body ]
+  %p = phi i64 [ 0, %entry ], [ %p_next, %body ]
+  br i1 %bphi, label %exit, label %body
+body:
+  %done = icmp eq i64 %x, 5
+  %p_next = add i64 %x, 10
+  br label %header
+exit:
+  ret i64 %p
+}
+
+define i64 @exit_neg_undef_obs_in_header(i64 %x) {
+entry:
+  br label %header
+header:
+  %bphi = phi i1 [ false, %entry ], [ %done, %body ]
+  %p = phi i64 [ 0, %entry ], [ %t, %body ]
+  call void @obs(i64 %p)
+  br i1 %bphi, label %exit, label %body
+body:
+  %done = icmp eq i64 %x, 5
+  %t = add i64 %x, 10
+  br label %header
+exit:
+  ret i64 %p
+}
+
+define i64 @exit_neg_freeze_poison(i64 noundef %x, i64 %maybe_poison) {
+entry:
+  br label %header
+header:
+  %bphi = phi i1 [ false, %entry ], [ %done, %body ]
+  %p = phi i64 [ 0, %entry ], [ %m, %body ]
+  br i1 %bphi, label %exit, label %body
+body:
+  %done = icmp eq i64 %x, 0
+  %m = mul i64 %x, %maybe_poison
+  br label %header
+exit:
+  %fr = freeze i64 %p
+  ret i64 %fr
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    karyo::passes::propagate_branch_conditions(mod->module());
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+    const std::string out = mod->to_ir_string();
+    // In `exit_neg_back_local_dom`: `%local` is `7` under `%done`, so `%p` folds to constant `7`, NOT `%local`!
+    EXPECT_EQ(out.find("ret i64 %local"), std::string::npos) << out;
+    // In `exit_neg_pre_enters_exit`, `exit_neg_undef_obs_in_header`, and `exit_neg_freeze_poison`: must stay `%p`!
+    auto* f_pre = mod->module().getFunction("exit_neg_pre_enters_exit");
+    auto* f_obs = mod->module().getFunction("exit_neg_undef_obs_in_header");
+    auto* f_frz = mod->module().getFunction("exit_neg_freeze_poison");
+    ASSERT_NE(f_pre, nullptr);
+    ASSERT_NE(f_obs, nullptr);
+    ASSERT_NE(f_frz, nullptr);
+    auto fn_str = [](llvm::Function* fn) {
+      std::string s;
+      llvm::raw_string_ostream os(s);
+      fn->print(os);
+      return s;
+    };
+    EXPECT_EQ(fn_str(f_pre).find("ret i64 15"), std::string::npos) << fn_str(f_pre);
+    EXPECT_EQ(fn_str(f_obs).find("ret i64 15"), std::string::npos) << fn_str(f_obs);
+    EXPECT_NE(fn_str(f_frz).find("freeze i64 %p"), std::string::npos) << fn_str(f_frz);
+  }
+}
+
+TEST(Phase2PassTest, Tier2BatchAAdversarialSoundnessRegressions) {
+  karyo::OverlayMap ov;
+  constexpr karyo::VA kConstVa1 = 0x140002000ULL;
+  constexpr karyo::VA kConstVa2 = 0x140002008ULL;
+  constexpr karyo::VA kPtrVa = 0x140002010ULL;
+  ov.add_region(kConstVa1, {0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0}, karyo::MemoryMutability::Constant, "c1");
+  ov.add_region(kConstVa2, {0x55, 0x66, 0x77, 0x88, 0, 0, 0, 0}, karyo::MemoryMutability::Constant, "c2");
+  // Store `kConstVa2` as an 8-byte pointer at `kPtrVa`.
+  ov.add_region(kPtrVa, {0x08, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00}, karyo::MemoryMutability::Constant,
+                "ptr_slot");
+
+  // 1. Deferred diamond split must never dereference a load erased in the same scan from a
+  //    later-ordered dominating block (`use_block` ordered before `dom_block`).
+  {
+    const std::string ir = R"(
+define i32 @uaf_diamond_dominating_later_bb(i1 noundef %c) {
+entry:
+  br label %dom_block
+use_block:
+  %a = select i1 %c, i64 5368717312, i64 %other_va
+  %p = inttoptr i64 %a to ptr addrspace(1)
+  %v = load i32, ptr addrspace(1) %p, align 4
+  ret i32 %v
+dom_block:
+  %other_va = load i64, ptr addrspace(1) inttoptr (i64 5368717328 to ptr addrspace(1)), align 8
+  br label %use_block
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    bool cfg_changed = false;
+    EXPECT_GE(karyo::passes::fold_overlay_constants(mod->module(), karyo::Arch::X86_64, ov, false, &cfg_changed), 2u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+    // Because `%other_va` folded in-place to `kConstVa2` first, `%v` collapses to an in-place
+    // 2-const `select` with ZERO CFG split and zero UAF!
+    EXPECT_FALSE(cfg_changed);
+    EXPECT_EQ(mod->to_ir_string().find("load i32"), std::string::npos) << mod->to_ir_string();
+  }
+
+  // 2. Lifetime intrinsics reaching an alloca through `freeze` or `inttoptr(ptrtoint)` must fail
+  //    closed and force the guarded diamond CFG split instead of the zero-CFG-split fast path.
+  {
+    const std::string ir = R"(
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
+
+define i32 @lifetime_via_freeze_and_itp(i1 noundef %c, i32 noundef %x) {
+entry:
+  %stk1 = alloca [16 x i8], align 8
+  %stk2 = alloca [16 x i8], align 8
+  %f1 = freeze ptr %stk1
+  call void @llvm.lifetime.end.p0(i64 16, ptr %f1)
+  %i2 = ptrtoint ptr %stk2 to i64
+  %p2 = inttoptr i64 %i2 to ptr
+  call void @llvm.lifetime.end.p0(i64 16, ptr %p2)
+  %i1 = ptrtoint ptr %stk1 to i64
+  %s1 = select i1 %c, i64 5368717312, i64 %i1
+  %q1 = inttoptr i64 %s1 to ptr addrspace(1)
+  %v1 = load i32, ptr addrspace(1) %q1, align 4
+  %s2 = select i1 %c, i64 5368717312, i64 %i2
+  %q2 = inttoptr i64 %s2 to ptr addrspace(1)
+  %v2 = load i32, ptr addrspace(1) %q2, align 4
+  %r = add i32 %v1, %v2
+  ret i32 %r
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    bool cfg_changed = false;
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), karyo::Arch::X86_64, ov, false, &cfg_changed), 2u);
+    EXPECT_TRUE(cfg_changed);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+    auto* fn = mod->module().getFunction("lifetime_via_freeze_and_itp");
+    ASSERT_NE(fn, nullptr);
+    EXPECT_EQ(fn->size(), 5u) << mod->to_ir_string();
+  }
+
+  // 3. 2-const multi-use `undef` guard + cross-block hoisted-select loop-sinking `undef` guard.
+  {
+    const std::string ir = R"(
+define i32 @two_const_multi_use_undef(i1 %c) {
+entry:
+  %a = select i1 %c, i64 5368717312, i64 5368717320
+  %p = inttoptr i64 %a to ptr addrspace(1)
+  %v = load i32, ptr addrspace(1) %p, align 4
+  %eq = icmp eq i64 %a, 5368717312
+  %z = zext i1 %eq to i32
+  %r = add i32 %v, %z
+  ret i32 %r
+}
+
+define i1 @hoisted_select_loop_undef(i1 %c, ptr addrspace(1) %dyn) {
+entry:
+  %p2 = select i1 %c, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1)), ptr addrspace(1) inttoptr (i64 5368717320 to ptr addrspace(1))
+  %p1 = select i1 %c, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1)), ptr addrspace(1) %dyn
+  br label %loop
+loop:
+  %iter = phi i1 [ false, %entry ], [ true, %loop ]
+  %prev = phi i32 [ 0, %entry ], [ %s, %loop ]
+  %v2 = load i32, ptr addrspace(1) %p2, align 4
+  %v1 = load i32, ptr addrspace(1) %p1, align 4
+  %s = add i32 %v2, %v1
+  br i1 %iter, label %exit, label %loop
+exit:
+  %eq = icmp eq i32 %s, %prev
+  ret i1 %eq
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    bool cfg_changed = false;
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), karyo::Arch::X86_64, ov, false, &cfg_changed), 0u)
+        << mod->to_ir_string();
+    EXPECT_FALSE(cfg_changed);
+  }
+
+  // 4. Cross-iteration outer-loop `undef` carried through a PHI must NOT be vouched for by a
+  //    current-iteration `br`/`switch` UB guard (`is_provably_not_undef_or_poison` across PHIs).
+  {
+    const std::string ir_cross_iter_canon = R"(
+declare i1 @gen_bool()
+declare i1 @cont()
+
+define i64 @cross_iter_undef_canon() {
+entry:
+  br label %outer
+outer:
+  %saved = phi i1 [ false, %entry ], [ %x, %outer_latch ]
+  %x = call i1 @gen_bool()
+  %go = call i1 @cont()
+  br i1 %go, label %check_x, label %outer_latch
+check_x:
+  br i1 %x, label %inner_pre, label %outer_latch
+inner_pre:
+  br label %inner
+inner:
+  %p1 = phi i64 [ 10, %inner_pre ], [ %s1, %inner ]
+  %p2 = phi i64 [ 20, %inner_pre ], [ %s2, %inner ]
+  %s1 = select i1 %saved, i64 30, i64 10
+  %s2 = select i1 %saved, i64 40, i64 20
+  %c_in = call i1 @cont()
+  br i1 %c_in, label %inner, label %outer_latch
+outer_latch:
+  %r = phi i64 [ 0, %outer ], [ 0, %check_x ], [ %p1, %inner ]
+  %c_out = call i1 @cont()
+  br i1 %c_out, label %outer, label %exit
+exit:
+  ret i64 %r
+}
+)";
+    auto mod_c = karyo::LiftedModule::from_ir(ir_cross_iter_canon, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_c, nullptr);
+    EXPECT_EQ(karyo::passes::cleanup_split_phis(mod_c->module()), 0u) << mod_c->to_ir_string();
+
+    const std::string ir_cross_iter_exit = R"(
+declare i64 @gen_i64()
+declare i1 @cont()
+declare void @obs(i64)
+
+define i64 @cross_iter_undef_exit() {
+entry:
+  br label %outer
+outer:
+  %saved = phi i64 [ 0, %entry ], [ %x, %outer_latch ]
+  %x = call i64 @gen_i64()
+  %go = call i1 @cont()
+  br i1 %go, label %check_x, label %outer_latch
+check_x:
+  switch i64 %x, label %outer_latch [ i64 1, label %inner_pre ]
+inner_pre:
+  br label %inner
+inner:
+  %bphi = phi i1 [ false, %inner_pre ], [ %done, %body ]
+  %p = phi i64 [ 0, %inner_pre ], [ %t, %body ]
+  call void @obs(i64 %p)
+  br i1 %bphi, label %inner_exit, label %body
+body:
+  %done = icmp eq i64 %saved, 5
+  %t = add i64 %saved, 10
+  br label %inner
+inner_exit:
+  br label %outer_latch
+outer_latch:
+  %r = phi i64 [ 0, %outer ], [ 0, %check_x ], [ %p, %inner_exit ]
+  %c_out = call i1 @cont()
+  br i1 %c_out, label %outer, label %exit
+exit:
+  ret i64 %r
+}
+)";
+    auto mod_e = karyo::LiftedModule::from_ir(ir_cross_iter_exit, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_e, nullptr);
+    karyo::passes::propagate_branch_conditions(mod_e->module());
+    EXPECT_EQ(mod_e->to_ir_string().find("i64 15, %inner_exit"), std::string::npos) << mod_e->to_ir_string();
+  }
+
+  // 5. `simplify_mba` multi-use `mul` `undef` duplication guard + stale `freeze_cone` guard.
+  {
+    const std::string ir_mul_undef = R"(
+declare void @obs(i64)
+
+define i64 @mba_mul_undef_multi_use(i64 %u) {
+entry:
+  %a = add i64 %u, 5
+  %m = mul i64 %a, 2
+  call void @obs(i64 %m)
+  %r = add i64 %m, 10
+  ret i64 %r
+}
+)";
+    auto mod_m = karyo::LiftedModule::from_ir(ir_mul_undef, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_m, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(mod_m->module()), 0u) << mod_m->to_ir_string();
+
+    const std::string ir_stale_freeze = R"(
+define i64 @mba_stale_freeze_cone_phi_pair(i1 noundef %c, i64 noundef %x, i64 noundef %y, i64 noundef %z) {
+entry:
+  br i1 %c, label %b1, label %b2
+b1:
+  %u1 = add nsw i64 %x, 5
+  %v1 = sub i64 25, %x
+  br label %join
+b2:
+  %u2 = sub i64 %y, 10
+  %v2 = sub i64 40, %y
+  br label %join
+join:
+  %pu = phi i64 [ %u1, %b1 ], [ %u2, %b2 ]
+  %pv = phi i64 [ %v1, %b1 ], [ %v2, %b2 ]
+  %t1 = add i64 %pu, %z
+  %t2 = sub i64 %pv, %z
+  %wrap = add i64 %t1, %t2
+  %fr = freeze i64 %wrap
+  ret i64 %fr
+}
+)";
+    auto mod_f = karyo::LiftedModule::from_ir(ir_stale_freeze, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_f, nullptr);
+    karyo::passes::simplify_mba(mod_f->module());
+    std::string err;
+    ASSERT_TRUE(mod_f->verify(&err)) << err << "\n" << mod_f->to_ir_string();
+    // `%z` may cancel, but `%pu + %pv` MUST remain guarded under `freeze` (never collapse to `30`).
+    EXPECT_EQ(mod_f->to_ir_string().find("freeze i64 30"), std::string::npos) << mod_f->to_ir_string();
+    EXPECT_NE(mod_f->to_ir_string().find("add i64 %pu, %pv"), std::string::npos) << mod_f->to_ir_string();
+  }
+
+  // 6. `branch_cond_prop` `xor i1 %undef, true` & double-`not` 1-arm diamond guards + compound
+  //    `and i1 %undef, %k` & flipped-`not` `bphi` `phi i1` loop-exit `noundef` guards.
+  {
+    const std::string ir_bcp_undef = R"(
+declare void @obs(i64)
+
+define i64 @diamond_xor_undef_guard(i1 %c, ptr addrspace(1) %p) {
+entry:
+  %nc = xor i1 %c, true
+  br i1 %nc, label %join, label %side
+side:
+  %ld = load i64, ptr addrspace(1) %p, align 8
+  br label %join
+join:
+  %phi = phi i64 [ 40, %entry ], [ %ld, %side ]
+  call void @obs(i64 %phi)
+  %s = select i1 %c, i64 99, i64 %phi
+  ret i64 %s
+}
+
+define i64 @diamond_double_not_undef_guard(i1 %c, ptr addrspace(1) %p) {
+entry:
+  %nc = xor i1 %c, true
+  %nnc = xor i1 %nc, true
+  br i1 %nnc, label %join, label %side
+side:
+  %ld = load i64, ptr addrspace(1) %p, align 8
+  br label %join
+join:
+  %phi = phi i64 [ 40, %entry ], [ %ld, %side ]
+  call void @obs(i64 %phi)
+  %s = select i1 %c, i64 %phi, i64 99
+  ret i64 %s
+}
+
+define i64 @phi_exit_undef_and_back_cond(i1 %u, i1 noundef %k) {
+entry:
+  br label %header
+header:
+  %bphi = phi i1 [ false, %entry ], [ %a, %body ]
+  %p = phi i64 [ 0, %entry ], [ %s, %body ]
+  call void @obs(i64 %p)
+  br i1 %bphi, label %exit, label %body
+body:
+  %a = and i1 %u, %k
+  %s = select i1 %u, i64 42, i64 99
+  br label %header
+exit:
+  ret i64 %p
+}
+
+define i64 @phi_exit_flipped_bphi_undef_guard(i1 %u) {
+entry:
+  br label %header
+header:
+  %bphi = phi i1 [ false, %entry ], [ %u, %body ]
+  %y = zext i1 %bphi to i64
+  call void @obs(i64 %y)
+  %nb = xor i1 %bphi, true
+  br i1 %nb, label %body, label %exit
+body:
+  br label %header
+exit:
+  ret i64 %y
+}
+)";
+    auto mod_b = karyo::LiftedModule::from_ir(ir_bcp_undef, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_b, nullptr);
+    karyo::passes::propagate_branch_conditions(mod_b->module());
+    std::string err;
+    ASSERT_TRUE(mod_b->verify(&err)) << err << "\n" << mod_b->to_ir_string();
+    const std::string out = mod_b->to_ir_string();
+    EXPECT_EQ(out.find("select i1 %c, i64 99, i64 40"), std::string::npos) << out;
+    EXPECT_EQ(out.find("select i1 %c, i64 40, i64 99"), std::string::npos) << out;
+    EXPECT_EQ(out.find("ret i64 42"), std::string::npos) << out;
+    EXPECT_EQ(out.find("ret i64 1"), std::string::npos) << out;
+  }
+}

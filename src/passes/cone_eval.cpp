@@ -2,11 +2,15 @@
 
 #include <karyo/ir_semantics.hpp>
 
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Operator.h>
+#include <llvm/IR/PatternMatch.h>
 
 #include <functional>
 
@@ -171,6 +175,107 @@ std::optional<llvm::APInt> try_eval_under_const(llvm::Value* root, llvm::Value* 
   llvm::DenseMap<llvm::Value*, llvm::APInt> env;
   env.try_emplace(bound_var, bound_val);
   return try_eval_under_env(root, env, out_may_be_poison, out_poison);
+}
+
+bool is_provably_not_undef_or_poison(llvm::Value* root, const llvm::Instruction* ctx_inst,
+                                     const llvm::DominatorTree& DT) {
+  if (!root || !ctx_inst) return false;
+  if (llvm::isGuaranteedNotToBeUndefOrPoison(root, /*AC=*/nullptr, ctx_inst, &DT)) return true;
+
+  struct WorkItem {
+    llvm::Value* val = nullptr;
+    bool crossed_phi = false;
+  };
+  llvm::SmallVector<WorkItem, 16> work{{root, false}};
+  llvm::DenseMap<const llvm::Value*, uint8_t> seen_mask;
+  seen_mask[root] = 1u;
+  constexpr size_t kMaxNodes = 32;
+
+  while (!work.empty()) {
+    const WorkItem item = work.pop_back_val();
+    llvm::Value* cur = item.val;
+    const llvm::Instruction* query_ctx = nullptr;
+    if (!item.crossed_phi) {
+      if (cur == root) {
+        query_ctx = ctx_inst;
+      } else if (const auto* ci = llvm::dyn_cast<llvm::Instruction>(cur); ci && DT.dominates(ci, ctx_inst)) {
+        query_ctx = ctx_inst;
+      }
+    }
+    if (llvm::isGuaranteedNotToBeUndefOrPoison(cur, /*AC=*/nullptr, query_ctx, &DT)) continue;
+
+    auto push_dep = [&](llvm::Value* dep, bool next_crossed_phi) -> bool {
+      if (!dep) return false;
+      const uint8_t bit = next_crossed_phi ? 2u : 1u;
+      auto it = seen_mask.find(dep);
+      if (it != seen_mask.end()) {
+        if ((it->second & bit) != 0u) return true;
+        it->second |= bit;
+        work.push_back({dep, next_crossed_phi});
+        return true;
+      }
+      if (seen_mask.size() >= kMaxNodes) return false;
+      seen_mask[dep] = bit;
+      work.push_back({dep, next_crossed_phi});
+      return true;
+    };
+
+    if (auto* phi = llvm::dyn_cast<llvm::PHINode>(cur)) {
+      if (!phi->getParent() || !DT.isReachableFromEntry(phi->getParent())) return false;
+      bool any_reachable = false;
+      for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+        llvm::BasicBlock* ib = phi->getIncomingBlock(i);
+        if (!ib || !DT.isReachableFromEntry(ib)) continue;
+        any_reachable = true;
+        if (!push_dep(phi->getIncomingValue(i), /*next_crossed_phi=*/true)) return false;
+      }
+      if (!any_reachable) return false;
+    } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(cur)) {
+      if (!push_dep(ic->getOperand(0), item.crossed_phi) || !push_dep(ic->getOperand(1), item.crossed_phi)) {
+        return false;
+      }
+    } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
+      const unsigned opc = bo->getOpcode();
+      if (ir::extract_binop_flags(bo) != ir::kEvalNone) return false;
+      if (opc != llvm::Instruction::Add && opc != llvm::Instruction::Sub && opc != llvm::Instruction::Mul &&
+          opc != llvm::Instruction::And && opc != llvm::Instruction::Or && opc != llvm::Instruction::Xor) {
+        return false;
+      }
+      if (!push_dep(bo->getOperand(0), item.crossed_phi) || !push_dep(bo->getOperand(1), item.crossed_phi)) {
+        return false;
+      }
+    } else if (auto* ci = llvm::dyn_cast<llvm::CastInst>(cur)) {
+      const unsigned opc = ci->getOpcode();
+      if (ir::extract_cast_flags(ci) != ir::kEvalNone) return false;
+      if (opc != llvm::Instruction::ZExt && opc != llvm::Instruction::SExt && opc != llvm::Instruction::Trunc) {
+        return false;
+      }
+      if (!push_dep(ci->getOperand(0), item.crossed_phi)) return false;
+    } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+      if (!push_dep(sel->getCondition(), item.crossed_phi) || !push_dep(sel->getTrueValue(), item.crossed_phi) ||
+          !push_dep(sel->getFalseValue(), item.crossed_phi)) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+llvm::Value* strip_bool_nots(llvm::Value* cond, bool& out_flipped) {
+  using namespace llvm::PatternMatch;
+  out_flipped = false;
+  for (unsigned depth = 0; depth < 4 && cond; ++depth) {
+    llvm::Value* inner = nullptr;
+    if (match(cond, m_Not(m_Value(inner)))) {
+      cond = inner;
+      out_flipped = !out_flipped;
+    } else {
+      break;
+    }
+  }
+  return cond;
 }
 
 }  // namespace karyo::passes

@@ -32,10 +32,14 @@ struct FiniteTargets;
 
 namespace passes {
 
-/// Replaces `addrspace(1)` loads from constant addresses backed by `overlay` with `ConstantInt`s.
-/// When `trust_const` is true, assumes dynamic target-memory writes and unmarked calls do not modify
-/// `Constant`-marked overlay regions while still failing closed on static-VA overlapping writes.
-uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay, bool trust_const = false);
+/// Replaces `addrspace(1)` loads from constant addresses (and 2-const or mixed 1-const/1-non-const
+/// `select` pointers) backed by `overlay` with `ConstantInt`/`ConstantFP`s, in-place static-alloca
+/// selects, or guarded 1-arm diamond loads. When `trust_const` is true, assumes dynamic target-memory
+/// writes and unmarked calls do not modify `Constant`-marked overlay regions while still failing
+/// closed on static-VA overlapping writes. If `out_cfg_changed` is non-null, sets `*out_cfg_changed`
+/// to true iff any CFG edge was created.
+uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay, bool trust_const = false,
+                                bool* out_cfg_changed = nullptr);
 
 /// Synthesizes provably-bounded constant-overlay LUT cones (single-load, compositional multi-load,
 /// `ICmp`-rooted S-box consumers, and Myhill-Nerode permuted state-chains over 0..3 inputs) into
@@ -196,9 +200,11 @@ struct OverlayFoldPass : llvm::PassInfoMixin<OverlayFoldPass> {
   const OverlayMap* overlay = nullptr;
   bool trust_const = false;
   llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
-    if (!overlay || passes::fold_overlay_constants(mod, arch, *overlay, trust_const) == 0) {
+    bool cfg_changed = false;
+    if (!overlay || passes::fold_overlay_constants(mod, arch, *overlay, trust_const, &cfg_changed) == 0) {
       return llvm::PreservedAnalyses::all();
     }
+    if (cfg_changed) return llvm::PreservedAnalyses::none();
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;

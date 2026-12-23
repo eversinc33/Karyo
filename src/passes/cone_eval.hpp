@@ -6,7 +6,23 @@
 
 #include <optional>
 
+namespace llvm {
+class DominatorTree;
+class Instruction;
+}  // namespace llvm
+
 namespace karyo::passes {
+
+/// Returns true iff `root` is provably neither `undef` nor `poison` at `ctx_inst`, extending
+/// `llvm::isGuaranteedNotToBeUndefOrPoison` coinductively across reachable `PHINode` cycles of
+/// total, flag-free scalar instructions (`add`/`sub`/`mul`/`and`/`or`/`xor`, `icmp`, `select`,
+/// `zext`/`sext`/`trunc`) while switching to context-insensitive queries once a `PHINode` is crossed.
+bool is_provably_not_undef_or_poison(llvm::Value* root, const llvm::Instruction* ctx_inst,
+                                     const llvm::DominatorTree& DT);
+
+/// Strips up to 4 outer boolean `not` (`xor i1 %x, true`) wrappers from `cond`, returning the
+/// underlying value and setting `out_flipped` to the parity of stripped negations.
+llvm::Value* strip_bool_nots(llvm::Value* cond, bool& out_flipped);
 
 /// Evaluates a pure integer/boolean SSA expression under bindings `env` (values standing for SSA values), through
 /// constants, `freeze`, casts, `select`, `icmp`, binary operators, scalar integer intrinsics (`fshl`, `fshr`,

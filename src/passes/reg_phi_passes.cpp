@@ -1,5 +1,13 @@
+#include "cone_eval.hpp"
+
+#include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Dominators.h>
@@ -8,14 +16,221 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PatternMatch.h>
 
+#include <algorithm>
 #include <deque>
+#include <functional>
 #include <optional>
 #include <queue>
 #include <set>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace karyo::passes {
+
+namespace {
+
+using namespace llvm::PatternMatch;
+
+// Canonicalizes groups of 2-predecessor natural loop-header PHIs whose backedge values are
+// `select i1 %c, V_t, V_f`, `zext i1 %c`, or `binop(select i1 %c, C1, C2), K` sharing a single
+// guaranteed-non-undef/non-poison condition `%c` (up to `not`) into one shared `i1` PHI plus
+// header `select`s.
+uint32_t canonicalize_correlated_select_phis(llvm::Function& F, const llvm::DominatorTree& DT) {
+  uint32_t canonicalized = 0;
+
+  for (auto& H : F) {
+    if (!DT.isReachableFromEntry(&H) || H.isEHPad() || H.getFirstInsertionPt() == H.end()) continue;
+
+    llvm::SmallVector<llvm::BasicBlock*, 4> preds;
+    for (llvm::BasicBlock* P : llvm::predecessors(&H)) {
+      preds.push_back(P);
+    }
+    if (preds.size() != 2 || preds[0] == preds[1]) continue;
+
+    llvm::BasicBlock* Pre = nullptr;
+    llvm::BasicBlock* Back = nullptr;
+    if (DT.dominates(&H, preds[0]) && !DT.dominates(&H, preds[1])) {
+      Back = preds[0];
+      Pre = preds[1];
+    } else if (DT.dominates(&H, preds[1]) && !DT.dominates(&H, preds[0])) {
+      Back = preds[1];
+      Pre = preds[0];
+    } else {
+      continue;
+    }
+    if (!DT.isReachableFromEntry(Pre) || !DT.isReachableFromEntry(Back) || !Back->getTerminator()) continue;
+
+    llvm::Instruction* hdr_insert = &*H.getFirstInsertionPt();
+    auto dominates_header_noundef = [&](llvm::Value* v) -> bool {
+      if (!v || llvm::isa<llvm::UndefValue>(v)) return false;
+      if (auto* inst = llvm::dyn_cast<llvm::Instruction>(v)) {
+        if (!DT.properlyDominates(inst->getParent(), &H)) return false;
+      }
+      return llvm::isGuaranteedNotToBeUndef(v, /*AC=*/nullptr, hdr_insert, &DT);
+    };
+
+    // Index any existing canonical `i1` PHIs in `H`: maps `(base_cond, pre_bool)` -> `(phi, inverted)`.
+    using GroupKey = std::pair<llvm::Value*, unsigned>;
+    llvm::DenseMap<GroupKey, std::pair<llvm::PHINode*, bool>> existing_bphis;
+    for (llvm::PHINode& phi : H.phis()) {
+      if (!phi.getType()->isIntegerTy(1) || phi.getNumIncomingValues() != 2) continue;
+      if (phi.getBasicBlockIndex(Pre) < 0 || phi.getBasicBlockIndex(Back) < 0) continue;
+      auto* pre_ci = llvm::dyn_cast<llvm::ConstantInt>(phi.getIncomingValueForBlock(Pre));
+      llvm::Value* back_v = phi.getIncomingValueForBlock(Back);
+      if (!pre_ci || !back_v || llvm::isa<llvm::Constant>(back_v)) continue;
+      bool flipped = false;
+      llvm::Value* base_c = strip_bool_nots(back_v, flipped);
+      if (!base_c || llvm::isa<llvm::Constant>(base_c) || !base_c->getType()->isIntegerTy(1)) continue;
+      const unsigned eff_pre_bool = (pre_ci->isOne() ^ flipped) ? 1u : 0u;
+      existing_bphis.try_emplace(GroupKey{base_c, eff_pre_bool}, std::make_pair(&phi, flipped));
+    }
+
+    struct MatchedPhi {
+      llvm::PHINode* phi = nullptr;
+      llvm::Value* pre_val = nullptr;
+      llvm::Value* other_val = nullptr;
+    };
+    llvm::DenseMap<GroupKey, llvm::SmallVector<MatchedPhi, 4>> groups;
+    llvm::SmallVector<GroupKey, 4> group_order;
+
+    auto extract_back_select = [&](llvm::Value* back_v, llvm::Value*& out_cond, llvm::Value*& out_vt,
+                                   llvm::Value*& out_vf) -> bool {
+      if (!back_v) return false;
+      if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(back_v)) {
+        if (!sel->getCondition()->getType()->isIntegerTy(1)) return false;
+        out_cond = sel->getCondition();
+        out_vt = sel->getTrueValue();
+        out_vf = sel->getFalseValue();
+        return true;
+      }
+      if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(back_v);
+          ze && ze->getSrcTy()->isIntegerTy(1) && !ze->hasNonNeg() && ze->getType()->isIntegerTy()) {
+        out_cond = ze->getOperand(0);
+        out_vt = llvm::ConstantInt::get(ze->getType(), 1);
+        out_vf = llvm::ConstantInt::get(ze->getType(), 0);
+        return true;
+      }
+      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(back_v);
+          bo && bo->getType()->isIntegerTy() && bo->getType()->getIntegerBitWidth() <= ir::kMaxFiniteEvalBits) {
+        const unsigned opc = bo->getOpcode();
+        const bool is_add_like =
+            (opc == llvm::Instruction::Add) ||
+            (opc == llvm::Instruction::Or && llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint());
+        const bool is_sub = (opc == llvm::Instruction::Sub);
+        if (!is_add_like && !is_sub) return false;
+        llvm::SelectInst* sel = nullptr;
+        llvm::ConstantInt* kci = nullptr;
+        bool sel_on_lhs = true;
+        if (auto* s0 = llvm::dyn_cast<llvm::SelectInst>(bo->getOperand(0))) {
+          if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
+            sel = s0;
+            kci = c1;
+            sel_on_lhs = true;
+          }
+        } else if (auto* s1 = llvm::dyn_cast<llvm::SelectInst>(bo->getOperand(1))) {
+          if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0))) {
+            sel = s1;
+            kci = c0;
+            sel_on_lhs = false;
+          }
+        }
+        if (!sel || !kci || !sel->getCondition()->getType()->isIntegerTy(1)) return false;
+        auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(sel->getTrueValue());
+        auto* c2 = llvm::dyn_cast<llvm::ConstantInt>(sel->getFalseValue());
+        if (!c1 || !c2) return false;
+        auto r1 = sel_on_lhs ? ir::eval_binary_inst(*bo, c1->getValue(), kci->getValue())
+                             : ir::eval_binary_inst(*bo, kci->getValue(), c1->getValue());
+        auto r2 = sel_on_lhs ? ir::eval_binary_inst(*bo, c2->getValue(), kci->getValue())
+                             : ir::eval_binary_inst(*bo, kci->getValue(), c2->getValue());
+        if (!r1 || !r2) return false;
+        out_cond = sel->getCondition();
+        out_vt = llvm::ConstantInt::get(bo->getType(), *r1);
+        out_vf = llvm::ConstantInt::get(bo->getType(), *r2);
+        return true;
+      }
+      return false;
+    };
+
+    for (llvm::PHINode& phi : H.phis()) {
+      llvm::Type* ty = phi.getType();
+      if (ty->isIntegerTy(1)) continue;
+      if (!ty->isIntegerTy() && !ty->isPointerTy()) continue;
+      if (phi.getNumIncomingValues() != 2) continue;
+      if (phi.getBasicBlockIndex(Pre) < 0 || phi.getBasicBlockIndex(Back) < 0) continue;
+
+      llvm::Value* pre_v = phi.getIncomingValueForBlock(Pre);
+      llvm::Value* back_v = phi.getIncomingValueForBlock(Back);
+      if (!dominates_header_noundef(pre_v)) continue;
+
+      llvm::Value *raw_cond = nullptr, *vt = nullptr, *vf = nullptr;
+      if (!extract_back_select(back_v, raw_cond, vt, vf)) continue;
+
+      bool flipped = false;
+      llvm::Value* base_c = strip_bool_nots(raw_cond, flipped);
+      if (!base_c || llvm::isa<llvm::Constant>(base_c) || !base_c->getType()->isIntegerTy(1)) continue;
+      if (auto* ci = llvm::dyn_cast<llvm::Instruction>(base_c); ci && !DT.dominates(ci, Back->getTerminator())) {
+        continue;
+      }
+      if (!is_provably_not_undef_or_poison(base_c, Back->getTerminator(), DT)) continue;
+
+      llvm::Value* val_when_true = flipped ? vf : vt;
+      llvm::Value* val_when_false = flipped ? vt : vf;
+      if (val_when_true == val_when_false) continue;
+
+      bool pre_bool = false;
+      llvm::Value* other_val = nullptr;
+      if (val_when_false == pre_v) {
+        pre_bool = false;
+        other_val = val_when_true;
+      } else if (val_when_true == pre_v) {
+        pre_bool = true;
+        other_val = val_when_false;
+      } else {
+        continue;
+      }
+      if (!dominates_header_noundef(other_val)) continue;
+
+      GroupKey key{base_c, pre_bool ? 1u : 0u};
+      auto [it, inserted] = groups.try_emplace(key);
+      if (inserted) group_order.push_back(key);
+      it->second.push_back(MatchedPhi{&phi, pre_v, other_val});
+    }
+
+    for (const GroupKey& key : group_order) {
+      auto& items = groups[key];
+      auto existing_it = existing_bphis.find(key);
+      const bool has_existing = (existing_it != existing_bphis.end());
+      if (!has_existing && items.size() < 2) continue;
+
+      llvm::PHINode* bphi = nullptr;
+      bool bphi_inverted = false;
+      const bool key_pre_bool = (key.second != 0u);
+      if (has_existing) {
+        bphi = existing_it->second.first;
+        bphi_inverted = existing_it->second.second;
+      } else {
+        llvm::IRBuilder<> PB(&*H.begin());
+        bphi = PB.CreatePHI(llvm::Type::getInt1Ty(F.getContext()), 2, "corr.cond");
+        bphi->addIncoming(llvm::ConstantInt::getBool(F.getContext(), key_pre_bool), Pre);
+        bphi->addIncoming(key.first, Back);
+      }
+
+      llvm::IRBuilder<> SB(&*H.getFirstInsertionPt());
+      const bool pre_is_true_arm = key_pre_bool ^ bphi_inverted;
+      for (const MatchedPhi& m : items) {
+        llvm::Value* sel = pre_is_true_arm ? SB.CreateSelect(bphi, m.pre_val, m.other_val, m.phi->getName() + ".sel")
+                                           : SB.CreateSelect(bphi, m.other_val, m.pre_val, m.phi->getName() + ".sel");
+        m.phi->replaceAllUsesWith(sel);
+        m.phi->eraseFromParent();
+        ++canonicalized;
+      }
+    }
+  }
+  return canonicalized;
+}
+
+}  // namespace
 
 uint32_t cleanup_partial_regs(llvm::Module& mod) {
   using namespace llvm::PatternMatch;
@@ -413,6 +628,10 @@ uint32_t cleanup_split_phis(llvm::Module& mod, llvm::FunctionAnalysisManager* fa
     unsigned iter = 0;
     while (progress && ++iter < kMaxCleanupIters) {
       progress = false;
+      if (uint32_t canon = canonicalize_correlated_select_phis(F, *dt); canon > 0) {
+        total += canon;
+        progress = true;
+      }
       if (simplify_paired_lo_hi(F, *dt) || collapse_closed_split_phis(F, *dt)) {
         ++total;
         progress = true;
