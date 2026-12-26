@@ -1,2 +1,0 @@
-# Known internal allocations in system libunicorn2 that are not freed on uc_close.
-leak:libunicorn.so
