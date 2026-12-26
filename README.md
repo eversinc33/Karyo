@@ -8,7 +8,7 @@
 <p align="center">
   <a href="https://github.com/eversinc33/Karyo/actions"><img src="https://github.com/eversinc33/Karyo/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/version-0.2.1-blue" alt="Version">
-  <a href="https://github.com/eversinc33/Karyo/blob/main/LICENSE"><img src="https://img.shields.io/github/license/eversinc33/Karyo?style=flat&colorA=222222&colorB=58A6FF" alt="License"></a>
+  <img src="https://img.shields.io/badge/license-MIT-blue" alt="Version">
   <img src="https://img.shields.io/badge/core-c++-blue" alt="C++">
   <img src="https://img.shields.io/badge/API-python-blue" alt="Python">
 </p>
