@@ -163,7 +163,7 @@ class CallBoundarySpec:
     )
     site_effects: Dict[int, CallEffect] = field(default_factory=dict)
     force_succ: Dict[int, int | Sequence[int]] = field(default_factory=dict)
-    stack_out_param_sync_bytes: int = 32
+    stack_out_param_sync_bytes: int = 0
     auto_noop_security_cookie: bool = False
     speculative_indirect_tail_calls: bool = False
     max_inferred_call_arity: int = 0

@@ -18694,6 +18694,208 @@ declare i64 @resolve_api(i64)
   }
 }
 
+TEST(Phase2PassesTest, ThreadPrivateAtomicRmwLoweringInPromoteArenaAndLocalizeStack) {
+  // 1. `promote_memory_arena(..., thread_private=true)` lowers `atomicrmw xchg` and `atomicrmw add`
+  //    on the thread-private stack arena to plain `load` + `store`, unlocking `forward_alloca_loads` + `SROA`.
+  const std::string arena_ir = R"(
+define i64 @xchg_stack_arena(i64 %x, i64 %y) {
+entry:
+  store i64 %x, ptr addrspace(1) inttoptr (i64 87960931268608 to ptr addrspace(1)), align 1
+  %old = atomicrmw xchg ptr addrspace(1) inttoptr (i64 87960931268608 to ptr addrspace(1)), i64 %y seq_cst, align 1
+  %old2 = atomicrmw add ptr addrspace(1) inttoptr (i64 87960931268608 to ptr addrspace(1)), i64 7 seq_cst, align 1
+  %cur = load i64, ptr addrspace(1) inttoptr (i64 87960931268608 to ptr addrspace(1)), align 1
+  %s1 = add i64 %old, %old2
+  %s2 = add i64 %s1, %cur
+  ret i64 %s2
+}
+)";
+  {
+    auto lm = karyo::LiftedModule::from_ir(arena_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    const uint32_t n = karyo::passes::promote_memory_arena(lm->module(), karyo::Arch::X86_64, 0x5000000FF000ULL,
+                                                           0x1000u, "stk", /*zero_init=*/true,
+                                                           /*assume_isolated=*/false, /*thread_private=*/true);
+    EXPECT_GE(n, 4u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string after_prom = lm->to_ir_string();
+    EXPECT_EQ(after_prom.find("atomicrmw"), std::string::npos) << after_prom;
+    lm->run_passes("forward_alloca_loads,function(sroa,instcombine<max-iterations=4>,dce)");
+    const std::string after_opt = lm->to_ir_string();
+    EXPECT_EQ(after_opt.find("alloca"), std::string::npos) << after_opt;
+    EXPECT_EQ(after_opt.find("addrspace(1)"), std::string::npos) << after_opt;
+  }
+
+  // 2. Adversarial negative: `thread_private=false` (default) MUST preserve `atomicrmw`!
+  {
+    auto lm = karyo::LiftedModule::from_ir(arena_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    const uint32_t n = karyo::passes::promote_memory_arena(lm->module(), karyo::Arch::X86_64, 0x5000000FF000ULL,
+                                                           0x1000u, "stk", /*zero_init=*/true,
+                                                           /*assume_isolated=*/false, /*thread_private=*/false);
+    EXPECT_GE(n, 4u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_NE(lm->to_ir_string().find("atomicrmw xchg"), std::string::npos) << lm->to_ir_string();
+  }
+
+  // 3. `localize_stack_frame`: lowers `atomicrmw xchg` on a provably unescaped local stack frame,
+  //    but refuses to lower when (a) the alloca escapes to an external call, or (b) the function
+  //    contains another shared `addrspace(1)` atomic operation (implicit LOCK fence safety).
+  {
+    const std::string loc_unescaped = R"(
+define i64 @loc_xchg_private(i64 %x, i64 %y) {
+entry:
+  %karyo_cstack = alloca [4096 x i8], align 16
+  store i64 %x, ptr addrspace(1) inttoptr (i64 87960931268608 to ptr addrspace(1)), align 1
+  %old = atomicrmw xchg ptr addrspace(1) inttoptr (i64 87960931268608 to ptr addrspace(1)), i64 %y seq_cst, align 1
+  %cur = load i64, ptr addrspace(1) inttoptr (i64 87960931268608 to ptr addrspace(1)), align 1
+  %r = add i64 %old, %cur
+  ret i64 %r
+}
+!karyo.local_frame = !{!0}
+!0 = !{i64 87960931266560, i64 87960931270656, i64 87960931266560, i64 87960931270656, !"karyo_cstack"}
+)";
+    auto lm = karyo::LiftedModule::from_ir(loc_unescaped, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GT(karyo::passes::localize_stack_frame(lm->module(), karyo::Arch::X86_64), 0u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_EQ(lm->to_ir_string().find("atomicrmw"), std::string::npos) << lm->to_ir_string();
+  }
+  {
+    const std::string loc_escaped = R"(
+declare void @spawn_thread(ptr)
+define i64 @loc_xchg_escaped(i64 %x, i64 %y) {
+entry:
+  %karyo_cstack = alloca [4096 x i8], align 16
+  call void @spawn_thread(ptr %karyo_cstack)
+  %old = atomicrmw xchg ptr addrspace(1) inttoptr (i64 87960931268608 to ptr addrspace(1)), i64 %y seq_cst, align 1
+  ret i64 %old
+}
+!karyo.local_frame = !{!0}
+!0 = !{i64 87960931266560, i64 87960931270656, i64 87960931266560, i64 87960931270656, !"karyo_cstack"}
+)";
+    auto lm = karyo::LiftedModule::from_ir(loc_escaped, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::localize_stack_frame(lm->module(), karyo::Arch::X86_64);
+    EXPECT_NE(lm->to_ir_string().find("atomicrmw xchg"), std::string::npos) << lm->to_ir_string();
+  }
+  {
+    const std::string loc_shared_atomic = R"(
+define i64 @loc_xchg_with_shared_lock(i64 %y, ptr addrspace(1) %shared) {
+entry:
+  %karyo_cstack = alloca [4096 x i8], align 16
+  %s = atomicrmw add ptr addrspace(1) %shared, i64 1 seq_cst, align 8
+  %old = atomicrmw xchg ptr addrspace(1) inttoptr (i64 87960931268608 to ptr addrspace(1)), i64 %y seq_cst, align 1
+  %r = add i64 %s, %old
+  ret i64 %r
+}
+!karyo.local_frame = !{!0}
+!0 = !{i64 87960931266560, i64 87960931270656, i64 87960931266560, i64 87960931270656, !"karyo_cstack"}
+)";
+    auto lm = karyo::LiftedModule::from_ir(loc_shared_atomic, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::localize_stack_frame(lm->module(), karyo::Arch::X86_64);
+    EXPECT_NE(lm->to_ir_string().find("atomicrmw xchg"), std::string::npos) << lm->to_ir_string();
+  }
+
+  // 4. Adversarial: mixed `select` pointer (`select %c, ptr %alloca, ptr %shared_lock`) MUST NEVER
+  //    be lowered — neither by `localize_stack_frame` nor by `promote_memory_arena(..., thread_private=true)`.
+  {
+    const std::string mixed_sel_ir = R"(
+define i64 @mixed_select_atomic(i1 %c, ptr %shared_lock, i64 %y) {
+entry:
+  %karyo_cstack = alloca [4096 x i8], align 16
+  %p = select i1 %c, ptr %karyo_cstack, ptr %shared_lock
+  %old = atomicrmw xchg ptr %p, i64 %y seq_cst, align 8
+  ret i64 %old
+}
+!karyo.local_frame = !{!0}
+!0 = !{i64 87960931266560, i64 87960931270656, i64 87960931266560, i64 87960931270656, !"karyo_cstack"}
+)";
+    auto lm1 = karyo::LiftedModule::from_ir(mixed_sel_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm1, nullptr);
+    karyo::passes::localize_stack_frame(lm1->module(), karyo::Arch::X86_64);
+    EXPECT_NE(lm1->to_ir_string().find("atomicrmw xchg"), std::string::npos) << lm1->to_ir_string();
+
+    auto lm2 = karyo::LiftedModule::from_ir(mixed_sel_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm2, nullptr);
+    karyo::passes::promote_memory_arena(lm2->module(), karyo::Arch::X86_64, 0x5000000FF000ULL, 0x1000u, "karyo_cstack",
+                                        /*zero_init=*/false, /*assume_isolated=*/true,
+                                        /*thread_private=*/true);
+    EXPECT_NE(lm2->to_ir_string().find("atomicrmw xchg"), std::string::npos) << lm2->to_ir_string();
+  }
+
+  // 5. Adversarial: Win32 `MemoryBarrier()` (`lock or [rsp], 0`) before an external memory-accessing call
+  //    MUST preserve `atomicrmw` under `localize_stack_frame` (implicit LOCK fence safety).
+  {
+    const std::string fence_call_ir = R"(
+declare void @notify_peer()
+define i32 @barrier_before_call(ptr addrspace(1) %shared_flag) {
+entry:
+  %karyo_cstack = alloca [4096 x i8], align 16
+  store i64 1, ptr addrspace(1) %shared_flag, align 8
+  %old = atomicrmw or ptr %karyo_cstack, i32 0 seq_cst, align 4
+  call void @notify_peer()
+  ret i32 %old
+}
+!karyo.local_frame = !{!0}
+!0 = !{i64 87960931266560, i64 87960931270656, i64 87960931266560, i64 87960931270656, !"karyo_cstack"}
+)";
+    auto lm = karyo::LiftedModule::from_ir(fence_call_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::localize_stack_frame(lm->module(), karyo::Arch::X86_64);
+    EXPECT_NE(lm->to_ir_string().find("atomicrmw or"), std::string::npos) << lm->to_ir_string();
+  }
+
+  // 6. Adversarial: misaligned `base_va = 0x5000000FF004` with `align 8` RMW at `0x5000000FF008`
+  //    (offset 4 inside align-16 alloca) MUST clamp alignment to `align 4` (never emit UB `align 8`).
+  {
+    const std::string misalign_ir = R"(
+define i64 @misaligned_base_rmw(i64 %y) {
+entry:
+  %old = atomicrmw xchg ptr addrspace(1) inttoptr (i64 87960931266568 to ptr addrspace(1)), i64 %y seq_cst, align 8
+  ret i64 %old
+}
+)";
+    for (bool tp : {false, true}) {
+      auto lm = karyo::LiftedModule::from_ir(misalign_ir, karyo::Arch::X86_64, 0x140001000ULL);
+      ASSERT_NE(lm, nullptr);
+      EXPECT_EQ(karyo::passes::promote_memory_arena(lm->module(), karyo::Arch::X86_64, 0x5000000FF004ULL, 0x100u, "stk",
+                                                    /*zero_init=*/true, /*assume_isolated=*/true, tp),
+                1u);
+      std::string err;
+      ASSERT_TRUE(lm->verify(&err)) << err;
+      const std::string out = lm->to_ir_string();
+      EXPECT_EQ(out.find("align 8"), std::string::npos) << out;
+      EXPECT_NE(out.find("align 4"), std::string::npos) << out;
+    }
+  }
+
+  // 7. Metadata-free function with direct `atomicrmw xchg` on an unescaped static entry alloca (no `ptrtoint`)
+  //    is lowered cleanly by `localize_stack_frame`.
+  {
+    const std::string meta_free_ir = R"(
+define i64 @meta_free_xchg(i64 %x, i64 %y) {
+entry:
+  %slot = alloca i64, align 8
+  store i64 %x, ptr %slot, align 8
+  %old = atomicrmw xchg ptr %slot, i64 %y seq_cst, align 8
+  %cur = load i64, ptr %slot, align 8
+  %sum = add i64 %old, %cur
+  ret i64 %sum
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(meta_free_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GT(karyo::passes::localize_stack_frame(lm->module(), karyo::Arch::X86_64), 0u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_EQ(lm->to_ir_string().find("atomicrmw"), std::string::npos) << lm->to_ir_string();
+  }
+}
+
 TEST(Phase2PassTest, OverlayFoldMixedConstNonConstSelectLoweringAndGuards) {
   karyo::OverlayMap ov;
   // 0x140002000 -> 0x11223344 (i32 = 287454020)

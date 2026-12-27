@@ -1,3 +1,5 @@
+#include "localize_stack_internal.hpp"
+
 #include <karyo/alloca_analysis.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
@@ -958,7 +960,7 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
 }
 
 uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t size, const std::string& alloca_name,
-                              bool zero_init, bool assume_isolated) {
+                              bool zero_init, bool assume_isolated, bool thread_private) {
   if (size == 0) return 0;
   uint32_t promoted = 0;
   llvm::LLVMContext& ctx = mod.getContext();
@@ -1129,6 +1131,7 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
     // Phase 1: Dry-run classification of all candidate accesses before mutating IR.
     std::vector<llvm::LoadInst*> loads_to_promote;
     std::vector<llvm::StoreInst*> stores_to_promote;
+    std::vector<llvm::AtomicRMWInst*> rmws_to_promote;
     std::vector<std::pair<llvm::LoadInst*, SelectPtrSplit>> select_loads_to_split;
     std::vector<std::pair<llvm::StoreInst*, SelectPtrSplit>> select_stores_to_split;
     std::unordered_set<const llvm::Instruction*> handled_mem;
@@ -1165,12 +1168,25 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
               handled_mem.insert(si);
             }
           }
+        } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+          if (rmw->getPointerAddressSpace() != kTargetAS || rmw->isVolatile()) continue;
+          uint64_t sz = dl.getTypeStoreSize(rmw->getValOperand()->getType());
+          int64_t extra_const = 0;
+          llvm::Value* int_v = ir::unwrap_target_int_offset(rmw->getPointerOperand(), dl, extra_const);
+          if (match_arena_int(int_v, extra_const, sz, nullptr) != nullptr) {
+            rmws_to_promote.push_back(rmw);
+            handled_mem.insert(rmw);
+          }
         }
       }
     }
 
-    if (loads_to_promote.empty() && stores_to_promote.empty() && select_loads_to_split.empty() &&
-        select_stores_to_split.empty()) {
+    if (loads_to_promote.empty() && stores_to_promote.empty() && rmws_to_promote.empty() &&
+        select_loads_to_split.empty() && select_stores_to_split.empty()) {
+      if (thread_private && arena_alloca) {
+        promoted += localize_stack_detail::lower_private_alloca_atomic_rmws(F, arena_alloca,
+                                                                            /*force_thread_private=*/true);
+      }
       continue;
     }
 
@@ -1207,8 +1223,8 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
         }
       }
 
-      const bool has_arena_write =
-          existing_alloca_has_write || !stores_to_promote.empty() || !select_stores_to_split.empty();
+      const bool has_arena_write = existing_alloca_has_write || !stores_to_promote.empty() ||
+                                   !rmws_to_promote.empty() || !select_stores_to_split.empty();
       bool abort_func = false;
 
       for (const auto& [li, sp] : select_loads_to_split) {
@@ -1315,6 +1331,30 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
       si->eraseFromParent();
       ++promoted;
     }
+    for (llvm::AtomicRMWInst* rmw : rmws_to_promote) {
+      uint64_t sz = dl.getTypeStoreSize(rmw->getValOperand()->getType());
+      llvm::IRBuilder<> B(rmw);
+      llvm::Value* rel_off = match_arena_offset(rmw->getPointerOperand(), sz, B);
+      if (!rel_off) continue;
+      llvm::AllocaInst* aa = get_or_create_arena_alloca();
+      llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, aa, rel_off);
+      llvm::Align eff_align(1);
+      if (auto* rci = llvm::dyn_cast<llvm::ConstantInt>(rel_off); rci && rci->getValue().getActiveBits() <= 64) {
+        eff_align = std::min(rmw->getAlign(), llvm::commonAlignment(aa->getAlign(), rci->getZExtValue()));
+      }
+      if (thread_private && localize_stack_detail::can_lower_atomic_rmw_to_load_store(rmw)) {
+        localize_stack_detail::lower_atomic_rmw_to_load_store(rmw, gep, eff_align);
+      } else {
+        auto* new_rmw = B.CreateAtomicRMW(rmw->getOperation(), gep, rmw->getValOperand(), eff_align, rmw->getOrdering(),
+                                          rmw->getSyncScopeID());
+        if (auto* md = rmw->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
+          new_rmw->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);
+        }
+        rmw->replaceAllUsesWith(new_rmw);
+      }
+      rmw->eraseFromParent();
+      ++promoted;
+    }
 
     // Split mixed/predicated `select` loads so in-arena arms use `addrspace(0)` (unlocking SROA)
     // while out-of-arena arms stay in `addrspace(1)`.
@@ -1397,6 +1437,11 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
       emit_store_arm(f_bb, f_int, sp.f_extra);
       si->eraseFromParent();
       ++promoted;
+    }
+
+    if (thread_private && arena_alloca) {
+      promoted += localize_stack_detail::lower_private_alloca_atomic_rmws(F, arena_alloca,
+                                                                          /*force_thread_private=*/true);
     }
   }
   return promoted;

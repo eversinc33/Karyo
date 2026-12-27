@@ -73,7 +73,8 @@ void ConcolicPostOptimizer::promote_all_arenas(bool allow_create_new) {
     }
     passes::promote_memory_arena(*mod_, ctx_.arch, ctx_.arenas[i].base_va, static_cast<uint32_t>(ctx_.arenas[i].size),
                                  aname, /*zero_init=*/true,
-                                 /*assume_isolated=*/ctx_.arenas[i].assume_isolated);
+                                 /*assume_isolated=*/ctx_.arenas[i].assume_isolated,
+                                 /*thread_private=*/ctx_.arenas[i].thread_private);
     if (allow_create_new && !live_arena_alloca(i)) {
       for (auto& I : fn_->getEntryBlock()) {
         if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I); ai && ai->getName() == aname) {

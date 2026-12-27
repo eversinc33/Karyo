@@ -37,6 +37,225 @@ namespace karyo {
 
 namespace passes {
 
+namespace localize_stack_detail {
+
+bool can_lower_atomic_rmw_to_load_store(const llvm::AtomicRMWInst* rmw) {
+  if (!rmw || rmw->isVolatile()) return false;
+  if (!rmw->getValOperand()->getType()->isIntegerTy()) return false;
+  switch (rmw->getOperation()) {
+    case llvm::AtomicRMWInst::Xchg:
+    case llvm::AtomicRMWInst::Add:
+    case llvm::AtomicRMWInst::Sub:
+    case llvm::AtomicRMWInst::And:
+    case llvm::AtomicRMWInst::Or:
+    case llvm::AtomicRMWInst::Xor:
+    case llvm::AtomicRMWInst::Nand:
+    case llvm::AtomicRMWInst::Max:
+    case llvm::AtomicRMWInst::Min:
+    case llvm::AtomicRMWInst::UMax:
+    case llvm::AtomicRMWInst::UMin:
+      return true;
+    default:
+      return false;
+  }
+}
+
+llvm::LoadInst* lower_atomic_rmw_to_load_store(llvm::AtomicRMWInst* rmw, llvm::Value* dst_ptr, llvm::Align align) {
+  if (!can_lower_atomic_rmw_to_load_store(rmw) || !dst_ptr) return nullptr;
+  llvm::IRBuilder<> B(rmw);
+  llvm::Value* rhs = rmw->getValOperand();
+  llvm::Type* val_ty = rhs->getType();
+  auto* old_val = B.CreateAlignedLoad(val_ty, dst_ptr, align, /*isVolatile=*/false);
+  const unsigned va_md_kind = rmw->getContext().getMDKindID(intrinsics::kMdVa);
+  if (auto* md = rmw->getMetadata(va_md_kind)) {
+    old_val->setMetadata(va_md_kind, md);
+  }
+  llvm::Value* new_val = nullptr;
+  switch (rmw->getOperation()) {
+    case llvm::AtomicRMWInst::Xchg:
+      new_val = rhs;
+      break;
+    case llvm::AtomicRMWInst::Add:
+      new_val = B.CreateAdd(old_val, rhs);
+      break;
+    case llvm::AtomicRMWInst::Sub:
+      new_val = B.CreateSub(old_val, rhs);
+      break;
+    case llvm::AtomicRMWInst::And:
+      new_val = B.CreateAnd(old_val, rhs);
+      break;
+    case llvm::AtomicRMWInst::Or:
+      new_val = B.CreateOr(old_val, rhs);
+      break;
+    case llvm::AtomicRMWInst::Xor:
+      new_val = B.CreateXor(old_val, rhs);
+      break;
+    case llvm::AtomicRMWInst::Nand:
+      new_val = B.CreateNot(B.CreateAnd(old_val, rhs));
+      break;
+    case llvm::AtomicRMWInst::Max:
+      new_val = B.CreateSelect(B.CreateICmpSGT(old_val, rhs), old_val, rhs);
+      break;
+    case llvm::AtomicRMWInst::Min:
+      new_val = B.CreateSelect(B.CreateICmpSLT(old_val, rhs), old_val, rhs);
+      break;
+    case llvm::AtomicRMWInst::UMax:
+      new_val = B.CreateSelect(B.CreateICmpUGT(old_val, rhs), old_val, rhs);
+      break;
+    case llvm::AtomicRMWInst::UMin:
+      new_val = B.CreateSelect(B.CreateICmpULT(old_val, rhs), old_val, rhs);
+      break;
+    default:
+      old_val->eraseFromParent();
+      return nullptr;
+  }
+  auto* st = B.CreateAlignedStore(new_val, dst_ptr, align, /*isVolatile=*/false);
+  if (auto* md = rmw->getMetadata(va_md_kind)) {
+    st->setMetadata(va_md_kind, md);
+  }
+  rmw->replaceAllUsesWith(old_val);
+  return old_val;
+}
+
+namespace {
+
+bool ptr_strictly_derives_from_alloca(const llvm::Value* v, const llvm::AllocaInst* ai, unsigned depth = 0) {
+  if (!v || !ai || depth > 16) return false;
+  if (v == ai) return true;
+  if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(v)) {
+    return ptr_strictly_derives_from_alloca(gep->getPointerOperand(), ai, depth + 1);
+  }
+  if (auto* bc = llvm::dyn_cast<llvm::BitCastOperator>(v)) {
+    return ptr_strictly_derives_from_alloca(bc->getOperand(0), ai, depth + 1);
+  }
+  if (auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastOperator>(v)) {
+    if (asc->getSrcAddressSpace() != asc->getDestAddressSpace()) return false;
+    return ptr_strictly_derives_from_alloca(asc->getPointerOperand(), ai, depth + 1);
+  }
+  if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+    return sel->getCondition()->getType()->isIntegerTy(1) &&
+           ptr_strictly_derives_from_alloca(sel->getTrueValue(), ai, depth + 1) &&
+           ptr_strictly_derives_from_alloca(sel->getFalseValue(), ai, depth + 1);
+  }
+  return false;
+}
+
+}  // namespace
+
+uint32_t lower_private_alloca_atomic_rmws(llvm::Function& F, llvm::AllocaInst* ai, bool force_thread_private) {
+  if (!ai || !ai->isStaticAlloca() || ai->getAddressSpace() != ir::kLocalAS) return 0;
+  const llvm::DataLayout& dl = F.getParent()->getDataLayout();
+
+  llvm::SmallVector<llvm::AtomicRMWInst*, 8> rmws;
+  llvm::DenseSet<const llvm::AtomicRMWInst*> rmw_set;
+  llvm::SmallVector<llvm::Value*, 32> work{ai};
+  llvm::DenseSet<const llvm::Value*> seen{ai};
+  bool saw_ptrtoint = false;
+  bool escaped = false;
+
+  while (!work.empty()) {
+    llvm::Value* cur = work.pop_back_val();
+    for (llvm::Use& u : cur->uses()) {
+      llvm::User* usr = u.getUser();
+      if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
+        if (gep->getPointerOperand() != cur || u.getOperandNo() != 0) {
+          escaped = true;
+          continue;
+        }
+        if (seen.insert(gep).second) work.push_back(gep);
+      } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
+        if (seen.insert(bc).second) work.push_back(bc);
+      } else if (auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastInst>(usr)) {
+        if (asc->getSrcAddressSpace() != asc->getDestAddressSpace()) {
+          escaped = true;
+          continue;
+        }
+        if (seen.insert(asc).second) work.push_back(asc);
+      } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(usr)) {
+        if (u.getOperandNo() == 0 || !ptr_strictly_derives_from_alloca(sel, ai)) {
+          escaped = true;
+          continue;
+        }
+        if (seen.insert(sel).second) work.push_back(sel);
+      } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(usr)) {
+        if (rmw->getPointerOperand() == cur && rmw->getValOperand() != cur && can_lower_atomic_rmw_to_load_store(rmw)) {
+          if (rmw_set.insert(rmw).second) rmws.push_back(rmw);
+        } else {
+          escaped = true;
+        }
+      } else if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(usr)) {
+        if (ld->isVolatile() || ld->isAtomic() || ld->getPointerOperand() != cur) escaped = true;
+      } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(usr)) {
+        if (st->isVolatile() || st->isAtomic() || st->getPointerOperand() != cur || st->getValueOperand() == cur) {
+          escaped = true;
+        }
+      } else if (auto* ms = llvm::dyn_cast<llvm::MemSetInst>(usr)) {
+        if (ms->isVolatile() || ms->getRawDest() != cur || u.getOperandNo() != 0) escaped = true;
+      } else if (auto* call = llvm::dyn_cast<llvm::CallInst>(usr)) {
+        llvm::Function* cal_f = call->getCalledFunction();
+        const bool ok_intr =
+            (llvm::isa<llvm::IntrinsicInst>(call) && llvm::cast<llvm::IntrinsicInst>(call)->isLifetimeStartOrEnd()) ||
+            (cal_f && cal_f->getName() == intrinsics::kClobberRange && call->arg_size() >= 2 &&
+             call->getArgOperand(0) == cur && u.getOperandNo() == 0) ||
+            (cal_f &&
+             (cal_f->getName() == intrinsics::kSymKeepArena || cal_f->getName() == intrinsics::kSymKeepCloneArena));
+        if (!ok_intr) escaped = true;
+      } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(usr)) {
+        if (!ir::is_pure_non_escaping_alloca_null_check(ic, ai, dl)) escaped = true;
+      } else if (llvm::isa<llvm::PtrToIntInst>(usr)) {
+        saw_ptrtoint = true;
+      } else {
+        escaped = true;
+      }
+    }
+  }
+
+  if (rmws.empty()) return 0;
+
+  if (!force_thread_private) {
+    if (escaped) return 0;
+    if (saw_ptrtoint && !ir::collect_alloca_escape_points(ai, dl).empty()) return 0;
+    // Preserve implicit LOCK memory-fence semantics if the function performs any other
+    // atomic, volatile, fence, inline-asm, or memory-accessing call operations outside `rmws`.
+    for (llvm::BasicBlock& BB : F) {
+      for (llvm::Instruction& I : BB) {
+        if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+          if (!rmw_set.contains(rmw)) return 0;
+        } else if (llvm::isa<llvm::FenceInst>(&I) || llvm::isa<llvm::AtomicCmpXchgInst>(&I)) {
+          return 0;
+        } else if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I); ld && (ld->isAtomic() || ld->isVolatile())) {
+          return 0;
+        } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I); st && (st->isAtomic() || st->isVolatile())) {
+          return 0;
+        } else if (auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(&I)) {
+          if (mi->isVolatile()) return 0;
+          continue;
+        } else if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+          if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb); ii && ii->isLifetimeStartOrEnd()) continue;
+          if (auto* cf = cb->getCalledFunction();
+              cf && (cf->getName() == intrinsics::kSymKeepArena || cf->getName() == intrinsics::kSymKeepCloneArena)) {
+            continue;
+          }
+          if (cb->isInlineAsm() || (!cb->doesNotAccessMemory() && !cb->onlyAccessesInaccessibleMemory())) {
+            return 0;
+          }
+        }
+      }
+    }
+  }
+
+  uint32_t lowered = 0;
+  for (llvm::AtomicRMWInst* rmw : rmws) {
+    if (lower_atomic_rmw_to_load_store(rmw, rmw->getPointerOperand(), rmw->getAlign())) {
+      rmw->eraseFromParent();
+      ++lowered;
+    }
+  }
+  return lowered;
+}
+
+}  // namespace localize_stack_detail
+
 namespace {
 
 using localize_stack_detail::extract_const_gep_offset;
@@ -1016,6 +1235,11 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
                   v && *v >= stack_base && *v < stack_top) {
                 record_va_access(*v, dl.getTypeStoreSize(st->getValueOperand()->getType()));
               }
+            } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+              if (auto v = ir::extract_const_inttoptr_va(rmw->getPointerOperand(), arch);
+                  v && *v >= stack_base && *v < stack_top) {
+                record_va_access(*v, dl.getTypeStoreSize(rmw->getValOperand()->getType()));
+              }
             } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(&I)) {
               if (auto v = ir::extract_const_inttoptr_va(msi->getRawDest(), arch);
                   v && *v >= stack_base && *v < stack_top) {
@@ -1293,15 +1517,32 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
                 mem_ptr = ld->getPointerOperand();
               } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
                 mem_ptr = st->getPointerOperand();
+              } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+                mem_ptr = rmw->getPointerOperand();
               }
               if (mem_ptr) {
                 if (auto v = ir::extract_const_inttoptr_va(mem_ptr, arch); v && live_stack_vas.contains(*v)) {
                   if (llvm::isa<llvm::StoreInst>(&I)) {
                     rewrite_operand_if_stack_va(I, 0);
+                  } else if (llvm::isa<llvm::AtomicRMWInst>(&I)) {
+                    rewrite_operand_if_stack_va(I, 1);
                   }
+                  const uint64_t rel_off = *v - fn_frame_lo;
                   llvm::IRBuilder<> B(&I);
                   llvm::Value* gep =
-                      B.CreateInBoundsGEP(i8_ty, frame_alloca, llvm::ConstantInt::get(frame_idx_ty, *v - fn_frame_lo));
+                      B.CreateInBoundsGEP(i8_ty, frame_alloca, llvm::ConstantInt::get(frame_idx_ty, rel_off));
+                  if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+                    const llvm::Align eff_align =
+                        std::min(rmw->getAlign(), llvm::commonAlignment(frame_alloca->getAlign(), rel_off));
+                    auto* nrmw = B.CreateAtomicRMW(rmw->getOperation(), gep, rmw->getValOperand(), eff_align,
+                                                   rmw->getOrdering(), rmw->getSyncScopeID());
+                    nrmw->setVolatile(rmw->isVolatile());
+                    nrmw->copyMetadata(*rmw);
+                    rmw->replaceAllUsesWith(nrmw);
+                    to_erase.push_back(rmw);
+                    ++changes;
+                    continue;
+                  }
                   if (clone_mem_inst_with_ptr(&I, gep, B)) {
                     to_erase.push_back(&I);
                     ++changes;
@@ -1343,6 +1584,8 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
           const TruncNuwMap trunc_nuw_by_src = collect_trunc_nuw_i1(*fn, dt);
           changes += pushdown_dynamic_frame_geps(*fn, frame_alloca, gep_bound, dl, dt, trunc_nuw_by_src);
         }
+        changes += localize_stack_detail::lower_private_alloca_atomic_rmws(*fn, frame_alloca,
+                                                                           /*force_thread_private=*/false);
 
         if (frame_alloca && fn_frame_hi > fn_frame_lo) {
           const std::string resolved_name = fn_alloca_name.empty() ? frame_alloca->getName().str() : fn_alloca_name;
@@ -1412,6 +1655,15 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
 
         const TruncNuwMap trunc_nuw_by_src = collect_trunc_nuw_i1(*fn, dt);
         changes += pushdown_dynamic_frame_geps(*fn, ai, alloc_sz, dl, dt, trunc_nuw_by_src);
+      }
+    }
+
+    // Lower private `atomicrmw` ops on any provably unescaped static `addrspace(0)` entry alloca
+    // (including metadata-free or `promote_stack`-created allocas without `ptrtoint` provenance).
+    for (llvm::Instruction& I : fn->getEntryBlock()) {
+      if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I);
+          ai && ai->isStaticAlloca() && ai->getAddressSpace() == ir::kLocalAS) {
+        changes += localize_stack_detail::lower_private_alloca_atomic_rmws(*fn, ai, /*force_thread_private=*/false);
       }
     }
   }

@@ -36,6 +36,12 @@ struct Win32ApiSig {
 /// read-only table (tolerates optional `__imp_`, leading `_`/`@`, and `@N` decoration).
 std::optional<Win32ApiSig> lookup_win32_api(std::string_view raw_name);
 
+/// Returns exact known byte write extent for pointer argument `arg_idx` of a Win32/WDK/NTDLL API:
+/// - `0`: argument is a scalar/handle or strictly read-only input buffer (never written by callee).
+/// - `N > 0`: fixed-size output scalar/struct pointer of `N` bytes (e.g., `LPDWORD` = 4, `OVERLAPPED` = 32/20).
+/// - `std::nullopt`: variable-size output buffer or unknown API (fail closed to caller policy).
+std::optional<uint64_t> win32_api_arg_write_bytes(Arch arch, std::string_view raw_name, uint32_t arg_idx);
+
 /// Returns standard 32-bit Win32 callee stack-cleanup byte count for known `__stdcall`/`__fastcall`
 /// decorations or Windows API names, or 0 for `cdecl` / unknown exports.
 uint32_t win32_stdcall_pop_bytes(std::string_view api_name);

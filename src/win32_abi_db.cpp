@@ -35,12 +35,11 @@ std::optional<Win32ApiSig> lookup_exact(std::string_view key) {
   return sig;
 }
 
-}  // namespace
-
-std::optional<Win32ApiSig> lookup_win32_api(std::string_view raw_name) {
-  // Check exact name modulo `__imp_`, leading `@`, and `@N` stack suffix first so leading-underscore
-  // CRT/EH APIs such as `_exit` and `_CxxThrowException` match before falling back to demangling `_`.
+std::string_view normalize_win32_api_name(std::string_view raw_name) {
   std::string_view trimmed = raw_name;
+  if (trimmed.starts_with(intrinsics::kSymIatPrefix)) {
+    trimmed.remove_prefix(intrinsics::kSymIatPrefix.size());
+  }
   static constexpr std::string_view kImpPrefix("__imp_");
   if (trimmed.starts_with(kImpPrefix)) {
     trimmed.remove_prefix(kImpPrefix.size());
@@ -58,6 +57,15 @@ std::optional<Win32ApiSig> lookup_win32_api(std::string_view raw_name) {
     }
     if (digits) trimmed = trimmed.substr(0, at);
   }
+  return trimmed;
+}
+
+}  // namespace
+
+std::optional<Win32ApiSig> lookup_win32_api(std::string_view raw_name) {
+  // Check exact name modulo `__karyo_iat_`, `__imp_`, leading `@`, and `@N` stack suffix first so
+  // leading-underscore CRT/EH APIs such as `_exit` and `_CxxThrowException` match before demangling `_`.
+  const std::string_view trimmed = normalize_win32_api_name(raw_name);
   if (auto sig = lookup_exact(trimmed)) {
     return sig;
   }
@@ -67,6 +75,90 @@ std::optional<Win32ApiSig> lookup_win32_api(std::string_view raw_name) {
     if (auto sig = lookup_exact(norm)) {
       return sig;
     }
+  }
+  return std::nullopt;
+}
+
+std::optional<uint64_t> win32_api_arg_write_bytes(Arch arch, std::string_view raw_name, uint32_t arg_idx) {
+  std::string_view key = normalize_win32_api_name(raw_name);
+  if (key.empty()) return std::nullopt;
+  // Strip single leading `_` when exact lookup misses (e.g., x86 `_WriteFile@20` or `__karyo_iat__WriteFile@20`).
+  if (!lookup_exact(key).has_value() && key.front() == '_') {
+    key.remove_prefix(1);
+  }
+
+  const uint64_t ptr_sz = (arch == Arch::X86_64) ? 8ULL : 4ULL;
+  const uint64_t overlapped_sz = (arch == Arch::X86_64) ? 32ULL : 20ULL;
+
+  // All-input / read-only APIs (never write through pointer arguments).
+  if (key == "CloseHandle" || key == "ZwClose" || key == "NtClose" || key == "RegCloseKey" || key == "ExitProcess" ||
+      key == "TerminateProcess" || key == "SetLastError" || key == "GetStdHandle" || key == "Sleep" ||
+      key == "OutputDebugStringA" || key == "OutputDebugStringW" || key == "SetConsoleMode" ||
+      key == "RegSetValueExA" || key == "RegSetValueExW" || key == "RtlWriteRegistryValue") {
+    return 0ULL;
+  }
+
+  // Fixed-size scalar/struct out-parameters with strictly read-only input buffers.
+  if (key == "WriteFile") {
+    if (arg_idx <= 2) return 0ULL;
+    if (arg_idx == 3) return 4ULL;  // LPDWORD lpNumberOfBytesWritten
+    if (arg_idx == 4) return overlapped_sz;
+    return std::nullopt;
+  }
+  if (key == "ReadFile") {
+    if (arg_idx == 0 || arg_idx == 2) return 0ULL;
+    if (arg_idx == 1) return std::nullopt;  // variable-size output buffer
+    if (arg_idx == 3) return 4ULL;          // LPDWORD lpNumberOfBytesRead
+    if (arg_idx == 4) return overlapped_sz;
+    return std::nullopt;
+  }
+  if (key == "WriteConsoleA" || key == "WriteConsoleW") {
+    if (arg_idx <= 2 || arg_idx == 4) return 0ULL;
+    if (arg_idx == 3) return 4ULL;  // LPDWORD lpNumberOfCharsWritten
+    return std::nullopt;
+  }
+  if (key == "VirtualProtect") {
+    if (arg_idx <= 2) return 0ULL;
+    if (arg_idx == 3) return 4ULL;  // PDWORD lpflOldProtect
+    return std::nullopt;
+  }
+  if (key == "VirtualProtectEx") {
+    if (arg_idx <= 3) return 0ULL;
+    if (arg_idx == 4) return 4ULL;  // PDWORD lpflOldProtect
+    return std::nullopt;
+  }
+  if (key == "QueryPerformanceCounter" || key == "QueryPerformanceFrequency" || key == "GetSystemTimeAsFileTime" ||
+      key == "GetSystemTimePreciseAsFileTime") {
+    return (arg_idx == 0) ? std::optional<uint64_t>(8ULL) : std::nullopt;
+  }
+  if (key == "GetFileSizeEx") {
+    if (arg_idx == 0) return 0ULL;
+    if (arg_idx == 1) return 8ULL;  // PLARGE_INTEGER
+    return std::nullopt;
+  }
+  if (key == "GetFileSize" || key == "GetExitCodeProcess" || key == "GetExitCodeThread" || key == "IsWow64Process" ||
+      key == "GetConsoleMode") {
+    if (arg_idx == 0) return 0ULL;
+    if (arg_idx == 1) return 4ULL;  // LPDWORD / PBOOL
+    return std::nullopt;
+  }
+  if (key == "RegOpenKeyExA" || key == "RegOpenKeyExW") {
+    if (arg_idx <= 3) return 0ULL;
+    if (arg_idx == 4) return ptr_sz;  // PHKEY phkResult
+    return std::nullopt;
+  }
+  if (key == "RegCreateKeyExA" || key == "RegCreateKeyExW") {
+    if (arg_idx <= 6) return 0ULL;
+    if (arg_idx == 7) return ptr_sz;  // PHKEY phkResult
+    if (arg_idx == 8) return 4ULL;    // LPDWORD lpdwDisposition
+    return std::nullopt;
+  }
+  if (key == "DeviceIoControl") {
+    if (arg_idx <= 3 || arg_idx == 5) return 0ULL;
+    if (arg_idx == 4) return std::nullopt;  // variable-size lpOutBuffer
+    if (arg_idx == 6) return 4ULL;          // LPDWORD lpBytesReturned
+    if (arg_idx == 7) return overlapped_sz;
+    return std::nullopt;
   }
   return std::nullopt;
 }

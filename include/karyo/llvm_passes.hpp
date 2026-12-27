@@ -57,10 +57,10 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nul
 /// Promotes constant-offset RSP/ESP (`karyo_stack`) accesses from `addrspace(1)` to `addrspace(0)`.
 uint32_t promote_stack(llvm::Module& mod, Arch arch);
 
-/// Promotes target-memory (`addrspace(1)`) loads/stores within `[base_va, base_va + size)` into a local alloca.
+/// Promotes target-memory (`addrspace(1)`) loads/stores/RMWs within `[base_va, base_va + size)` into a local alloca.
 uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t size,
                               const std::string& alloca_name = "karyo_arena", bool zero_init = false,
-                              bool assume_isolated = false);
+                              bool assume_isolated = false, bool thread_private = false);
 
 /// Sound escape-aware intra-block byte-granular store-to-load forwarding for non-escaping allocas.
 uint32_t forward_alloca_loads(llvm::Module& mod);

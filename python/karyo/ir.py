@@ -908,9 +908,12 @@ class LiftedIR:
         name: str = "karyo_arena",
         zero_init: bool = False,
         assume_isolated: bool = False,
+        thread_private: bool = False,
     ) -> int:
         count = int(
-            self._handle.promote_memory_arena(base_va, size, name, zero_init, assume_isolated)
+            self._handle.promote_memory_arena(
+                base_va, size, name, zero_init, assume_isolated, thread_private
+            )
         )
         if count > 0:
             self._sync_workspace()

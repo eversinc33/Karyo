@@ -1,5 +1,6 @@
 #include "eval_walk.hpp"
 
+#include <karyo/win32_abi_db.hpp>
 #include <karyo/x86_reg_layout.hpp>
 
 #include <opcodes.hh>
@@ -46,14 +47,14 @@ std::vector<uint32_t> live_term_successors(const WalkTerminator& term) {
 }
 
 std::optional<VA> capture_unclobbered_ret_va(const EvalWalkEnv& env, const EvalState& st, const WalkPathMeta& meta,
-                                             VA sp_at_call, uint32_t pb, const std::vector<VA>& ptr_args,
+                                             VA sp_at_call, uint32_t pb, const std::vector<CallPtrArg>& ptr_args,
                                              const CallEffect* ce) {
   if (sp_at_call == 0) return std::nullopt;
   auto rv = env.read_concrete_mem_u64(st, meta, sp_at_call, pb);
   if (!rv) return std::nullopt;
   const VA ret_hi = (UINT64_MAX - sp_at_call < pb) ? UINT64_MAX : (sp_at_call + pb);
-  for (VA p : ptr_args) {
-    if (p >= sp_at_call && p < ret_hi) return std::nullopt;
+  for (const auto& pa : ptr_args) {
+    if (pa.va >= sp_at_call && pa.va < ret_hi) return std::nullopt;
   }
   if (ce) {
     for (const auto& [cva, csz] : ce->clobber_ranges) {
@@ -622,8 +623,8 @@ void EvalWalk::trim_inferred_win64_arity(EvalWalkEnv::CallAbiPlan& plan, const E
 }
 
 void EvalWalk::marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPlan& plan, VA site_pc, VA sp_at_call,
-                                 EvalState& st, WalkPathMeta& meta, WalkCall& wcall, std::vector<VA>& out_ptr_args,
-                                 bool& out_has_sym_stack_arg) {
+                                 EvalState& st, WalkPathMeta& meta, WalkCall& wcall,
+                                 std::vector<CallPtrArg>& out_ptr_args, bool& out_has_sym_stack_arg) {
   out_has_sym_stack_arg = false;
   const auto& opts = env_.opts();
   const auto& layout = env_.layout();
@@ -645,7 +646,7 @@ void EvalWalk::marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPla
       if (slot) {
         av = read_reg_or_opaque(st, node_id, slot->first, pb);
         if (auto cv = st.read_known_reg(slot->first, pb)) {
-          out_ptr_args.push_back(*cv);
+          out_ptr_args.push_back(CallPtrArg{static_cast<uint32_t>(a), *cv});
           if (opts.fresh_stack && meta.reg_stack_ptr.contains(slot->first) && env_.is_stack_frame_va(*cv)) {
             arg_stk = true;
             wcall.escaped_stack_arg = true;
@@ -672,7 +673,7 @@ void EvalWalk::marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPla
       const VA slot_va = mask_bits(sp_at_call + slot_off, pbits);
       if (auto cv = env_.read_concrete_mem_u64(st, meta, slot_va, pb)) {
         av = graph_.constant(*cv, pbits);
-        out_ptr_args.push_back(*cv);
+        out_ptr_args.push_back(CallPtrArg{static_cast<uint32_t>(a), *cv});
         if (opts.fresh_stack && meta.mem_stack_ptr.contains(slot_va) && env_.is_stack_frame_va(*cv)) {
           arg_stk = true;
           wcall.escaped_stack_arg = true;
@@ -728,7 +729,7 @@ void EvalWalk::marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPla
 }
 
 void EvalWalk::maybe_mark_dead_call_ret_push(uint32_t node_id, size_t pre_call_effs, VA site_pc, VA call_next_va,
-                                             VA sp_at_call, bool is_call, const std::vector<VA>& ptr_args,
+                                             VA sp_at_call, bool is_call, const std::vector<CallPtrArg>& ptr_args,
                                              bool has_sym_stack_arg, const CallEffect* eff_ptr, const WalkCall& wcall) {
   if (!is_call || has_sym_stack_arg) return;
   if (call_next_va == 0 || site_pc == 0 || sp_at_call == 0 || pre_call_effs == 0) return;
@@ -745,8 +746,8 @@ void EvalWalk::maybe_mark_dead_call_ret_push(uint32_t node_id, size_t pre_call_e
   if (graph_.constant_of(last.value) != mask_bits(call_next_va, pbits)) return;
 
   const VA sp_end = (UINT64_MAX - sp_at_call < pb) ? UINT64_MAX : (sp_at_call + pb);
-  for (VA p : ptr_args) {
-    if (env_.find_arena_index(p, 1) == sidx && p < sp_end) return;
+  for (const auto& pa : ptr_args) {
+    if (env_.find_arena_index(pa.va, 1) == sidx && pa.va < sp_end) return;
   }
   for (ValueId av : wcall.arguments) {
     if (auto cv = graph_.constant_of(av)) {
@@ -765,21 +766,28 @@ void EvalWalk::maybe_mark_dead_call_ret_push(uint32_t node_id, size_t pre_call_e
   last.is_call_ret_push = true;
 }
 
-void EvalWalk::clobber_call_memory(VA sp_at_call, const std::vector<VA>& ptr_args, const CallEffect* eff, EvalState& st,
-                                   WalkPathMeta& meta, WalkCall& wcall) {
+void EvalWalk::clobber_call_memory(VA sp_at_call, const std::vector<CallPtrArg>& ptr_args, const CallEffect* eff,
+                                   EvalState& st, WalkPathMeta& meta, WalkCall& wcall) {
   const auto& opts = env_.opts();
   const uint32_t pb = env_.ptr_bytes();
+  const uint64_t stack_sync_win =
+      (opts.call_boundary.stack_out_param_sync_bytes > 0) ? opts.call_boundary.stack_out_param_sync_bytes : 0x100ULL;
 
   // Clobber memory reachable through pointer arguments.
-  for (VA p : ptr_args) {
+  for (const CallPtrArg& pa : ptr_args) {
+    const VA p = pa.va;
     if (p == 0 || p == opts.sentinel_va) continue;
+    const std::optional<uint64_t> abi_write_bytes =
+        (eff && !eff->symbol_name.empty()) ? win32_api_arg_write_bytes(env_.arch(), eff->symbol_name, pa.arg_idx)
+                                           : std::nullopt;
+    if (abi_write_bytes && *abi_write_bytes == 0) continue;
+
     VA lo = p;
     VA hi = p;
     const int aidx = env_.find_arena_index(p, 1);
     if (aidx >= 0) {
-      const uint64_t win = (aidx == env_.stack_alloca_idx())
-                               ? std::max<uint64_t>(0x100ULL, opts.call_boundary.stack_out_param_sync_bytes)
-                               : 0x100ULL;
+      const uint64_t win =
+          abi_write_bytes ? *abi_write_bytes : ((aidx == env_.stack_alloca_idx()) ? stack_sync_win : 0x100ULL);
       const auto& ar = env_.arenas()[static_cast<size_t>(aidx)];
       uint64_t arena_hi = (UINT64_MAX - ar.base_va < ar.size) ? UINT64_MAX : (ar.base_va + ar.size);
       if (aidx == env_.stack_alloca_idx() && opts.fresh_stack) {
@@ -788,16 +796,17 @@ void EvalWalk::clobber_call_memory(VA sp_at_call, const std::vector<VA>& ptr_arg
       lo = std::max<VA>(p, ar.base_va);
       hi = (UINT64_MAX - p < win) ? arena_hi : std::min<VA>(p + win, arena_hi);
     } else if (env_.is_caller_stack_va(p, 1)) {
-      const uint64_t win = std::max<uint64_t>(0x100ULL, opts.call_boundary.stack_out_param_sync_bytes);
+      const uint64_t win = abi_write_bytes ? *abi_write_bytes : stack_sync_win;
       const VA frame_hi = env_.stack_frame_end();
       lo = p;
       hi = (UINT64_MAX - p < win) ? frame_hi : std::min<VA>(p + win, frame_hi);
     } else {
       const SectionInfo* sec = env_.image().section_at(p);
       if (!sec || (!wcall.clobber_constant_memory && env_.image().is_readonly(p))) continue;
+      const uint64_t win = abi_write_bytes ? *abi_write_bytes : 0x400ULL;
       lo = p;
       const VA sec_end = (UINT64_MAX - sec->va < sec->virtual_size) ? UINT64_MAX : (sec->va + sec->virtual_size);
-      hi = (UINT64_MAX - p < 0x400ULL) ? sec_end : std::min<VA>(p + 0x400ULL, sec_end);
+      hi = (UINT64_MAX - p < win) ? sec_end : std::min<VA>(p + win, sec_end);
     }
     if (sp_at_call != 0 && lo < sp_at_call && sp_at_call < hi) hi = sp_at_call;
     if (lo >= hi) continue;
@@ -1015,7 +1024,7 @@ void EvalWalk::apply_external_call(uint32_t node_id, const CallEffect& eff, VA t
   wcall.clobber_constant_memory = eff.clobber_constant_memory || is_const_memory_clobbering_api(eff.symbol_name);
 
   const size_t pre_call_effs = nodes_[node_id].effects.size();
-  std::vector<VA> ptr_args;
+  std::vector<CallPtrArg> ptr_args;
   bool has_sym_stack_arg = false;
   marshal_call_args(node_id, plan, site_pc, sp_at_call, st, meta, wcall, ptr_args, has_sym_stack_arg);
   maybe_mark_dead_call_ret_push(node_id, pre_call_effs, site_pc, call_next_va, sp_at_call, is_call, ptr_args,
@@ -1075,7 +1084,7 @@ void EvalWalk::apply_indirect_call(uint32_t node_id, ValueId target_val, int ari
                                                   is_const_memory_clobbering_api(eff_override->symbol_name))
                                                : true;
 
-  std::vector<VA> ptr_args;
+  std::vector<CallPtrArg> ptr_args;
   bool has_sym_stack_arg = false;
   marshal_call_args(node_id, plan, site_pc, sp_at_call, st, meta, wcall, ptr_args, has_sym_stack_arg);
   maybe_mark_dead_call_ret_push(node_id, pre_call_effs, site_pc, call_next_va, sp_at_call, is_call, ptr_args,

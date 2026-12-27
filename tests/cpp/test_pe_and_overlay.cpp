@@ -161,6 +161,29 @@ TEST(OverlayMapTest, LayeringMutabilityAndSerialization) {
   EXPECT_FALSE(ov.mark_const_range(0x900000, 16, "unmapped"));
   EXPECT_EQ(ov.layer_count(), layers_before);
 
+  // Win32 ABI out-param byte-width table: read-only inputs = 0, fixed scalar/struct out-params = exact width,
+  // variable-size output buffers and unknown APIs = std::nullopt (fail closed).
+  EXPECT_EQ(karyo::win32_api_arg_write_bytes(karyo::Arch::X86_64, "__karyo_iat_WriteFile", 0),
+            std::optional<uint64_t>(0));
+  EXPECT_EQ(karyo::win32_api_arg_write_bytes(karyo::Arch::X86_64, "__karyo_iat_WriteFile", 1),
+            std::optional<uint64_t>(0));
+  EXPECT_EQ(karyo::win32_api_arg_write_bytes(karyo::Arch::X86_64, "__karyo_iat_WriteFile", 3),
+            std::optional<uint64_t>(4));
+  EXPECT_EQ(karyo::win32_api_arg_write_bytes(karyo::Arch::X86_64, "__karyo_iat_WriteFile", 4),
+            std::optional<uint64_t>(32));
+  EXPECT_EQ(karyo::win32_api_arg_write_bytes(karyo::Arch::X86, "_WriteFile@20", 4), std::optional<uint64_t>(20));
+  EXPECT_EQ(karyo::win32_api_arg_write_bytes(karyo::Arch::X86, "__karyo_iat__WriteFile@20", 3),
+            std::optional<uint64_t>(4));
+  EXPECT_EQ(karyo::win32_api_arg_write_bytes(karyo::Arch::X86, "__karyo_iat__WriteFile@20", 4),
+            std::optional<uint64_t>(20));
+  EXPECT_FALSE(karyo::win32_api_arg_write_bytes(karyo::Arch::X86_64, "ReadFile", 1).has_value());
+  EXPECT_EQ(karyo::win32_api_arg_write_bytes(karyo::Arch::X86_64, "ReadFile", 3), std::optional<uint64_t>(4));
+  EXPECT_EQ(karyo::win32_api_arg_write_bytes(karyo::Arch::X86_64, "RegOpenKeyExW", 4), std::optional<uint64_t>(8));
+  EXPECT_EQ(karyo::win32_api_arg_write_bytes(karyo::Arch::X86, "RegOpenKeyExW", 4), std::optional<uint64_t>(4));
+  EXPECT_EQ(karyo::win32_api_arg_write_bytes(karyo::Arch::X86_64, "QueryPerformanceCounter", 0),
+            std::optional<uint64_t>(8));
+  EXPECT_FALSE(karyo::win32_api_arg_write_bytes(karyo::Arch::X86_64, "NotARealWin32Api999", 0).has_value());
+
   // Round-trip binary serialization
   auto blob = ov.serialize();
   auto restored = karyo::OverlayMap::deserialize(blob);

@@ -297,8 +297,8 @@ struct CallBoundarySpec {
   /// 1 target = open switch with 1 case, >1 = multi-case open switch).
   std::unordered_map<VA, std::vector<VA>> force_succ;
 
-  /// Minimum clobber window (bytes) applied around concrete stack pointer arguments across external calls.
-  uint64_t stack_out_param_sync_bytes = 32;
+  /// Stack-pointer out-param clobber window in bytes (`0` = 256B default; overridden by exact Win32 ABI widths).
+  uint64_t stack_out_param_sync_bytes = 0;
 
   /// Opt-in: automatically classify MSVC `__security_check_cookie` targets matching the PE Load Config cookie as no-op
   /// helpers.

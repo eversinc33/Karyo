@@ -9206,3 +9206,160 @@ TEST(EvalWalkTest, CallEffectPreservedFlagsAndVoidRetReg) {
     EXPECT_EQ(ir.find("ret i32 4660"), std::string::npos) << ir;
   }
 }
+
+TEST(EvalWalkTest, StackOutParamSyncWindowAndWin32ExactClobberWidths) {
+  const VA base = 0x140001000ULL;
+
+  // (a) `WriteFile(h, &buf, 4, &written, NULL)` under DEFAULT `stack_out_param_sync_bytes = 0` (256B fail-closed):
+  //     `&written` at `[rsp+0x40]`, saved VM context `0x11223344` only **4 bytes higher** at `[rsp+0x44]`,
+  //     and read-only `&buf` at `[rsp+0x30]`:
+  //     - `WriteFile` arg 3 clobbers ONLY `[rsp+0x40, rsp+0x44)` (4 bytes), so `[rsp+0x44]` survives as `0x11223344`!
+  //     - `WriteFile` arg 1 (`lpBuffer`) is read-only (0 write bytes), so `[rsp+0x30]` survives as `0x22`!
+  //     - Adversarial check: reading `[rsp+0x40]` after `WriteFile` MUST NOT fold stale pre-call `0x77`!
+  {
+    auto build_writefile_case = [&](bool read_written_slot) {
+      std::vector<uint8_t> code;
+      // sub rsp, 0x68
+      code.insert(code.end(), {0x48, 0x83, 0xEC, 0x68});
+      // mov dword ptr [rsp+0x30], 0x22 (read-only lpBuffer)
+      code.insert(code.end(), {0xC7, 0x44, 0x24, 0x30, 0x22, 0x00, 0x00, 0x00});
+      // mov dword ptr [rsp+0x40], 0x77 (lpNumberOfBytesWritten out-param)
+      code.insert(code.end(), {0xC7, 0x44, 0x24, 0x40, 0x77, 0x00, 0x00, 0x00});
+      // mov dword ptr [rsp+0x44], 0x11223344 (immediately adjacent 4 bytes past &written!)
+      code.insert(code.end(), {0xC7, 0x44, 0x24, 0x44, 0x44, 0x33, 0x22, 0x11});
+      // lea rdx, [rsp+0x30]; mov r8d, 4; lea r9, [rsp+0x40]; mov qword ptr [rsp+0x20], 0
+      code.insert(code.end(), {0x48, 0x8D, 0x54, 0x24, 0x30});
+      code.insert(code.end(), {0x41, 0xB8, 0x04, 0x00, 0x00, 0x00});
+      code.insert(code.end(), {0x4C, 0x8D, 0x4C, 0x24, 0x40});
+      code.insert(code.end(), {0x48, 0xC7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00});
+      // call base + 0x80
+      const uint32_t call_next_off = static_cast<uint32_t>(code.size() + 5);
+      const int32_t rel = static_cast<int32_t>(0x80u - call_next_off);
+      code.push_back(0xE8);
+      for (int i = 0; i < 4; ++i)
+        code.push_back(static_cast<uint8_t>((rel >> (8 * i)) & 0xFF));
+      if (read_written_slot) {
+        code.insert(code.end(), {0x8B, 0x44, 0x24, 0x40});  // mov eax, [rsp+0x40]
+      } else {
+        code.insert(code.end(), {0x8B, 0x44, 0x24, 0x44});  // mov eax, [rsp+0x44]
+        code.insert(code.end(), {0x03, 0x44, 0x24, 0x30});  // add eax, [rsp+0x30]
+      }
+      code.insert(code.end(), {0x48, 0x83, 0xC4, 0x68, 0xC3});  // add rsp, 0x68; ret
+      code.resize(0x80, 0x90);
+      code.push_back(0xC3);
+      return code;
+    };
+
+    auto run_wf = [&](bool read_written_slot) {
+      WalkHarness h(build_pe64(build_writefile_case(read_written_slot), {}));
+      ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+      ConcolicOptions opts;
+      opts.entry_va = base;
+      opts.num_args = 1;
+      opts.post_opt.level = ConcolicOptLevel::Full;
+      CallEffect wf;
+      wf.symbol_name = "__karyo_iat_WriteFile";
+      wf.arity = 5;
+      opts.call_boundary.callee_effects[base + 0x80] = wf;
+      return ex.explore(h.ov, opts).module->to_ir_string();
+    };
+
+    // 0x11223344 + 0x22 = 0x11223366 = 287454054 (proves exact 4B write + 0B read-only lpBuffer under 256B default).
+    const std::string ir_adj = run_wf(/*read_written_slot=*/false);
+    EXPECT_NE(ir_adj.find("ret i64 287454054"), std::string::npos) << ir_adj;
+    // Reading `[rsp+0x40]` MUST NOT fold stale pre-call 0x77 (119).
+    const std::string ir_out = run_wf(/*read_written_slot=*/true);
+    EXPECT_EQ(ir_out.find("ret i64 119"), std::string::npos) << ir_out;
+  }
+
+  // (b) Adversarial default-window soundness: `ReadFile(h, &buf, 128, &nread, NULL)` under DEFAULT
+  //     `stack_out_param_sync_bytes = 0` (256B fail-closed):
+  //     arg 1 (`&buf` at `[rsp+0x28]`) is a variable-size output buffer (`std::nullopt`), so reading
+  //     `[rsp+0x68]` (64 bytes into `&buf`) MUST NOT fold to stale pre-call `0x55`!
+  {
+    std::vector<uint8_t> code;
+    code.insert(code.end(), {0x48, 0x81, 0xEC, 0xC8, 0x00, 0x00, 0x00});              // sub rsp, 0xC8
+    code.insert(code.end(), {0xC7, 0x44, 0x24, 0x68, 0x55, 0x00, 0x00, 0x00});        // [rsp+0x68] = 0x55
+    code.insert(code.end(), {0x48, 0x8D, 0x54, 0x24, 0x28});                          // lea rdx, [rsp+0x28]
+    code.insert(code.end(), {0x41, 0xB8, 0x80, 0x00, 0x00, 0x00});                    // mov r8d, 128
+    code.insert(code.end(), {0x4C, 0x8D, 0x8C, 0x24, 0xB0, 0x00, 0x00, 0x00});        // lea r9, [rsp+0xB0]
+    code.insert(code.end(), {0x48, 0xC7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00});  // [rsp+0x20] = 0
+    const uint32_t call_next_off = static_cast<uint32_t>(code.size() + 5);
+    const int32_t rel = static_cast<int32_t>(0x80u - call_next_off);
+    code.push_back(0xE8);
+    for (int i = 0; i < 4; ++i)
+      code.push_back(static_cast<uint8_t>((rel >> (8 * i)) & 0xFF));
+    code.insert(code.end(), {0x8B, 0x44, 0x24, 0x68});                          // mov eax, [rsp+0x68]
+    code.insert(code.end(), {0x48, 0x81, 0xC4, 0xC8, 0x00, 0x00, 0x00, 0xC3});  // add rsp, 0xC8; ret
+    code.resize(0x80, 0x90);
+    code.push_back(0xC3);
+
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    CallEffect rf;
+    rf.symbol_name = "__karyo_iat_ReadFile";
+    rf.arity = 5;
+    opts.call_boundary.callee_effects[base + 0x80] = rf;
+
+    const std::string ir = ex.explore(h.ov, opts).module->to_ir_string();
+    EXPECT_EQ(ir.find("ret i64 85"), std::string::npos) << ir;
+  }
+
+  // (c) Custom unknown external helper with `stack_out_param_sync_bytes = 8`:
+  //     passing `[rsp+0x20]` clobbers `[rsp+0x20, rsp+0x28)` (8 bytes) while preserving `[rsp+0x28]`!
+  //     Adversarial checks:
+  //     - Reading `[rsp+0x20]` after the call MUST NOT fold to stale `0x11111111`.
+  //     - Setting `stack_out_param_sync_bytes = 0` falls back to conservative 256B, clobbering `[rsp+0x28]` too!
+  {
+    auto build_case = [&](bool read_at_28) {
+      std::vector<uint8_t> code;
+      code.insert(code.end(), {0x48, 0x83, 0xEC, 0x48});                                // sub rsp, 0x48
+      code.insert(code.end(), {0x48, 0xC7, 0x44, 0x24, 0x20, 0x11, 0x11, 0x11, 0x11});  // [rsp+0x20] = 0x11111111
+      code.insert(code.end(), {0x48, 0xC7, 0x44, 0x24, 0x28, 0x22, 0x22, 0x22, 0x22});  // [rsp+0x28] = 0x22222222
+      code.insert(code.end(), {0x48, 0x8D, 0x4C, 0x24, 0x20});                          // lea rcx, [rsp+0x20]
+      const uint32_t call_next_off = static_cast<uint32_t>(code.size() + 5);
+      const int32_t rel = static_cast<int32_t>(0x60u - call_next_off);
+      code.push_back(0xE8);
+      for (int i = 0; i < 4; ++i)
+        code.push_back(static_cast<uint8_t>((rel >> (8 * i)) & 0xFF));
+      if (read_at_28) {
+        code.insert(code.end(), {0x48, 0x8B, 0x44, 0x24, 0x28});  // mov rax, [rsp+0x28]
+      } else {
+        code.insert(code.end(), {0x48, 0x8B, 0x44, 0x24, 0x20});  // mov rax, [rsp+0x20]
+      }
+      code.insert(code.end(), {0x48, 0x83, 0xC4, 0x48, 0xC3});  // add rsp, 0x48; ret
+      code.resize(0x60, 0x90);
+      code.push_back(0xC3);
+      return code;
+    };
+
+    auto run_case = [&](bool read_at_28, uint64_t sync_bytes) {
+      WalkHarness h(build_pe64(build_case(read_at_28), {}));
+      ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+      ConcolicOptions opts;
+      opts.entry_va = base;
+      opts.num_args = 0;
+      opts.post_opt.level = ConcolicOptLevel::Full;
+      opts.call_boundary.stack_out_param_sync_bytes = sync_bytes;
+      CallEffect eff;
+      eff.symbol_name = "custom_out8_helper";
+      eff.arity = 1;
+      opts.call_boundary.callee_effects[base + 0x60] = eff;
+      return ex.explore(h.ov, opts).module->to_ir_string();
+    };
+
+    // With sync_bytes = 8: [rsp+0x28] survives (0x22222222 = 572662306), [rsp+0x20] is clobbered.
+    const std::string ir_keep28 = run_case(/*read_at_28=*/true, 8);
+    EXPECT_NE(ir_keep28.find("ret i64 572662306"), std::string::npos) << ir_keep28;
+    const std::string ir_clob20 = run_case(/*read_at_28=*/false, 8);
+    EXPECT_EQ(ir_clob20.find("ret i64 286331153"), std::string::npos) << ir_clob20;
+
+    // With sync_bytes = 0 (default conservative 256B): [rsp+0x28] is also clobbered!
+    const std::string ir_clob28_zero = run_case(/*read_at_28=*/true, 0);
+    EXPECT_EQ(ir_clob28_zero.find("ret i64 572662306"), std::string::npos) << ir_clob28_zero;
+  }
+}

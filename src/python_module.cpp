@@ -1991,12 +1991,12 @@ NB_MODULE(_karyo_native, m) {
       .def(
           "promote_memory_arena",
           [](karyo::LiftedModule& mod, karyo::VA base_va, uint32_t size, const std::string& name, bool zero_init,
-             bool assume_isolated) {
+             bool assume_isolated, bool thread_private) {
             return karyo::passes::promote_memory_arena(mod.module(), mod.arch(), base_va, size, name, zero_init,
-                                                       assume_isolated);
+                                                       assume_isolated, thread_private);
           },
           nb::arg("base_va"), nb::arg("size"), nb::arg("name") = "karyo_arena", nb::arg("zero_init") = false,
-          nb::arg("assume_isolated") = false)
+          nb::arg("assume_isolated") = false, nb::arg("thread_private") = false)
       .def("cleanup_split_phis",
            [](karyo::LiftedModule& mod) { return karyo::passes::cleanup_split_phis(mod.module()); })
       .def("strip_dead_timing", [](karyo::LiftedModule& mod) { return karyo::passes::strip_dead_timing(mod.module()); })

@@ -539,6 +539,10 @@ struct WalkSwitchCase {
   uint64_t value = 0;
   uint32_t target_node = 0;
 };
+struct CallPtrArg {
+  uint32_t arg_idx = 0;
+  VA va = 0;
+};
 
 struct WalkTerminator {
   enum class Kind : uint8_t {
@@ -986,14 +990,13 @@ class EvalWalk {
 
   bool is_unwritten_win64_arg_reg(const EvalState& st, uint32_t reg_off, int arg_idx, bool is_tail_sentinel) const;
   void trim_inferred_win64_arity(EvalWalkEnv::CallAbiPlan& plan, const EvalState& st, bool is_tail_sentinel) const;
-
   void marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPlan& plan, VA site_pc, VA sp_at_call,
-                         EvalState& st, WalkPathMeta& meta, WalkCall& wcall, std::vector<VA>& out_ptr_args,
+                         EvalState& st, WalkPathMeta& meta, WalkCall& wcall, std::vector<CallPtrArg>& out_ptr_args,
                          bool& out_has_sym_stack_arg);
   void maybe_mark_dead_call_ret_push(uint32_t node_id, size_t pre_call_effs, VA site_pc, VA call_next_va, VA sp_at_call,
-                                     bool is_call, const std::vector<VA>& ptr_args, bool has_sym_stack_arg,
+                                     bool is_call, const std::vector<CallPtrArg>& ptr_args, bool has_sym_stack_arg,
                                      const CallEffect* eff_ptr, const WalkCall& wcall);
-  void clobber_call_memory(VA sp_at_call, const std::vector<VA>& ptr_args, const CallEffect* eff, EvalState& st,
+  void clobber_call_memory(VA sp_at_call, const std::vector<CallPtrArg>& ptr_args, const CallEffect* eff, EvalState& st,
                            WalkPathMeta& meta, WalkCall& wcall);
   void clobber_call_regs_and_record_return(uint32_t node_id, const EvalWalkEnv::CallAbiPlan& plan,
                                            const std::vector<std::string>& preserved_regs, uint32_t raw_ret_bits,
@@ -1001,18 +1004,15 @@ class EvalWalk {
   void apply_external_call(uint32_t node_id, const CallEffect& eff, VA target_va, VA site_pc, VA call_next_va,
                            bool is_call, EvalState& st, WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
                            const ValueFacts::Constraints& constraints);
-
   void apply_indirect_call(uint32_t node_id, ValueId target_val, int arity, VA site_pc, VA call_next_va,
                            bool is_tail_sentinel, const CallEffect* eff_override, bool is_call,
                            const std::optional<WalkRetMeta>& ret_meta, EvalState& st, WalkPathMeta& meta,
                            const std::map<ValueId, uint64_t>& known, const ValueFacts::Constraints& constraints);
-
   void pop_and_continue_after_call(uint32_t node_id, VA site_pc, VA call_next_va, ValueId call_res_lo,
                                    bool call_res_is_stack_ptr, uint32_t extra_pop, bool is_call, EvalState& st,
                                    WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
                                    const ValueFacts::Constraints& constraints,
                                    std::optional<VA> pre_call_ret_va = std::nullopt, VA pre_call_sp = 0);
-
   void emit_open_indirect_switch(
       uint32_t node_id, VA site_pc, VA call_next_va, WalkIndirectXferKind xfer_kind, ValueId target_val,
       const std::vector<VA>& targets, bool keep_open_default, bool exhaustive, const EvalState& st,

@@ -382,3 +382,26 @@ entry:
     assert ir2._version > ver2_before
     assert ir2.graph() is not graph2_before
     assert "ret i64 %x" in ir2.text
+
+
+def test_promote_memory_arena_thread_private_lowers_atomicrmw_xchg() -> None:
+    ir_txt = """
+define i64 @sub_140001000(i64 %a, i64 %b) {
+entry:
+  store i64 %a, ptr addrspace(1) inttoptr (i64 87960931268608 to ptr addrspace(1)), align 1
+  %old = atomicrmw xchg ptr addrspace(1) inttoptr (i64 87960931268608 to ptr addrspace(1)), i64 %b seq_cst, align 1
+  %cur = load i64, ptr addrspace(1) inttoptr (i64 87960931268608 to ptr addrspace(1)), align 1
+  %res = add i64 %old, %cur
+  ret i64 %res
+}
+"""
+    ir_priv = karyo.module_from_ir(ir_txt, arch="x86_64", entry_va=0x140001000)
+    assert ir_priv.promote_memory_arena(0x5000000FF000, 0x1000, name="stk", zero_init=True, thread_private=True) >= 3
+    assert "atomicrmw" not in ir_priv.text
+    ir_priv.run_passes([passes.ForwardAllocaLoads, passes.SROA, passes.InstCombine, passes.DCE])
+    assert "alloca" not in ir_priv.text
+
+    # Default `thread_private=False` preserves `atomicrmw`.
+    ir_shared = karyo.module_from_ir(ir_txt, arch="x86_64", entry_va=0x140001000)
+    assert ir_shared.promote_memory_arena(0x5000000FF000, 0x1000, name="stk", zero_init=True) >= 3
+    assert "atomicrmw xchg" in ir_shared.text
