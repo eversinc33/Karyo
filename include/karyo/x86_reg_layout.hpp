@@ -211,6 +211,13 @@ inline constexpr std::array<const char*, 6> kX86CoreStatusFlags = {
     "CF", "PF", "AF", "ZF", "SF", "OF",
 };
 
+/// Canonical group aliases referring to the full x86/x86-64 status-flags register.
+inline constexpr std::array<const char*, 3> kX86FlagsGroupNames = {
+    "RFLAGS",
+    "EFLAGS",
+    "FLAGS",
+};
+
 /// Status flags lifted as canonical allocas in LLVMLifter (core status flags plus direction flag DF).
 inline constexpr std::array<const char*, 7> kX86LiftedFlags = {
     "CF", "PF", "AF", "ZF", "SF", "OF", "DF",

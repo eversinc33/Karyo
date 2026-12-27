@@ -234,8 +234,11 @@ std::vector<InstructionInfo> Disassembler::disassemble_range(const OverlayMap& m
   return out;
 }
 
-CFG Disassembler::build_cfg(const OverlayMap& mem, VA entry_va,
-                            const std::unordered_map<VA, std::vector<VA>>& extra_edges, size_t max_blocks) const {
+namespace {
+
+CFG build_cfg_impl(const Disassembler& disasm, const OverlayMap& mem, VA entry_va,
+                   const std::unordered_map<VA, std::vector<VA>>& extra_edges, size_t max_blocks, size_t max_insns,
+                   size_t* out_decoded_insns) {
   CFG cfg;
   cfg.entry_va = entry_va;
 
@@ -254,14 +257,13 @@ CFG Disassembler::build_cfg(const OverlayMap& mem, VA entry_va,
   leaders.insert(entry_va);
   enqueue(entry_va);
 
-  constexpr size_t kMaxInsnsPerFunc = 32768;
-  while (!worklist.empty() && insn_map.size() < kMaxInsnsPerFunc) {
+  while (!worklist.empty() && insn_map.size() < max_insns) {
     VA cur = worklist.front();
     worklist.pop();
 
-    while (insn_map.size() < kMaxInsnsPerFunc) {
+    while (insn_map.size() < max_insns) {
       if (insn_map.contains(cur)) break;
-      auto insn = decode_one(mem, cur);
+      auto insn = disasm.decode_one(mem, cur);
       if (!insn || insn->length == 0) break;
 
       VA next_va = cur + insn->length;
@@ -401,10 +403,21 @@ CFG Disassembler::build_cfg(const OverlayMap& mem, VA entry_va,
         bb.successors.end());
   }
 
+  if (out_decoded_insns) {
+    *out_decoded_insns = insn_map.size();
+  }
   cfg.reachable_leaders = static_cast<uint32_t>(leaders.size());
-  cfg.budget_truncated = dropped_blocks || (insn_map.size() >= kMaxInsnsPerFunc);
+  cfg.budget_truncated = dropped_blocks || (insn_map.size() >= max_insns);
   cfg.truncated = cfg.budget_truncated || !cfg.unresolved_indirect_blocks.empty();
   return cfg;
+}
+
+}  // namespace
+
+CFG Disassembler::build_cfg(const OverlayMap& mem, VA entry_va,
+                            const std::unordered_map<VA, std::vector<VA>>& extra_edges, size_t max_blocks) const {
+  constexpr size_t kMaxInsnsPerFunc = 32768;
+  return build_cfg_impl(*this, mem, entry_va, extra_edges, max_blocks, kMaxInsnsPerFunc, nullptr);
 }
 
 std::vector<FunctionInfo> Disassembler::discover_functions(const PEImage& image, const OverlayMap& mem) const {
@@ -451,19 +464,25 @@ std::vector<FunctionInfo> Disassembler::discover_functions(const PEImage& image,
     add_func(pf.va, pf.name.empty() ? hex_name(pf.va) : pf.name, pf.size_hint, "pdata");
   }
 
-  // 3b. When `.pdata` is absent (PE32 or stripped PE32+), scan executable sections for
-  // common function prologues and valid `E8 rel32` direct call targets so indirect-entry
-  // binaries (e.g. mixed-mode/packed stubs) still yield a rich function list.
+  // 3b. When `.pdata` is absent (PE32 or stripped PE32+), scan reasonably sized executable
+  // sections for common function prologues and valid `E8 rel32` direct call targets so
+  // indirect-entry binaries still yield a useful function list without stalling on multi-MB
+  // VM/protector sections.
   if (pdata_funcs.empty()) {
+    constexpr uint64_t kMaxHeuristicSectionBytes = 2ULL * 1024ULL * 1024ULL;
+    constexpr size_t kMaxHeuristicFuncs = 2048;
     auto is_boundary_byte = [](uint8_t b) {
       return b == 0xC3 || b == 0xCC || b == 0x90;  // ret / int3 / nop padding
     };
     for (const auto& sec : image.sections()) {
-      if (!image.is_executable(sec.va) || sec.virtual_size == 0) continue;
+      if (funcs.size() >= kMaxHeuristicFuncs) break;
+      if (!image.is_executable(sec.va) || sec.virtual_size == 0 || sec.virtual_size > kMaxHeuristicSectionBytes) {
+        continue;
+      }
       auto bytes = mem.read(sec.va, static_cast<size_t>(sec.virtual_size));
       if (!bytes || bytes->size() < 4) continue;
       const auto& b = *bytes;
-      for (size_t i = 0; i + 4 <= b.size(); ++i) {
+      for (size_t i = 0; i + 4 <= b.size() && funcs.size() < kMaxHeuristicFuncs; ++i) {
         VA cur_va = sec.va + i;
         bool at_boundary = (i == 0) || is_boundary_byte(b[i - 1]) || ((cur_va & 0xF) == 0);
         if (at_boundary) {
@@ -519,19 +538,37 @@ std::vector<FunctionInfo> Disassembler::discover_functions(const PEImage& image,
     }
   }
 
-  // 4. Direct call targets discovered by walking known functions
+  // 4. Direct call targets discovered by walking known functions.
+  //    Seed entry point and exports first so high-VA entries are never starved by lower-VA .pdata/prologue tables.
   std::queue<VA> scan_queue;
   std::unordered_set<VA> scanned;
+  for (const auto& [va, fi] : funcs) {
+    if ((fi.source == "entry" || fi.source == "export") && scanned.insert(va).second) {
+      scan_queue.push(va);
+    }
+  }
   for (const auto& [va, _] : funcs) {
-    scan_queue.push(va);
-    scanned.insert(va);
+    if (scanned.insert(va).second) {
+      scan_queue.push(va);
+    }
   }
 
   constexpr size_t kMaxAutoDiscover = 8192;
-  while (!scan_queue.empty() && funcs.size() < kMaxAutoDiscover) {
+  constexpr size_t kMaxDiscoverCfgScans = 512;
+  constexpr size_t kMaxDiscoverTotalInsns = 65536;
+  constexpr size_t kMaxDiscoverFuncInsns = 2048;
+  size_t cfg_scans = 0;
+  size_t total_decoded_insns = 0;
+  while (!scan_queue.empty() && funcs.size() < kMaxAutoDiscover && cfg_scans < kMaxDiscoverCfgScans &&
+         total_decoded_insns < kMaxDiscoverTotalInsns) {
     VA fva = scan_queue.front();
     scan_queue.pop();
-    CFG cfg = build_cfg(mem, fva, {}, 512);
+    ++cfg_scans;
+    const size_t remaining_insns = kMaxDiscoverTotalInsns - total_decoded_insns;
+    const size_t per_func_insns = std::min<size_t>(kMaxDiscoverFuncInsns, remaining_insns);
+    size_t decoded_in_func = 0;
+    CFG cfg = build_cfg_impl(*this, mem, fva, {}, /*max_blocks=*/512, per_func_insns, &decoded_in_func);
+    total_decoded_insns += decoded_in_func;
     for (const auto& [_, bb] : cfg.blocks) {
       for (const auto& insn : bb.instructions) {
         if (insn.is_call && insn.direct_target && image.is_executable(*insn.direct_target)) {

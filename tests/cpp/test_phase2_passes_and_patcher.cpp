@@ -18589,6 +18589,109 @@ entry:
     const std::string out = lm->to_ir_string();
     EXPECT_NE(out.find("call i64 @__karyo_iat_ZwClose(i64 %hmod)"), std::string::npos) << out;
   }
+
+  // (i) Reject `ReplaceSymbolAddr` on already-named direct calls (unused or used) and unused calls,
+  //     preserving the call and rolling back multi-op transactions atomically.
+  {
+    const std::string ir = R"(
+define i64 @direct_exit_guard(i64 %a, i64 %b) {
+entry:
+  %sum = add i64 %a, %b
+  %unused_other = call i64 @sub_140002000(i64 %sum)
+  %used_same = call i64 @__karyo_iat_WriteFile(i64 %sum)
+  %exit_ret = tail call i64 @__karyo_iat_ExitProcess(i64 %used_same, i64 %b, i64 0, i64 0)
+  call void @llvm.trap()
+  unreachable
+}
+declare i64 @sub_140002000(i64)
+declare i64 @__karyo_iat_WriteFile(i64)
+declare i64 @__karyo_iat_ExitProcess(i64, i64, i64, i64)
+declare void @llvm.trap()
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    const std::string before = lm->to_ir_string();
+    auto find_idx = [&](const std::string& nm) -> uint32_t {
+      const auto blks = lm->inspect_blocks();
+      for (const auto& inst : blks[0].insts) {
+        if (inst.name == nm) return inst.inst_index;
+      }
+      return UINT32_MAX;
+    };
+    const uint32_t sum_idx = find_idx("%sum");
+    const uint32_t other_idx = find_idx("%unused_other");
+    const uint32_t write_idx = find_idx("%used_same");
+    const uint32_t exit_idx = find_idx("%exit_ret");
+    ASSERT_NE(sum_idx, UINT32_MAX);
+    ASSERT_NE(other_idx, UINT32_MAX);
+    ASSERT_NE(write_idx, UINT32_MAX);
+    ASSERT_NE(exit_idx, UINT32_MAX);
+
+    // Direct call already targeting `@__karyo_iat_ExitProcess` (unused return).
+    EXPECT_THROW(lm->replace_symbol_addr(0, exit_idx, "__karyo_iat_ExitProcess", true), std::invalid_argument);
+    // Direct call already targeting `@__karyo_iat_WriteFile` (even with a live return-value use).
+    EXPECT_THROW(lm->replace_symbol_addr(0, write_idx, "__karyo_iat_WriteFile", true), std::invalid_argument);
+    // Unused call targeting a different symbol must NOT be silently erased.
+    EXPECT_THROW(lm->replace_symbol_addr(0, other_idx, "__karyo_iat_CloseHandle", true), std::invalid_argument);
+
+    // Multi-op transaction with a valid ReplaceConst + invalid ReplaceSymbolAddr rolls back cleanly.
+    karyo::IRTransactionOp good_op;
+    good_op.kind = karyo::IRTransactionOpKind::ReplaceConst;
+    good_op.bb_index = 0;
+    good_op.inst_index = sum_idx;
+    good_op.const_value = 42;
+    karyo::IRTransactionOp bad_op;
+    bad_op.kind = karyo::IRTransactionOpKind::ReplaceSymbolAddr;
+    bad_op.bb_index = 0;
+    bad_op.inst_index = exit_idx;
+    bad_op.str_arg1 = "__karyo_iat_ExitProcess";
+    EXPECT_THROW(lm->apply_transaction({good_op, bad_op}), std::invalid_argument);
+    EXPECT_EQ(lm->to_ir_string(), before);
+
+    // Chained multi-op WeakTrackingVH bypass: Op 0 rewrites indirect `%r = call %fp(...)` into a direct
+    // `@__karyo_iat_ExitProcess` call; Op 1 targeting `%r` with `"__karyo_iat_ExitProcess"` MUST reject
+    // and roll back the entire transaction rather than erasing the newly-created direct call.
+    const std::string chain_bypass_ir = R"(
+define i64 @chain_direct_exit(i64 %a, i64 %code) {
+entry:
+  %addr = call i64 @resolve_api(i64 %a)
+  %fp = inttoptr i64 %addr to ptr
+  %r = call i64 %fp(i64 %code, i64 0, i64 0, i64 0)
+  %out = add i64 %r, 1
+  ret i64 %out
+}
+declare i64 @resolve_api(i64)
+)";
+    auto lm_cb = karyo::LiftedModule::from_ir(chain_bypass_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm_cb, nullptr);
+    const auto cb_blks = lm_cb->inspect_blocks();
+    uint32_t addr_idx = UINT32_MAX;
+    uint32_t r_idx = UINT32_MAX;
+    for (const auto& inst : cb_blks[0].insts) {
+      if (inst.name == "%addr") addr_idx = inst.inst_index;
+      if (inst.name == "%r") r_idx = inst.inst_index;
+    }
+    ASSERT_NE(addr_idx, UINT32_MAX);
+    ASSERT_NE(r_idx, UINT32_MAX);
+    karyo::IRTransactionOp cb_op0;
+    cb_op0.kind = karyo::IRTransactionOpKind::ReplaceSymbolAddr;
+    cb_op0.bb_index = 0;
+    cb_op0.inst_index = addr_idx;
+    cb_op0.str_arg1 = "__karyo_iat_ExitProcess";
+    karyo::IRTransactionOp cb_op1;
+    cb_op1.kind = karyo::IRTransactionOpKind::ReplaceSymbolAddr;
+    cb_op1.bb_index = 0;
+    cb_op1.inst_index = r_idx;
+    cb_op1.str_arg1 = "__karyo_iat_ExitProcess";
+    EXPECT_THROW(lm_cb->apply_transaction({cb_op0, cb_op1}), std::invalid_argument);
+    std::string cb_err;
+    ASSERT_TRUE(lm_cb->verify(&cb_err)) << cb_err;
+    const std::string cb_after = lm_cb->to_ir_string();
+    EXPECT_NE(cb_after.find("call i64 @resolve_api(i64 %a)"), std::string::npos) << cb_after;
+    EXPECT_NE(cb_after.find("call i64 %fp(i64 %code, i64 0, i64 0, i64 0)"), std::string::npos) << cb_after;
+    EXPECT_NE(cb_after.find("%out = add i64 %r, 1"), std::string::npos) << cb_after;
+    EXPECT_EQ(cb_after.find("@__karyo_iat_ExitProcess"), std::string::npos) << cb_after;
+  }
 }
 
 TEST(Phase2PassTest, OverlayFoldMixedConstNonConstSelectLoweringAndGuards) {

@@ -996,9 +996,8 @@ class EvalWalk {
   void clobber_call_memory(VA sp_at_call, const std::vector<VA>& ptr_args, const CallEffect* eff, EvalState& st,
                            WalkPathMeta& meta, WalkCall& wcall);
   void clobber_call_regs_and_record_return(uint32_t node_id, const EvalWalkEnv::CallAbiPlan& plan,
-                                           const std::vector<std::string>& preserved_regs, EvalState& st,
-                                           WalkPathMeta& meta, WalkCall& wcall);
-
+                                           const std::vector<std::string>& preserved_regs, uint32_t raw_ret_bits,
+                                           EvalState& st, WalkPathMeta& meta, WalkCall& wcall);
   void apply_external_call(uint32_t node_id, const CallEffect& eff, VA target_va, VA site_pc, VA call_next_va,
                            bool is_call, EvalState& st, WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
                            const ValueFacts::Constraints& constraints);
@@ -1009,8 +1008,9 @@ class EvalWalk {
                            const std::map<ValueId, uint64_t>& known, const ValueFacts::Constraints& constraints);
 
   void pop_and_continue_after_call(uint32_t node_id, VA site_pc, VA call_next_va, ValueId call_res_lo,
-                                   uint32_t extra_pop, bool is_call, EvalState& st, WalkPathMeta& meta,
-                                   const std::map<ValueId, uint64_t>& known, const ValueFacts::Constraints& constraints,
+                                   bool call_res_is_stack_ptr, uint32_t extra_pop, bool is_call, EvalState& st,
+                                   WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
+                                   const ValueFacts::Constraints& constraints,
                                    std::optional<VA> pre_call_ret_va = std::nullopt, VA pre_call_sp = 0);
 
   void emit_open_indirect_switch(

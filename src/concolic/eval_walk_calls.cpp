@@ -381,7 +381,8 @@ void EvalWalk::handle_control_transfer(uint32_t node_id, VA site_pc, VA call_nex
                         env_.overlay().is_mapped(target, 1) ? "internal_ret" : "unmapped", target, 0});
       }
       const ValueId rv = read_reg_or_opaque(st, node_id, env_.layout().ret_off(), pb);
-      pop_and_continue_after_call(node_id, site_pc, call_next_va, rv, /*extra_pop=*/0, is_call, st, meta, known,
+      const bool rv_stk = opts.fresh_stack && meta.reg_stack_ptr.contains(env_.layout().ret_off());
+      pop_and_continue_after_call(node_id, site_pc, call_next_va, rv, rv_stk, /*extra_pop=*/0, is_call, st, meta, known,
                                   constraints);
       return;
     }
@@ -857,8 +858,9 @@ void EvalWalk::clobber_call_memory(VA sp_at_call, const std::vector<VA>& ptr_arg
 }
 
 void EvalWalk::clobber_call_regs_and_record_return(uint32_t node_id, const EvalWalkEnv::CallAbiPlan& plan,
-                                                   const std::vector<std::string>& preserved_regs, EvalState& st,
-                                                   WalkPathMeta& meta, WalkCall& wcall) {
+                                                   const std::vector<std::string>& preserved_regs,
+                                                   uint32_t raw_ret_bits, EvalState& st, WalkPathMeta& meta,
+                                                   WalkCall& wcall) {
   const auto& opts = env_.opts();
   const auto& layout = env_.layout();
   const uint32_t pb = env_.ptr_bytes();
@@ -902,8 +904,11 @@ void EvalWalk::clobber_call_regs_and_record_return(uint32_t node_id, const EvalW
     for (const char* vr : volatile_gprs(env_.arch()))
       clobber_reg_name(vr, true);
   }
-  for (const char* fl : kX86CoreStatusFlags)
-    clobber_reg_name(fl, false);
+  const bool keep_all_flags = std::any_of(kX86FlagsGroupNames.begin(), kX86FlagsGroupNames.end(),
+                                          [&](const char* nm) { return keep.contains(nm); });
+  for (const char* fl : kX86CoreStatusFlags) {
+    if (!keep_all_flags && !keep.contains(fl)) clobber_reg_name(fl, false);
+  }
 
   const uint32_t vol_vecs = X86SimdLayout::volatile_vec_count(env_.arch());
   const uint32_t max_vecs = X86SimdLayout::max_vec_regs(env_.arch());
@@ -931,18 +936,25 @@ void EvalWalk::clobber_call_regs_and_record_return(uint32_t node_id, const EvalW
   }
 
   // Record return register(s) (`RAX`/`EAX`, plus `EDX` for x86 64-bit returns).
-  const ValueId ret_lo =
-      alloc_unknown(pbits, UnknownOrigin{UnknownOrigin::Kind::CallResult, node_id, 0, 0, layout.ret_off(), pb, 0});
-  wcall.result_lo = ret_lo;
-  erase_u32_range(meta.reg_stack_ptr, layout.ret_off(), pb);
-  erase_iat_u32(meta.reg_iat_slot, layout.ret_off(), pb, pb);
-  for (uint32_t i = 0; i < pb; ++i)
-    meta.reg_stack_taint.erase(layout.ret_off() + i);
-  st.write_reg(graph_, layout.ret_off(), pb, ret_lo);
-  if (opts.fresh_stack && meta.stack_addr_escaped) {
-    stack_derived_values_.insert(ret_lo);
+  // When `raw_ret_bits == 0` (unspecified/void return), `plan` does not inherit an x86 64-bit
+  // `EDX:EAX` return, and the return register is explicitly listed in `preserved_regs`, keep its
+  // pre-call value and metadata intact.
+  const bool preserve_ret_lo =
+      (raw_ret_bits == 0) && !(env_.arch() == Arch::X86 && plan.ret_bits == 64) && keep.contains(layout.ret_name());
+  if (!preserve_ret_lo) {
+    const ValueId ret_lo =
+        alloc_unknown(pbits, UnknownOrigin{UnknownOrigin::Kind::CallResult, node_id, 0, 0, layout.ret_off(), pb, 0});
+    wcall.result_lo = ret_lo;
+    erase_u32_range(meta.reg_stack_ptr, layout.ret_off(), pb);
+    erase_iat_u32(meta.reg_iat_slot, layout.ret_off(), pb, pb);
     for (uint32_t i = 0; i < pb; ++i)
-      meta.reg_stack_taint.insert(layout.ret_off() + i);
+      meta.reg_stack_taint.erase(layout.ret_off() + i);
+    st.write_reg(graph_, layout.ret_off(), pb, ret_lo);
+    if (opts.fresh_stack && meta.stack_addr_escaped) {
+      stack_derived_values_.insert(ret_lo);
+      for (uint32_t i = 0; i < pb; ++i)
+        meta.reg_stack_taint.insert(layout.ret_off() + i);
+    }
   }
 
   if (env_.arch() == Arch::X86 && plan.ret_bits == 64) {
@@ -1018,13 +1030,16 @@ void EvalWalk::apply_external_call(uint32_t node_id, const CallEffect& eff, VA t
   const std::optional<VA> pre_call_ret_va = capture_unclobbered_ret_va(env_, st, meta, sp_at_call, pb, ptr_args, &eff);
 
   clobber_call_memory(sp_at_call, ptr_args, &eff, st, meta, wcall);
-  clobber_call_regs_and_record_return(node_id, plan, eff.preserved_regs, st, meta, wcall);
+  clobber_call_regs_and_record_return(node_id, plan, eff.preserved_regs, eff.ret_bits, st, meta, wcall);
 
-  const ValueId ret_lo = wcall.result_lo;
+  const bool ret_preserved = (wcall.result_lo == 0);
+  const ValueId ret_lo = ret_preserved ? read_reg_or_opaque(st, node_id, env_.layout().ret_off(), pb) : wcall.result_lo;
+  const bool ret_is_stk =
+      ret_preserved && env_.opts().fresh_stack && meta.reg_stack_ptr.contains(env_.layout().ret_off());
   nodes_[node_id].call = std::move(wcall);
   meta.branch_tag = 0;
-  pop_and_continue_after_call(node_id, site_pc, call_next_va, ret_lo, plan.stdcall_pop, is_call, st, meta, known,
-                              constraints, pre_call_ret_va, sp_at_call);
+  pop_and_continue_after_call(node_id, site_pc, call_next_va, ret_lo, ret_is_stk, plan.stdcall_pop, is_call, st, meta,
+                              known, constraints, pre_call_ret_va, sp_at_call);
 }
 
 void EvalWalk::apply_indirect_call(uint32_t node_id, ValueId target_val, int arity, VA site_pc, VA call_next_va,
@@ -1086,19 +1101,22 @@ void EvalWalk::apply_indirect_call(uint32_t node_id, ValueId target_val, int ari
 
   clobber_call_memory(sp_at_call, ptr_args, eff_override, st, meta, wcall);
   static const std::vector<std::string> kNoPreserved;
-  clobber_call_regs_and_record_return(node_id, plan, eff_override ? eff_override->preserved_regs : kNoPreserved, st,
-                                      meta, wcall);
+  clobber_call_regs_and_record_return(node_id, plan, eff_override ? eff_override->preserved_regs : kNoPreserved,
+                                      eff_override ? eff_override->ret_bits : 0u, st, meta, wcall);
 
-  const ValueId ret_lo = wcall.result_lo;
+  const bool ret_preserved = (wcall.result_lo == 0);
+  const ValueId ret_lo = ret_preserved ? read_reg_or_opaque(st, node_id, env_.layout().ret_off(), pb) : wcall.result_lo;
+  const bool ret_is_stk =
+      ret_preserved && env_.opts().fresh_stack && meta.reg_stack_ptr.contains(env_.layout().ret_off());
   nodes_[node_id].call = std::move(wcall);
   meta.branch_tag = 0;
-  pop_and_continue_after_call(node_id, site_pc, call_next_va, ret_lo, plan.stdcall_pop, is_call, st, meta, known,
-                              constraints, pre_call_ret_va, sp_at_call);
+  pop_and_continue_after_call(node_id, site_pc, call_next_va, ret_lo, ret_is_stk, plan.stdcall_pop, is_call, st, meta,
+                              known, constraints, pre_call_ret_va, sp_at_call);
 }
 
 void EvalWalk::pop_and_continue_after_call(uint32_t node_id, VA site_pc, VA call_next_va, ValueId call_res_lo,
-                                           uint32_t extra_pop, bool is_call, EvalState& st, WalkPathMeta& meta,
-                                           const std::map<ValueId, uint64_t>& known,
+                                           bool call_res_is_stack_ptr, uint32_t extra_pop, bool is_call, EvalState& st,
+                                           WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
                                            const ValueFacts::Constraints& constraints,
                                            std::optional<VA> pre_call_ret_va, VA pre_call_sp) {
   const auto& opts = env_.opts();
@@ -1170,7 +1188,7 @@ void EvalWalk::pop_and_continue_after_call(uint32_t node_id, VA site_pc, VA call
                                                         "vm_exit_sentinel", opts.sentinel_va, 0});
         nodes_[node_id].term.kind = WalkTerminator::Kind::Return;
         nodes_[node_id].term.return_value = call_res_lo;
-        nodes_[node_id].term.return_is_stack_ptr = false;
+        nodes_[node_id].term.return_is_stack_ptr = call_res_is_stack_ptr;
         return;
       }
       const uint32_t tid = route_to_target(node_id, /*edge_tag=*/0, ret_addr, st, meta, known, constraints);

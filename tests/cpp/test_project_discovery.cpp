@@ -434,3 +434,185 @@ TEST(ProjectDiscoveryTest, ConcolicWalkProfileExternalCalls) {
   EXPECT_TRUE(pure_it->abi_known);
   EXPECT_TRUE(pure_it->preserves_const_overlay);
 }
+
+TEST(ProjectDiscoveryTest, DiscoverFunctionsSkipsOversizedVmSectionAndBoundsScan) {
+  // Synthetic PE64 without `.pdata` containing a small `.text` (entry + direct callee) and a
+  // >2 MB executable `.vm0` section packed with repeating prologue/call byte patterns.
+  constexpr uint32_t kHeaderSz = 0x400u;
+  constexpr uint32_t kSmallTextSz = 0x200u;
+  constexpr uint32_t kBigVmSz = 3u * 1024u * 1024u;  // 3 MB (> 2 MB heuristic scan cap)
+  constexpr uint32_t kTextFileOff = kHeaderSz;
+  constexpr uint32_t kVmFileOff = kTextFileOff + kSmallTextSz;
+  constexpr uint32_t kVmRva = 0x2000u;
+  constexpr uint32_t kImgSz = kVmRva + kBigVmSz;
+
+  std::vector<uint8_t> pe(kVmFileOff + kBigVmSz, 0);
+  auto write_u16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
+  auto write_u32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
+  auto write_u64 = [&](size_t off, uint64_t v) { std::memcpy(pe.data() + off, &v, 8); };
+
+  pe[0] = 'M';
+  pe[1] = 'Z';
+  write_u32(0x3C, 0x80);
+  const size_t nt = 0x80;
+  pe[nt] = 'P';
+  pe[nt + 1] = 'E';
+  const size_t coff = nt + 4;
+  write_u16(coff + 0, 0x8664);
+  write_u16(coff + 2, 2);  // .text + .vm0
+  write_u16(coff + 16, 0xF0);
+  write_u16(coff + 18, 0x0022);
+  const size_t opt = coff + 20;
+  write_u16(opt + 0, 0x020B);
+  write_u32(opt + 16, kTextRva);
+  write_u64(opt + 24, kImageBase);
+  write_u32(opt + 32, 0x1000);
+  write_u32(opt + 36, 0x200);
+  write_u16(opt + 40, 6);
+  write_u16(opt + 48, 6);
+  write_u32(opt + 56, kImgSz);
+  write_u32(opt + 60, kHeaderSz);
+  write_u16(opt + 68, 3);
+  write_u32(opt + 108, 16);
+
+  auto write_sec = [&](size_t idx, const char* name, uint32_t rva, uint32_t sz, uint32_t foff) {
+    const size_t sh = opt + 0xF0 + idx * 40;
+    std::memcpy(pe.data() + sh, name, std::strlen(name));
+    write_u32(sh + 8, sz);
+    write_u32(sh + 12, rva);
+    write_u32(sh + 16, sz);
+    write_u32(sh + 20, foff);
+    write_u32(sh + 36, 0x60000020u);
+  };
+  write_sec(0, ".text", kTextRva, kSmallTextSz, kTextFileOff);
+  write_sec(1, ".vm0", kVmRva, kBigVmSz, kVmFileOff);
+
+  // .text: entry at 0x1000 calls helper at 0x1020 and returns.
+  std::memset(pe.data() + kTextFileOff, 0xCC, kSmallTextSz);
+  const std::vector<uint8_t> entry_bytes = {0xE8, 0x1B, 0x00, 0x00, 0x00, 0xC3};
+  std::memcpy(pe.data() + kTextFileOff, entry_bytes.data(), entry_bytes.size());
+  pe[kTextFileOff + 0x20] = 0xC3;
+
+  // Fill 3 MB .vm0 with repeating `sub rsp, 0x28; ret` prologues (16-byte aligned).
+  std::memset(pe.data() + kVmFileOff, 0xCC, kBigVmSz);
+  for (size_t off = 0; off + 16 <= kBigVmSz; off += 16) {
+    pe[kVmFileOff + off + 0] = 0x48;
+    pe[kVmFileOff + off + 1] = 0x83;
+    pe[kVmFileOff + off + 2] = 0xEC;
+    pe[kVmFileOff + off + 3] = 0x28;
+    pe[kVmFileOff + off + 4] = 0xC3;
+  }
+
+  auto img = karyo::PEImage::load_bytes(pe, "oversized_vm.exe");
+  ASSERT_NE(img, nullptr);
+  karyo::Disassembler disasm(img->arch());
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto funcs = disasm.discover_functions(*img, img->base_overlay());
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+  // Entry and direct callee in `.text` must be found; oversized `.vm0` must not explode discovery.
+  bool found_entry = false;
+  bool found_callee = false;
+  for (const auto& f : funcs) {
+    if (f.va == kTextVa) found_entry = true;
+    if (f.va == kTextVa + 0x20) found_callee = true;
+    EXPECT_LT(f.va, kImageBase + kVmRva) << "oversized .vm0 should be skipped by heuristic byte scan";
+  }
+  EXPECT_TRUE(found_entry);
+  EXPECT_TRUE(found_callee);
+  EXPECT_LT(elapsed_ms, 2000);
+}
+
+TEST(ProjectDiscoveryTest, DiscoverFunctionsPrioritizesHighVaEntryOverManyPdataEntries) {
+  // Synthetic PE64 with 600 lower-VA `.pdata` entries (> 512 CFG scan cap) and `AddressOfEntryPoint`
+  // at a higher VA calling a non-`.pdata` helper. Entry point must be scanned first so its direct
+  // callee is discovered instead of being starved by lower-VA `.pdata` functions.
+  constexpr uint32_t kHeaderSz = 0x400u;
+  constexpr uint32_t kTextSz = 0x4000u;
+  constexpr uint32_t kPdataSz = 0x2000u;
+  constexpr uint32_t kRdataSz = 0x200u;
+  constexpr uint32_t kPdataRvaLocal = 0x5000u;
+  constexpr uint32_t kRdataRvaLocal = 0x7000u;
+  constexpr uint32_t kImgSz = 0x8000u;
+  constexpr uint32_t kTextFileOff = kHeaderSz;
+  constexpr uint32_t kPdataFileOff = kTextFileOff + kTextSz;
+  constexpr uint32_t kRdataFileOff = kPdataFileOff + kPdataSz;
+  constexpr uint32_t kNumLowPdata = 600u;
+  constexpr uint32_t kEntryOff = 0x3800u;
+  constexpr uint32_t kCalleeOff = 0x3820u;
+
+  std::vector<uint8_t> pe(kRdataFileOff + kRdataSz, 0);
+  auto write_u16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
+  auto write_u32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
+  auto write_u64 = [&](size_t off, uint64_t v) { std::memcpy(pe.data() + off, &v, 8); };
+
+  pe[0] = 'M';
+  pe[1] = 'Z';
+  write_u32(0x3C, 0x80);
+  const size_t nt = 0x80;
+  pe[nt] = 'P';
+  pe[nt + 1] = 'E';
+  const size_t coff = nt + 4;
+  write_u16(coff + 0, 0x8664);
+  write_u16(coff + 2, 3);  // .text, .pdata, .rdata
+  write_u16(coff + 16, 0xF0);
+  write_u16(coff + 18, 0x0022);
+  const size_t opt = coff + 20;
+  write_u16(opt + 0, 0x020B);
+  write_u32(opt + 16, kTextRva + kEntryOff);
+  write_u64(opt + 24, kImageBase);
+  write_u32(opt + 32, 0x1000);
+  write_u32(opt + 36, 0x200);
+  write_u16(opt + 40, 6);
+  write_u16(opt + 48, 6);
+  write_u32(opt + 56, kImgSz);
+  write_u32(opt + 60, kHeaderSz);
+  write_u16(opt + 68, 3);
+  write_u32(opt + 108, 16);
+  write_u32(opt + 112 + 3 * 8, kPdataRvaLocal);
+  write_u32(opt + 112 + 3 * 8 + 4, kNumLowPdata * 12u);
+
+  auto write_sec = [&](size_t idx, const char* name, uint32_t rva, uint32_t sz, uint32_t foff, uint32_t chars) {
+    const size_t sh = opt + 0xF0 + idx * 40;
+    std::memcpy(pe.data() + sh, name, std::strlen(name));
+    write_u32(sh + 8, sz);
+    write_u32(sh + 12, rva);
+    write_u32(sh + 16, sz);
+    write_u32(sh + 20, foff);
+    write_u32(sh + 36, chars);
+  };
+  write_sec(0, ".text", kTextRva, kTextSz, kTextFileOff, 0x60000020u);
+  write_sec(1, ".pdata", kPdataRvaLocal, kPdataSz, kPdataFileOff, 0x40000040u);
+  write_sec(2, ".rdata", kRdataRvaLocal, kRdataSz, kRdataFileOff, 0x40000040u);
+
+  std::memset(pe.data() + kTextFileOff, 0xCC, kTextSz);
+  for (uint32_t i = 0; i < kNumLowPdata; ++i) {
+    const uint32_t off = i * 16u;
+    pe[kTextFileOff + off] = 0xC3;
+    write_u32(kPdataFileOff + i * 12u + 0, kTextRva + off);
+    write_u32(kPdataFileOff + i * 12u + 4, kTextRva + off + 1);
+    write_u32(kPdataFileOff + i * 12u + 8, kRdataRvaLocal);
+  }
+  const std::vector<uint8_t> entry_bytes = {0xE8, 0x1B, 0x00, 0x00, 0x00, 0xC3};
+  std::memcpy(pe.data() + kTextFileOff + kEntryOff, entry_bytes.data(), entry_bytes.size());
+  pe[kTextFileOff + kCalleeOff] = 0xC3;
+  pe[kRdataFileOff] = 0x01;
+
+  auto img = karyo::PEImage::load_bytes(pe, "high_entry.exe");
+  ASSERT_NE(img, nullptr);
+  karyo::Disassembler disasm(img->arch());
+  const auto funcs = disasm.discover_functions(*img, img->base_overlay());
+
+  const karyo::VA entry_va = kTextVa + kEntryOff;
+  const karyo::VA callee_va = kTextVa + kCalleeOff;
+  bool found_entry = false;
+  bool found_callee = false;
+  for (const auto& f : funcs) {
+    if (f.va == entry_va) found_entry = true;
+    if (f.va == callee_va) found_callee = true;
+  }
+  EXPECT_TRUE(found_entry);
+  EXPECT_TRUE(found_callee) << "high-VA entry_point must not be starved by >512 lower-VA .pdata entries";
+}

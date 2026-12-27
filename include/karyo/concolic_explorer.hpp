@@ -180,7 +180,7 @@ struct CallEffect {
   int arity = 4;
   uint32_t stdcall_pop_bytes = 0;
   X86CallingConv calling_conv = X86CallingConv::Auto;
-  /// Return value width in bits (`0` = default pointer width; `64` on x86 models an `EDX:EAX` pair).
+  /// Return bits (`0` = ptr width, or preserved if `RAX`/`EAX` is in `preserved_regs`; `64` on x86 = `EDX:EAX`).
   uint32_t ret_bits = 0;
   bool is_noreturn = false;
   bool is_variadic = false;
@@ -189,7 +189,7 @@ struct CallEffect {
   /// `WriteProcessMemory` / self-modifying code), preventing `karyo.preserves_const_overlay` from being attached.
   bool clobber_constant_memory = false;
   std::vector<std::pair<VA, uint64_t>> clobber_ranges;
-  /// Register names preserved across this call (empty = standard Win64 / x86 callee-saved ABI).
+  /// Preserved regs/flags (empty = Win64/x86 ABI; supports GPR/SIMD/x87, `CF..OF`, and `RFLAGS`/`EFLAGS`/`FLAGS`).
   std::vector<std::string> preserved_regs;
 };
 

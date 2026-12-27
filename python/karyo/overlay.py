@@ -53,12 +53,18 @@ class OverlayMap:
         return self._handle.find_pattern(pattern, start_va, end_va, max_hits)
 
     def mark_const(self, va: int, size: int, label: str = "const_mark") -> bool:
+        """Re-label an already-mapped `[va, va + size)` span as `Constant` (returns `False` if unmapped or empty).
+
+        Start from `proj.overlay` (or populate bytes via `add_*`) before calling `mark_const`.
+        """
         return bool(self._handle.mark_const(va, size, label))
 
     def mark_mutable(self, va: int, size: int, label: str = "mutable_mark") -> bool:
+        """Re-label an already-mapped `[va, va + size)` span as `Mutable` (returns `False` if unmapped or empty)."""
         return bool(self._handle.mark_mutable(va, size, label))
 
     def mark_volatile(self, va: int, size: int, label: str = "volatile_mark") -> bool:
+        """Re-label an already-mapped `[va, va + size)` span as `Volatile` (returns `False` if unmapped or empty)."""
         return bool(self._handle.mark_volatile(va, size, label))
 
     def read(self, va: int, size: int, *, const_only: bool = False) -> Optional[bytes]:

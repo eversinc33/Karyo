@@ -153,6 +153,14 @@ TEST(OverlayMapTest, LayeringMutabilityAndSerialization) {
   EXPECT_TRUE(ov.is_constant(0x1000, 4));
   EXPECT_EQ(ov.read_const_uint(0x1000, 4).value(), 0x04BBAA01u);
 
+  // Zero-size and unmapped ranges must fail closed (return false without adding empty regions).
+  const size_t layers_before = ov.layer_count();
+  EXPECT_FALSE(ov.mark_const_range(0x1000, 0, "empty_const"));
+  EXPECT_FALSE(ov.mark_mutable_range(0x1000, 0, "empty_mut"));
+  EXPECT_FALSE(ov.mark_volatile_range(0x1000, 0, "empty_vol"));
+  EXPECT_FALSE(ov.mark_const_range(0x900000, 16, "unmapped"));
+  EXPECT_EQ(ov.layer_count(), layers_before);
+
   // Round-trip binary serialization
   auto blob = ov.serialize();
   auto restored = karyo::OverlayMap::deserialize(blob);

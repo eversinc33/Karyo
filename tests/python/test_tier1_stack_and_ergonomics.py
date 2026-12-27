@@ -11,6 +11,8 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
+import pytest
+
 import karyo
 from karyo import passes
 
@@ -238,6 +240,34 @@ entry:
         tx.replace_symbol_addr(c_by_name["%sym"], "__karyo_iat_ZwClose")
     assert chained.verify() == (True, "")
     assert "call i64 @__karyo_iat_ZwClose(i64 %hmod)" in chained.text
+
+    # Reject already-named direct `@__karyo_iat_ExitProcess` call without deleting it.
+    direct_exit_txt = """
+define void @sub_140001000(i64 %code, i64 %j1, i64 %j2, i64 %j3) {
+entry:
+  %r = tail call i64 @__karyo_iat_ExitProcess(i64 %code, i64 %j1, i64 %j2, i64 %j3)
+  call void @llvm.trap()
+  unreachable
+}
+declare i64 @__karyo_iat_ExitProcess(i64, i64, i64, i64)
+declare void @llvm.trap()
+"""
+    direct_exit = karyo.module_from_ir(direct_exit_txt, arch="x86_64", entry_va=0x140001000)
+    exit_ins = next(ins for ins in direct_exit.graph().instructions() if ins.opcode == "call" and ins.callee == "__karyo_iat_ExitProcess")
+    before_txt = direct_exit.text
+    with pytest.raises((ValueError, RuntimeError)):
+        with direct_exit.edit() as tx:
+            tx.replace_symbol_addr(exit_ins, "__karyo_iat_ExitProcess")
+    assert direct_exit.text == before_txt
+    assert "@__karyo_iat_ExitProcess" in direct_exit.text
+
+    # OverlayMap.mark_const fails closed on unmapped or zero-size spans.
+    ov = karyo.OverlayMap()
+    assert not ov.mark_const(0x140002000, 16)
+    ov.add_mutable(0x140002000, b"\x01\x02\x03\x04")
+    assert not ov.mark_const(0x140002000, 0)
+    assert ov.mark_const(0x140002000, 4)
+    assert ov.read_const_uint(0x140002000, 4) == 0x04030201
 
 
 def test_cycle_probe_guard_and_probe_resume_ir_state_opt_out(tmp_path: Path) -> None:

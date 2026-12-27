@@ -8980,3 +8980,229 @@ TEST(EvalWalkTest, Win64EntryParamTrimmingWhenNumArgsLessThanFour) {
     EXPECT_EQ(fn->arg_size(), 4u) << rep.module->to_ir_string();
   }
 }
+
+TEST(EvalWalkTest, CallEffectPreservedFlagsAndVoidRetReg) {
+  const VA base = 0x140001000ULL;
+  const VA base32 = 0x00401000ULL;
+
+  // (a) Win64 direct call with `ret_bits = 0` and `preserved_regs = {"RAX", "RFLAGS"}`:
+  //     preserves `RAX = 0x1234` and `ZF = 1` across the call (zero `clobber_reg` calls).
+  {
+    std::vector<uint8_t> code = {
+        0xB8, 0x34, 0x12, 0x00, 0x00,  // mov eax, 0x1234
+        0x39, 0xC9,                    // cmp ecx, ecx (ZF=1, CF=0)
+        0xE8, 0x14, 0x00, 0x00, 0x00,  // call base + 0x20 (next = base + 0x0C)
+        0x75, 0x01,                    // jnz +1 (bad)
+        0xC3,                          // ret (returns preserved 0x1234)
+        0xB8, 0xEF, 0xBE, 0xAD, 0xDE,  // bad: mov eax, 0xDEADBEEF
+        0xC3,                          // ret
+    };
+    code.resize(0x20, 0x90);
+    code.push_back(0xC3);  // helper stub at base + 0x20
+
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    CallEffect eff;
+    eff.symbol_name = "print_hello";
+    eff.arity = 0;
+    eff.ret_bits = 0;
+    eff.preserved_regs = {"RAX", "RFLAGS"};
+    opts.call_boundary.callee_effects[base + 0x20] = eff;
+
+    ConcolicReport rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_NE(ir.find("@print_hello()"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("ret i64 4660"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("3735928559"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("@karyo.intrinsic.clobber_reg"), std::string::npos) << ir;
+
+    // Adversarial negative: explicit `ret_bits = 64` MUST still overwrite `RAX` even when `"RAX"` is listed.
+    opts.call_boundary.callee_effects[base + 0x20].ret_bits = 64;
+    ConcolicReport rep_clob = ex.explore(h.ov, opts);
+    ASSERT_NE(rep_clob.module, nullptr);
+    const std::string ir_clob = rep_clob.module->to_ir_string();
+    EXPECT_NE(ir_clob.find("@print_hello()"), std::string::npos) << ir_clob;
+    EXPECT_EQ(ir_clob.find("ret i64 4660"), std::string::npos) << ir_clob;
+  }
+
+  // (b) Selective flag preservation: `preserved_regs = {"RAX", "ZF"}` preserves `ZF` while still clobbering `CF`.
+  {
+    std::vector<uint8_t> code = {
+        0xB8, 0x05, 0x00, 0x00, 0x00,  // mov eax, 5
+        0x39, 0xC9,                    // cmp ecx, ecx (ZF=1, CF=0)
+        0xE8, 0x14, 0x00, 0x00, 0x00,  // call base + 0x20
+        0x75, 0x05,                    // jnz bad
+        0x48, 0x11, 0xC0,              // adc rax, rax (depends on CF!)
+        0xC3,                          // ret
+        0x31, 0xC0,                    // bad: xor eax, eax
+        0xC3,                          // ret
+    };
+    code.resize(0x20, 0x90);
+    code.push_back(0xC3);
+
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    CallEffect eff;
+    eff.symbol_name = "keep_zf_only";
+    eff.arity = 0;
+    eff.ret_bits = 0;
+    eff.preserved_regs = {"RAX", "ZF"};
+    opts.call_boundary.callee_effects[base + 0x20] = eff;
+
+    ConcolicReport rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    const std::string ir = rep.module->to_ir_string();
+    // `ZF` stayed 1 so `bad` (`ret i64 0`) was pruned, while `CF` was clobbered so `adc rax, rax` must NOT fold to 10.
+    EXPECT_EQ(ir.find("ret i64 0"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("ret i64 10"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("@karyo.intrinsic.clobber_reg"), std::string::npos) << ir;
+  }
+
+  // (c) Direct tail call returning to `sentinel_va` with `ret_bits = 0` and `preserved_regs = {"RAX"}`
+  //     must return the preserved pre-call `RAX` value cleanly (never invalid ValueId 0).
+  {
+    std::vector<uint8_t> code = {
+        0xB8, 0xAA, 0x55, 0x00, 0x00,  // mov eax, 0x55AA
+        0xE9, 0x16, 0x00, 0x00, 0x00,  // jmp base + 0x20 (tail call)
+    };
+    code.resize(0x20, 0x90);
+    code.push_back(0xC3);
+
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    CallEffect eff;
+    eff.symbol_name = "void_tail_helper";
+    eff.arity = 0;
+    eff.ret_bits = 0;
+    eff.preserved_regs = {"RAX", "RFLAGS"};
+    opts.call_boundary.callee_effects[base + 0x20] = eff;
+
+    ConcolicReport rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string err;
+    ASSERT_TRUE(rep.module->verify(&err)) << err;
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_NE(ir.find("@void_tail_helper()"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("ret i64 21930"), std::string::npos) << ir;
+  }
+
+  // (d) Indirect call (`site_effects`) with `ret_bits = 0` and `preserved_regs = {"RAX", "RFLAGS"}`.
+  {
+    const std::vector<uint8_t> code = {
+        0xB8, 0x77, 0x00, 0x00, 0x00,  // mov eax, 0x77
+        0x39, 0xC9,                    // cmp ecx, ecx (ZF=1)
+        0xFF, 0xD1,                    // call rcx (at base + 7)
+        0x75, 0x01,                    // jnz +1
+        0xC3,                          // ret (0x77 = 119)
+        0x31, 0xC0,                    // xor eax, eax
+        0xC3,                          // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    CallEffect eff;
+    eff.arity = 0;
+    eff.ret_bits = 0;
+    eff.preserved_regs = {"RAX", "RFLAGS"};
+    opts.call_boundary.site_effects[base + 7] = eff;
+
+    ConcolicReport rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_NE(ir.find("ret i64 119"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("ret i64 0"), std::string::npos) << ir;
+  }
+
+  // (e) x86-32: `ret_bits = 0` with `preserved_regs = {"EAX", "EFLAGS"}` preserves `EAX` and flags;
+  //     explicit `ret_bits = 32` still overwrites `EAX`.
+  {
+    std::vector<uint8_t> code32 = {
+        0xB8, 0x42, 0x00, 0x00, 0x00,  // mov eax, 0x42
+        0x39, 0xC0,                    // cmp eax, eax (ZF=1)
+        0xE8, 0x14, 0x00, 0x00, 0x00,  // call base32 + 0x20
+        0x75, 0x01,                    // jnz +1
+        0xC3,                          // ret (0x42 = 66)
+        0x31, 0xC0,                    // xor eax, eax
+        0xC3,                          // ret
+    };
+    code32.resize(0x20, 0x90);
+    code32.push_back(0xC3);
+
+    WalkHarness h(build_pe32(code32));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base32;
+    opts.num_args = 0;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    CallEffect eff;
+    eff.symbol_name = "void_x86_helper";
+    eff.arity = 0;
+    eff.ret_bits = 0;
+    eff.preserved_regs = {"EAX", "EFLAGS"};
+    opts.call_boundary.callee_effects[base32 + 0x20] = eff;
+
+    ConcolicReport rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_NE(ir.find("ret i32 66"), std::string::npos) << ir;
+
+    opts.call_boundary.callee_effects[base32 + 0x20].ret_bits = 32;
+    ConcolicReport rep_clob = ex.explore(h.ov, opts);
+    ASSERT_NE(rep_clob.module, nullptr);
+    EXPECT_EQ(rep_clob.module->to_ir_string().find("ret i32 66"), std::string::npos) << rep_clob.module->to_ir_string();
+  }
+
+  // (f) Adversarial x86-32: call site 1 caches `helper_i64` with `ret_bits = 64` (`EDX:EAX`),
+  //     and call site 2 calls the same symbol with `ret_bits = 0` and `preserved_regs = {"EAX"}`.
+  //     Because `plan.ret_bits == 64` is inherited from `existing_sig`, `EAX` MUST NOT stay stale
+  //     while `EDX` is overwritten (no split `EDX:EAX` return).
+  {
+    std::vector<uint8_t> code32 = {
+        0xE8, 0x1B, 0x00, 0x00, 0x00,  // call base32 + 0x20 (site 1: caches ret_bits=64)
+        0xB8, 0x34, 0x12, 0x00, 0x00,  // mov eax, 0x1234
+        0xE8, 0x11, 0x00, 0x00, 0x00,  // call base32 + 0x20 (site 2: ret_bits=0, preserved_regs={"EAX"})
+        0xC3,                          // ret (must NOT fold to 0x1234!)
+    };
+    code32.resize(0x20, 0x90);
+    code32.push_back(0xC3);
+
+    WalkHarness h(build_pe32(code32));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base32;
+    opts.num_args = 0;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    CallEffect eff1;
+    eff1.symbol_name = "helper_i64";
+    eff1.arity = 0;
+    eff1.ret_bits = 64;
+    CallEffect eff2;
+    eff2.symbol_name = "helper_i64";
+    eff2.arity = 0;
+    eff2.ret_bits = 0;
+    eff2.preserved_regs = {"EAX"};
+    opts.call_boundary.site_effects[base32 + 0] = eff1;
+    opts.call_boundary.site_effects[base32 + 10] = eff2;
+
+    ConcolicReport rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_EQ(ir.find("ret i32 4660"), std::string::npos) << ir;
+  }
+}

@@ -44,6 +44,9 @@ void OverlayMap::add_region(VA va, std::vector<uint8_t> data, MemoryMutability m
 }
 
 bool OverlayMap::mark_const_range(VA va, size_t size, std::string label) {
+  if (size == 0) {
+    return false;
+  }
   auto bytes = read(va, size);
   if (!bytes) {
     return false;
@@ -53,6 +56,9 @@ bool OverlayMap::mark_const_range(VA va, size_t size, std::string label) {
 }
 
 bool OverlayMap::mark_mutable_range(VA va, size_t size, std::string label) {
+  if (size == 0) {
+    return false;
+  }
   auto bytes = read(va, size);
   if (!bytes) {
     return false;
@@ -62,6 +68,9 @@ bool OverlayMap::mark_mutable_range(VA va, size_t size, std::string label) {
 }
 
 bool OverlayMap::mark_volatile_range(VA va, size_t size, std::string label) {
+  if (size == 0) {
+    return false;
+  }
   auto bytes = read(va, size);
   if (!bytes) {
     return false;

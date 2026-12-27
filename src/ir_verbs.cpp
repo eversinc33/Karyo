@@ -450,8 +450,19 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
         if (!I->getType()->isIntegerTy()) {
           throw std::invalid_argument("ReplaceSymbolAddr requires an integer-typed instruction");
         }
-        if (strip_leading_at(op.str_arg1).empty()) {
+        const std::string sym_name = strip_leading_at(op.str_arg1);
+        if (sym_name.empty()) {
           throw std::invalid_argument("ReplaceSymbolAddr requires a non-empty symbol_name");
+        }
+        if (auto* ci = llvm::dyn_cast<llvm::CallInst>(I)) {
+          if (ci->getCalledFunction() && ci->getCalledFunction()->getName() == sym_name) {
+            throw std::invalid_argument("ReplaceSymbolAddr target is already a direct call to @" + sym_name +
+                                        "; pass an address-producing instruction instead");
+          }
+          if (ci->use_empty()) {
+            throw std::invalid_argument(
+                "ReplaceSymbolAddr requires a call whose result is used as an address; refusing to erase unused call");
+          }
         }
         break;
       }
@@ -582,7 +593,20 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
       }
       case IRTransactionOpKind::ReplaceSymbolAddr: {
         if (!value_replaced.insert(I).second) break;
+        const bool had_uses = !I->use_empty();
         const std::string sym_name = strip_leading_at(op.str_arg1);
+        if (auto* ci = llvm::dyn_cast<llvm::CallInst>(I)) {
+          if (ci->getCalledFunction() && ci->getCalledFunction()->getName() == sym_name) {
+            restore_from_bitcode(rollback_bc);
+            throw std::invalid_argument("ReplaceSymbolAddr target is already a direct call to @" + sym_name +
+                                        "; pass an address-producing instruction instead");
+          }
+          if (!had_uses) {
+            restore_from_bitcode(rollback_bc);
+            throw std::invalid_argument(
+                "ReplaceSymbolAddr requires a call whose result is used as an address; refusing to erase unused call");
+          }
+        }
         const unsigned ptr_bits = arch_ptr_size(arch_) * 8u;
         llvm::Type* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits);
 
@@ -801,7 +825,9 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
         }
         if (op.erase_if_unused && !I->isTerminator()) {
           if (llvm::isa<llvm::CallInst>(I)) {
-            I->eraseFromParent();
+            if (had_uses) {
+              I->eraseFromParent();
+            }
           } else {
             const auto* li = llvm::dyn_cast<llvm::LoadInst>(I);
             bool safe_to_erase = !I->mayHaveSideEffects() && (!li || (!li->isVolatile() && !li->isAtomic()));
