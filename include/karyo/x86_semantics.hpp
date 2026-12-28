@@ -4,7 +4,9 @@
 #include <karyo/x86_reg_layout.hpp>
 
 #include <llvm/ADT/APInt.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/Instruction.h>
 #include <llvm/IR/Value.h>
 
 #include <algorithm>
@@ -122,6 +124,13 @@ llvm::Value* emit_pcode_lshr(llvm::IRBuilder<>& builder, llvm::Value* lhs, llvm:
 
 /// Emits poison-free LLVM IR for P-Code `CPUI_INT_SRIGHT` (saturates to sign fill when `rhs >= bit_width`).
 llvm::Value* emit_pcode_ashr(llvm::IRBuilder<>& builder, llvm::Value* lhs, llvm::Value* rhs);
+
+/// Attempts to fold a bitwise OR of complementary guarded/masked shifts
+/// (`(A << c) | select(c == 0, 0, B >> (W - c))` or its right-shift mirror)
+/// into a single poison-free `llvm.fshl` / `llvm.fshr` intrinsic. Returns `nullptr` if not matched.
+llvm::Value* try_fold_funnel_shift_or(llvm::IRBuilder<>& builder, llvm::Value* lhs, llvm::Value* rhs,
+                                      const llvm::Instruction* ctx_inst = nullptr,
+                                      const llvm::DominatorTree* dt = nullptr);
 
 /// Returns the bitmask isolating the low `min(lo_bits, out_bits)` bits for `CPUI_PIECE`.
 inline llvm::APInt piece_low_mask(unsigned out_bits, unsigned lo_bits) {

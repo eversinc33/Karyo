@@ -424,6 +424,9 @@ llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, 
       if (inputs.size() < 2) return nullptr;
       {
         auto [a, b] = bin_operands();
+        if (llvm::Value* fsh = try_fold_funnel_shift_or(builder, a, b)) {
+          return fsh;
+        }
         return builder.CreateOr(a, b);
       }
     case ghidra::CPUI_INT_XOR:

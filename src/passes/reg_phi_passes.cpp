@@ -2,6 +2,7 @@
 
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
+#include <karyo/x86_semantics.hpp>
 
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
@@ -300,6 +301,14 @@ uint32_t cleanup_partial_regs(llvm::Module& mod) {
             rep = B.CreateOr(new_and, v2);
           }
         }
+      }
+    }
+
+    // Pattern 3: canonicalize guarded variable-count rotate/funnel-shift OR idioms
+    // (from SLEIGH ROL/ROR/SHLD/SHRD lowering) into poison-free llvm.fshl / llvm.fshr.
+    if (!rep) {
+      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(I); bo && bo->getOpcode() == llvm::Instruction::Or) {
+        rep = try_fold_funnel_shift_or(B, bo->getOperand(0), bo->getOperand(1), I);
       }
     }
 

@@ -4890,3 +4890,209 @@ TEST(SleighLLVMTest, SegmentTagPreservedAcrossIntraInsnCbranch) {
     }
   }
 }
+
+TEST(SleighLLVMTest, MaskedShiftsAndFunnelShiftCanonicalization) {
+  // 1. Direct emit_pcode_shl/lshr/ashr fast-path when count is provably < bitwidth
+  //    (zero select/icmp boilerplate), while preserving the overshift guard when count can >= bw.
+  {
+    auto lm = std::make_unique<karyo::LiftedModule>(karyo::Arch::X86_64, "masked_shifts", 0x140001000ULL);
+    auto& ctx = lm->context();
+    auto* i64_ty = llvm::Type::getInt64Ty(ctx);
+    auto* i8_ty = llvm::Type::getInt8Ty(ctx);
+    auto* fn = llvm::Function::Create(llvm::FunctionType::get(i64_ty, {i64_ty, i8_ty}, false),
+                                      llvm::Function::ExternalLinkage, "masked_fast", lm->module());
+    auto* bb = llvm::BasicBlock::Create(ctx, "entry", fn);
+    llvm::IRBuilder<> b(bb);
+    llvm::Value* cnt63 = b.CreateAnd(fn->getArg(1), b.getInt8(63));
+    llvm::Value* s1 = karyo::emit_pcode_shl(b, fn->getArg(0), cnt63);
+    llvm::Value* s2 = karyo::emit_pcode_lshr(b, s1, cnt63);
+    llvm::Value* s3 = karyo::emit_pcode_ashr(b, s2, cnt63);
+    b.CreateRet(s3);
+    std::string verr;
+    ASSERT_TRUE(lm->verify(&verr)) << verr;
+    const std::string ir = lm->to_ir_string();
+    EXPECT_EQ(ir.find("select "), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("icmp "), std::string::npos) << ir;
+
+    // 8-bit shift with count masked to 31 (can be 8..31 >= 8): MUST keep overshift select guard!
+    auto* fn8 = llvm::Function::Create(llvm::FunctionType::get(i8_ty, {i8_ty, i8_ty}, false),
+                                       llvm::Function::ExternalLinkage, "unguarded_i8", lm->module());
+    auto* bb8 = llvm::BasicBlock::Create(ctx, "entry", fn8);
+    llvm::IRBuilder<> b8(bb8);
+    llvm::Value* cnt31 = b8.CreateAnd(fn8->getArg(1), b8.getInt8(31));
+    b8.CreateRet(karyo::emit_pcode_shl(b8, fn8->getArg(0), cnt31));
+    ASSERT_TRUE(lm->verify(&verr)) << verr;
+    EXPECT_NE(lm->to_ir_string().find("icmp ult i8"), std::string::npos) << lm->to_ir_string();
+  }
+
+  // 2. End-to-end lifted x86-64 variable-count rotates (8/16/32/64-bit) and funnel shifts (32/64-bit):
+  //    must fold into llvm.fshl / llvm.fshr AND prove Bitwuzla SMT equivalence against raw lifter IR.
+  struct RotateCase {
+    const char* name;
+    std::vector<uint8_t> code;
+    const char* expected_intrinsic;
+    bool expect_fold;
+  };
+  const std::vector<RotateCase> cases = {
+      {"rol_r64_cl", {0x48, 0x89, 0xD0, 0x48, 0xD3, 0xC0, 0xC3}, "@llvm.fshl.i64", true},
+      {"ror_r64_cl", {0x48, 0x89, 0xD0, 0x48, 0xD3, 0xC8, 0xC3}, "@llvm.fshr.i64", true},
+      {"rol_r32_cl", {0x89, 0xD0, 0xD3, 0xC0, 0xC3}, "@llvm.fshl.i32", true},
+      {"ror_r32_cl", {0x89, 0xD0, 0xD3, 0xC8, 0xC3}, "@llvm.fshr.i32", true},
+      {"rol_r16_cl", {0x89, 0xD0, 0x66, 0xD3, 0xC0, 0xC3}, "@llvm.fshl.i16", true},
+      {"ror_r16_cl", {0x89, 0xD0, 0x66, 0xD3, 0xC8, 0xC3}, "@llvm.fshr.i16", true},
+      {"rol_r8_cl", {0x89, 0xD0, 0xD2, 0xC0, 0xC3}, "@llvm.fshl.i8", true},
+      {"ror_r8_cl", {0x89, 0xD0, 0xD2, 0xC8, 0xC3}, "@llvm.fshr.i8", true},
+      {"shld_r64_cl", {0x48, 0x89, 0xD0, 0x4C, 0x0F, 0xA5, 0xC0, 0xC3}, "@llvm.fshl.i64", true},
+      {"shrd_r64_cl", {0x48, 0x89, 0xD0, 0x4C, 0x0F, 0xAD, 0xC0, 0xC3}, "@llvm.fshr.i64", true},
+      {"shld_r32_cl", {0x89, 0xD0, 0x44, 0x0F, 0xA5, 0xC0, 0xC3}, "@llvm.fshl.i32", true},
+      {"shrd_r32_cl", {0x89, 0xD0, 0x44, 0x0F, 0xAD, 0xC0, 0xC3}, "@llvm.fshr.i32", true},
+      // 16-bit shld masks CL by 31 (>= 16): MUST NOT fold to llvm.fshl.i16!
+      {"shld_r16_cl_neg", {0x89, 0xD0, 0x66, 0x44, 0x0F, 0xA5, 0xC0, 0xC3}, "@llvm.fshl.i16", false},
+  };
+
+  constexpr karyo::VA kEntryVa = 0x140001000ULL;
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    const auto pe = build_regression_pe64(tc.code);
+    auto img = karyo::PEImage::load_bytes(pe, std::string(tc.name) + ".exe");
+    auto cfg = dis.build_cfg(img->base_overlay(), kEntryVa);
+
+    karyo::LiftOptions raw_opts;
+    raw_opts.opt_pipeline = "";
+    auto raw_mod = lifter.lift_cfg(cfg, img->base_overlay(), tc.name, raw_opts);
+    raw_mod->run_passes("mem2reg,dce");
+    // Raw pre-partial_reg_cleanup module keeps un-folded guarded shifts (non-tautological SMT baseline).
+    EXPECT_EQ(raw_mod->to_ir_string().find("llvm.fsh"), std::string::npos) << raw_mod->to_ir_string();
+
+    karyo::LiftOptions opt_opts;
+    opt_opts.opt_pipeline = "instcombine<max-iterations=8;no-verify-fixpoint>,dce";
+    auto opt_mod = lifter.lift_cfg(cfg, img->base_overlay(), tc.name, opt_opts);
+
+    std::string verr;
+    ASSERT_TRUE(opt_mod->verify(&verr)) << verr;
+    const std::string ir = opt_mod->to_ir_string();
+    if (tc.expect_fold) {
+      EXPECT_NE(ir.find(tc.expected_intrinsic), std::string::npos) << ir;
+    } else {
+      EXPECT_EQ(ir.find(tc.expected_intrinsic), std::string::npos) << ir;
+    }
+
+    auto eq = karyo::SmtEngine::verify_equiv(*raw_mod, *opt_mod);
+    EXPECT_EQ(eq.status, karyo::EquivStatus::Proven) << eq.reason << "\nOPT IR:\n" << ir;
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\nOPT IR:\n" << ir;
+  }
+
+  // 3. Adversarial IR tests for try_fold_funnel_shift_or via partial_reg_cleanup:
+  //    (a) Non-full-mod mask (c & 7 on i64) preserves the `& 7` mask (must NOT drop to bare %c).
+  {
+    const char* ir_submask = R"(
+define i64 @submask(i64 noundef %a, i64 noundef %b, i64 noundef %c) {
+  %m = and i64 %c, 7
+  %s1 = shl i64 %a, %m
+  %z = icmp eq i64 %m, 0
+  %inv = sub i64 64, %m
+  %safe = select i1 %z, i64 0, i64 %inv
+  %sh2 = lshr i64 %b, %safe
+  %s2 = select i1 %z, i64 0, i64 %sh2
+  %r = or i64 %s1, %s2
+  ret i64 %r
+})";
+    auto orig = karyo::LiftedModule::from_ir(ir_submask, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(ir_submask, karyo::Arch::X86_64);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    opt->run_passes("partial_reg_cleanup,dce");
+    const std::string ir = opt->to_ir_string();
+    EXPECT_NE(ir.find("@llvm.fshl.i64"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("and i64 %c, 7"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("freeze"), std::string::npos) << ir;
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt);
+    EXPECT_EQ(eq.status, karyo::EquivStatus::Proven) << eq.reason;
+    EXPECT_TRUE(eq.equivalent);
+  }
+
+  //    (b) Secondary operand `B != A` without `noundef` emits `freeze` (poison-on-zero-count guard),
+  //        while `A == B` (rotate) emits zero `freeze`.
+  {
+    const char* ir_poison_guard = R"(
+define i64 @shld_poison(i64 %a, i64 %b, i64 %c) {
+  %m = and i64 %c, 63
+  %s1 = shl i64 %a, %m
+  %z = icmp eq i64 %m, 0
+  %inv = sub i64 64, %m
+  %safe = select i1 %z, i64 0, i64 %inv
+  %sh2 = lshr i64 %b, %safe
+  %s2 = select i1 %z, i64 0, i64 %sh2
+  %r = or i64 %s1, %s2
+  ret i64 %r
+})";
+    auto opt = karyo::LiftedModule::from_ir(ir_poison_guard, karyo::Arch::X86_64);
+    ASSERT_NE(opt, nullptr);
+    opt->run_passes("partial_reg_cleanup,dce");
+    const std::string ir = opt->to_ir_string();
+    EXPECT_NE(ir.find("@llvm.fshl.i64"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("freeze i64 %b"), std::string::npos) << ir;
+  }
+
+  //    (c) Unreachable trunc/zext cycle must terminate cleanly without hanging.
+  {
+    const char* ir_cycle = R"(
+define i64 @unreachable_trunc_zext_cycle(i64 %a, i64 %b) {
+entry:
+  ret i64 0
+dead:
+  %t = trunc i64 %z to i32
+  %z = zext i32 %t to i64
+  %m = and i64 %z, 63
+  %s1 = shl i64 %a, %m
+  %is0 = icmp eq i64 %m, 0
+  %inv = sub i64 64, %m
+  %sh2 = lshr i64 %b, %inv
+  %s2 = select i1 %is0, i64 0, i64 %sh2
+  %r = or i64 %s1, %s2
+  br label %dead
+})";
+    auto opt = karyo::LiftedModule::from_ir(ir_cycle, karyo::Arch::X86_64);
+    ASSERT_NE(opt, nullptr);
+    opt->run_passes("partial_reg_cleanup");
+    std::string verr;
+    EXPECT_TRUE(opt->verify(&verr)) << verr;
+  }
+
+  //    (c) Negative cases: wrong subtraction constant (`63 - m`) and non-zero select arm (`1`) must NOT fold.
+  {
+    const char* ir_bad_sub = R"(
+define i64 @bad_sub(i64 noundef %a, i64 noundef %c) {
+  %m = and i64 %c, 63
+  %s1 = shl i64 %a, %m
+  %z = icmp eq i64 %m, 0
+  %inv = sub i64 63, %m
+  %sh2 = lshr i64 %a, %inv
+  %s2 = select i1 %z, i64 0, i64 %sh2
+  %r = or i64 %s1, %s2
+  ret i64 %r
+})";
+    auto opt = karyo::LiftedModule::from_ir(ir_bad_sub, karyo::Arch::X86_64);
+    ASSERT_NE(opt, nullptr);
+    opt->run_passes("partial_reg_cleanup,dce");
+    EXPECT_EQ(opt->to_ir_string().find("llvm.fsh"), std::string::npos) << opt->to_ir_string();
+
+    const char* ir_bad_zero = R"(
+define i64 @bad_zero(i64 noundef %a, i64 noundef %c) {
+  %m = and i64 %c, 63
+  %s1 = shl i64 %a, %m
+  %z = icmp eq i64 %m, 0
+  %inv = sub i64 64, %m
+  %sh2 = lshr i64 %a, %inv
+  %s2 = select i1 %z, i64 1, i64 %sh2
+  %r = or i64 %s1, %s2
+  ret i64 %r
+})";
+    auto opt2 = karyo::LiftedModule::from_ir(ir_bad_zero, karyo::Arch::X86_64);
+    ASSERT_NE(opt2, nullptr);
+    opt2->run_passes("partial_reg_cleanup,dce");
+    EXPECT_EQ(opt2->to_ir_string().find("llvm.fsh"), std::string::npos) << opt2->to_ir_string();
+  }
+}
