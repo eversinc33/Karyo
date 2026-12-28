@@ -54,6 +54,12 @@ def test_add_result_is_an_integer_of_the_declared_width():
     ('INT_RIGHT', [255, 256], 8, 0),
     ('INT_SRIGHT', [128, 256], 8, 255),
     ('INT_SRIGHT', [127, 8], 8, 0),
+    ('INT_DIV', [100, 7], 8, 14),
+    ('INT_REM', [100, 7], 8, 2),
+    ('INT_SDIV', [0xf6, 2], 8, 0xfb),
+    ('INT_SREM', [0xf6, 3], 8, 0xff),
+    ('INT_SDIV', [6, 0xff], 8, 0xfa),
+    ('INT_SREM', [0x80, 0xff], 8, 0),
 ])
 def test_fold_integer_expression(op, values, bits, expected):
     module = ir.Module()
@@ -65,7 +71,30 @@ def test_fold_integer_expression(op, values, bits, expected):
         assert folded_return(parsed, 'expr') == expected
 
 
-@pytest.mark.parametrize('op', ['INT_DIV', 'INT_SDIV', 'INT_REM', 'INT_SREM', 'UNKNOWN'])
+@pytest.mark.parametrize('op', ['UNKNOWN'])
 def test_unsupported_op(op):
     with pytest.raises(ValueError, match=op):
         lower(ir.IRBuilder(), op, [ir.Constant(ir.IntType(8), 1)] * 2, 8)
+
+
+@pytest.mark.parametrize('op,values,reason', [
+    ('INT_DIV', [1, 0], 'division by zero'),
+    ('INT_REM', [1, 0], 'division by zero'),
+    ('INT_SDIV', [0x80, 0xff], 'overflow'),
+])
+def test_division_rejections(op, values, reason):
+    module = ir.Module()
+    func = ir.Function(module, ir.FunctionType(ir.IntType(8), []), name='expr')
+    builder = ir.IRBuilder(func.append_basic_block('entry'))
+    args = [ir.Constant(ir.IntType(8), value) for value in values]
+    with pytest.raises(ValueError, match=reason):
+        lower(builder, op, args, 8)
+
+
+def test_symbolic_divisor_rejected():
+    module = ir.Module()
+    word = ir.IntType(32)
+    func = ir.Function(module, ir.FunctionType(word, [word, word]), name='expr')
+    builder = ir.IRBuilder(func.append_basic_block('entry'))
+    with pytest.raises(ValueError, match='nonconstant divisor'):
+        lower(builder, 'INT_DIV', list(func.args), 32)

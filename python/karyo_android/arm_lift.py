@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from llvmlite import binding as llvm, ir
 
 from .arm_cfg import Graph
-from .arm_ops import SUPPORTED, lower
+from .arm_ops import DIV_OPS, SUPPORTED, lower
 
 
 # Preserve link provenance through copies, spills and joins, never as an integer.
@@ -95,6 +95,16 @@ def _constant_int(value):
 def _scalar(builder, opcode, args, bits):
     if opcode == 'COPY':
         return args[0]
+    if opcode in DIV_OPS:
+        if len(args) != 2 or not isinstance(args[1], ir.Constant):
+            raise ValueError(f'{opcode}: nonconstant divisor is not supported')
+        width = args[1].type.width
+        divisor = int(args[1].constant) & ((1 << width) - 1)
+        if divisor == 0:
+            raise ValueError(f'{opcode}: division by zero')
+        if opcode in ('INT_SDIV', 'INT_SREM') and divisor == (1 << width) - 1:
+            if not isinstance(args[0], ir.Constant):
+                raise ValueError(f'{opcode}: signed division by -1 requires a constant dividend')
     if opcode in ('INT_ADD', 'INT_SUB') and isinstance(args[0], _Frame) and isinstance(args[1], ir.Constant):
         sign = 1 << (args[1].type.width - 1)
         delta = (args[1].constant ^ sign) - sign

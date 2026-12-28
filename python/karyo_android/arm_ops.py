@@ -9,9 +9,11 @@ _BOOL = {'BOOL_AND': 'and_', 'BOOL_OR': 'or_', 'BOOL_XOR': 'xor'}
 _COMPARE = {'INT_EQUAL': '==', 'INT_NOTEQUAL': '!=', 'INT_LESS': '<',
             'INT_LESSEQUAL': '<=', 'INT_SLESS': '<', 'INT_SLESSEQUAL': '<='}
 _SHIFT = {'INT_LEFT': 'shl', 'INT_RIGHT': 'lshr', 'INT_SRIGHT': 'ashr'}
+_DIV = {'INT_DIV', 'INT_REM', 'INT_SDIV', 'INT_SREM'}
+DIV_OPS = frozenset(_DIV)
 _UNARY = {'COPY', 'INT_ZEXT', 'INT_SEXT', 'INT_2COMP', 'INT_NEGATE', 'BOOL_NEGATE'}
 SUPPORTED = (_UNARY | _BINARY.keys() | _BOOL.keys() | _COMPARE.keys() | _SHIFT.keys()
-             | {'SUBPIECE', 'PIECE', 'INT_CARRY', 'INT_SCARRY', 'INT_SBORROW'})
+             | _DIV | {'SUBPIECE', 'PIECE', 'INT_CARRY', 'INT_SCARRY', 'INT_SBORROW'})
 
 
 def _resize(builder, value, bits, signed=False):
@@ -72,6 +74,31 @@ def lower(builder, opcode: str, args: list, bits: int) -> ir.Value:
         raise ValueError(f'{opcode}: mismatched integer widths')
     elif opcode in _BINARY:
         result = getattr(builder, _BINARY[opcode])(x, y)
+    elif opcode in _DIV:
+        if not isinstance(y, ir.Constant):
+            raise ValueError(f'{opcode}: nonconstant divisor is not supported')
+        mask = (1 << width) - 1
+        divisor = int(y.constant) & mask
+        if divisor == 0:
+            raise ValueError(f'{opcode}: division by zero')
+        signed = opcode in ('INT_SDIV', 'INT_SREM')
+        remainder = opcode in ('INT_REM', 'INT_SREM')
+        if signed:
+            signed_divisor = divisor - (1 << width) if divisor & (1 << (width - 1)) else divisor
+            if signed_divisor == -1:
+                if remainder:
+                    result = ir.Constant(x.type, 0)
+                elif not isinstance(x, ir.Constant):
+                    raise ValueError(f'{opcode}: signed division by -1 requires a constant dividend')
+                else:
+                    dividend = int(x.constant) & mask
+                    if dividend == 1 << (width - 1):
+                        raise ValueError(f'{opcode}: signed division overflow')
+                    result = ir.Constant(x.type, (0 - dividend) & mask)
+            else:
+                result = getattr(builder, 'srem' if remainder else 'sdiv')(x, y)
+        else:
+            result = getattr(builder, 'urem' if remainder else 'udiv')(x, y)
     elif opcode in _COMPARE:
         compare = builder.icmp_signed if opcode.startswith('INT_S') else builder.icmp_unsigned
         result = compare(_COMPARE[opcode], x, y)

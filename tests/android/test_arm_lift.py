@@ -94,6 +94,7 @@ def test_full_width_stack_round_trip_folds_away():
     (bytes.fromhex('fd7bbfa9 2000008b fd7bc1a8 c0035fd6'), None, 3, 4, 7),
     (bytes.fromhex('08d04de2 00008de5 0110cde5 00009de5 08d08de2 1eff2fe1'), 'arm', 0x11223344, 0xAB, 0x1122AB44),
     (bytes.fromhex('81b0 0090 6946 4878 01b0 7047'), 'thumb', 0x11223344, 0, 0x33),
+    (bytes.fromhex('e2008052 0008c29a c0035fd6'), None, 100, 0, 14),  # mov w2,7; udiv x0,x0,x2; ret
 ])
 def test_projection_folds_to_expected_integer(code, mode, a, b, expected):
     machine, bits = (40, 32) if mode else (183, 64)
@@ -140,6 +141,8 @@ def test_no_partial_ir(tmp_path, data, kwargs):
     ('e00302aa c0035fd6', 'unknown input'),                  # mov x0, x2
     ('400000b4 e00302aa c0035fd6', 'unknown input'),         # unknown on just one path
     ('2209c19a 2000000b c0035fd6', 'INT_DIV'),               # unused udiv with unknown dividend
+    ('0008c19a c0035fd6', 'INT_DIV'),                         # udiv with symbolic divisor
+    ('02008052 0008c29a c0035fd6', 'division by zero'),       # udiv by zero constant
     ('00005fd6', 'return address'),                          # ret x0
     ('fe0300aa c0035fd6', 'return address'),                 # overwritten link register
     ('e1031e2a 20005fd6', 'return address'),                 # only low half of link register
