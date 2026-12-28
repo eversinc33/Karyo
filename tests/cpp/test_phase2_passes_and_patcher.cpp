@@ -21460,3 +21460,310 @@ TEST(Phase2PassesTest, PathSpecializeCapsLocalNamesForTextRoundTripAndAtomicCoff
     EXPECT_EQ(coff_str.find("__atomic"), std::string::npos);
   }
 }
+
+TEST(Phase2PassesTest, BranchCondPropDeepDomTreeAndCorrelatedRotateDiamondPositiveAndNegative) {
+  // 1. Deep 20,000-block DominatorTree chain does not overflow stack and propagates condition.
+  {
+    std::string ir =
+        "define i64 @deep_dom(i1 noundef %c, i64 %x) {\nentry:\n  br i1 %c, label %b0, label %alt\nalt:\n  ret i64 0\n";
+    constexpr int kDepth = 20000;
+    ir.reserve(static_cast<size_t>(kDepth) * 48);
+    for (int i = 0; i < kDepth - 1; ++i) {
+      ir += "b" + std::to_string(i) + ":\n  br label %b" + std::to_string(i + 1) + "\n";
+    }
+    ir += "b" + std::to_string(kDepth - 1) + ":\n  %s = select i1 %c, i64 42, i64 %x\n  ret i64 %s\n}\n";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_GT(karyo::passes::propagate_branch_conditions(mod->module()), 0u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    EXPECT_NE(mod->to_ir_string().find("ret i64 42"), std::string::npos);
+  }
+
+  // 2. Correlated nested `select` + `fshl`/`fshr` unwinding + exact rotation composition + SMT equiv.
+  {
+    const std::string ir = R"(
+declare i64 @llvm.fshl.i64(i64, i64, i64)
+declare i64 @llvm.fshr.i64(i64, i64, i64)
+
+define i64 @corr_fshl_select(i32 %cond_in, i64 %x, i64 %k, i64 %other) {
+entry:
+  %m = and i32 %cond_in, 8
+  %c = icmp eq i32 %m, 0
+  %sub = sub i64 %x, %k
+  %enc = call i64 @llvm.fshl.i64(i64 %sub, i64 %sub, i64 36)
+  %inner = select i1 %c, i64 %other, i64 %enc
+  %dec_r = call i64 @llvm.fshl.i64(i64 %inner, i64 %inner, i64 28)
+  %dec = add i64 %dec_r, %k
+  %out = select i1 %c, i64 %x, i64 %dec
+  %r1 = call i64 @llvm.fshl.i64(i64 %out, i64 %out, i64 11)
+  %r2 = call i64 @llvm.fshr.i64(i64 %r1, i64 %r1, i64 11)
+  ret i64 %r2
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    for (int i = 0; i < 2; ++i) {
+      karyo::passes::propagate_branch_conditions(opt->module());
+      karyo::passes::simplify_mba(opt->module());
+      opt->run_passes("function(instcombine,simplifycfg,adce)");
+    }
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    EXPECT_NE(opt->to_ir_string().find("ret i64 %x"), std::string::npos) << opt->to_ir_string();
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 5000;
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason;
+  }
+
+  // 3. 2-arm diamond single-bit mask equality + equal-arm select + pure-slice hoisting +
+  //    `(~a & -x) | (a & (x - 1))` + reassociated `((a^b)^C) - 2*((a^~C)&b)` + SMT equiv.
+  {
+    const std::string ir = R"(
+declare i64 @llvm.fshl.i64(i64, i64, i64)
+
+define i64 @two_arm_diamond_and_mba(i32 noundef %flag, i1 %unk, i64 %x, i64 %k, i64 %a, i64 %b) {
+entry:
+  %bit = and i32 %flag, 8
+  %is0 = icmp eq i32 %bit, 0
+  %nk = sub i64 0, %k
+  br i1 %is0, label %p0, label %p1
+p0:
+  %e0 = add i64 %x, %k
+  br label %join
+p1:
+  %e1s = add i64 %x, %k
+  %e1 = call i64 @llvm.fshl.i64(i64 %e1s, i64 %e1s, i64 11)
+  br label %join
+join:
+  %vphi = phi i64 [ %e0, %p0 ], [ %e1, %p1 ]
+  %tag = phi i8 [ 0, %p0 ], [ 1, %p1 ]
+  %pos = sub i64 0, %nk
+  %not_pos = add i64 %nk, -1
+  %nv = xor i64 %vphi, -1
+  %t0 = and i64 %nv, %pos
+  %t1 = and i64 %vphi, %not_pos
+  %tx = or i64 %t0, %t1
+  %sh = shl i64 %t0, 1
+  %dec0 = sub i64 %tx, %sh
+  %rot = call i64 @llvm.fshl.i64(i64 %vphi, i64 %vphi, i64 53)
+  %dec1 = sub i64 %rot, %k
+  %lob = lshr exact i32 %bit, 3
+  %lob8 = trunc nuw nsw i32 %lob to i8
+  %mt = select i1 %unk, i8 %lob8, i8 %tag
+  %use0 = icmp eq i8 %mt, 0
+  %res = select i1 %use0, i64 %dec0, i64 %dec1
+  %ab = xor i64 %a, %b
+  %abc = xor i64 %ab, -2026859671
+  %anc = xor i64 %a, 2026859670
+  %anb = and i64 %b, %anc
+  %sh2 = shl i64 %anb, 1
+  %mba = sub i64 %abc, %sh2
+  %tot = add i64 %res, %mba
+  ret i64 %tot
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    for (int i = 0; i < 3; ++i) {
+      karyo::passes::propagate_branch_conditions(opt->module());
+      karyo::passes::simplify_mba(opt->module());
+      opt->run_passes("function(instcombine,simplifycfg,adce)");
+    }
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    const std::string out = opt->to_ir_string();
+    EXPECT_EQ(out.find("call i64 @llvm.fshl"), std::string::npos) << out;
+    EXPECT_EQ(out.find("select i1"), std::string::npos) << out;
+    EXPECT_EQ(out.find("shl i64"), std::string::npos) << out;
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 5000;
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\n" << out;
+  }
+
+  // 4. Adversarial negative guards: `freeze_cone` poison preservation on unknown equal-arm select,
+  //    non-speculatable `udiv` in 2-arm diamond slice, and escaping intermediate in nested select.
+  {
+    const std::string ir_neg = R"(
+declare i64 @llvm.fshl.i64(i64, i64, i64)
+
+define i64 @diamond_freeze_poison(i32 noundef %flag, i1 %maybe_poison_cond, i64 %x) {
+entry:
+  %bit = and i32 %flag, 8
+  %is0 = icmp eq i32 %bit, 0
+  br i1 %is0, label %p0, label %p1
+p0:
+  %e0 = add i64 %x, 1
+  br label %join
+p1:
+  %e1 = add i64 %x, 2
+  br label %join
+join:
+  %vphi = phi i64 [ %e0, %p0 ], [ %e1, %p1 ]
+  %tag = phi i8 [ 0, %p0 ], [ 1, %p1 ]
+  %lob = lshr exact i32 %bit, 3
+  %lob8 = trunc nuw nsw i32 %lob to i8
+  %mt = select i1 %maybe_poison_cond, i8 %lob8, i8 %tag
+  %use0 = icmp eq i8 %mt, 0
+  %d0 = sub i64 %vphi, 1
+  %d1 = sub i64 %vphi, 2
+  %sel = select i1 %use0, i64 %d0, i64 %d1
+  %fr = freeze i64 %sel
+  ret i64 %fr
+}
+
+define i64 @diamond_no_hoist_udiv(i1 noundef %c, i64 %x, i64 %y) {
+entry:
+  br i1 %c, label %p0, label %p1
+p0:
+  %a0 = add i64 %x, 1
+  br label %join
+p1:
+  %a1 = add i64 %x, 2
+  br label %join
+join:
+  %vp = phi i64 [ %a0, %p0 ], [ %a1, %p1 ]
+  %dv = udiv i64 %vp, %y
+  %s = select i1 %c, i64 %dv, i64 %vp
+  ret i64 %s
+}
+
+define i64 @nested_select_escaping_undef(i1 %c, i64 %x, i64 %y) {
+entry:
+  %inner = select i1 %c, i64 %x, i64 %y
+  %r = call i64 @llvm.fshl.i64(i64 %inner, i64 %inner, i64 8)
+  %s = select i1 %c, i64 %r, i64 %y
+  %out = add i64 %s, %inner
+  ret i64 %out
+}
+
+define i64 @nested_select_escape_undef_arm(i1 noundef %c, i64 noundef %y) {
+entry:
+  %inner = select i1 %c, i64 undef, i64 %y
+  %z = add i64 %inner, 1
+  %s = select i1 %c, i64 %z, i64 %y
+  %diff = sub i64 %s, %inner
+  ret i64 %diff
+}
+
+define i64 @nested_select_sub_self_undef(i1 %c, i64 noundef %y) {
+entry:
+  %inner = select i1 %c, i64 undef, i64 %y
+  %z = sub i64 %inner, %inner
+  %s = select i1 %c, i64 %z, i64 %y
+  ret i64 %s
+}
+
+define i64 @partial_fold_escaping_bo_undef_sibling(i1 noundef %c, i64 noundef %x, i64 noundef %y) {
+entry:
+  %inner = select i1 %c, i64 %x, i64 %y
+  %z = add i64 %inner, undef
+  %s = select i1 %c, i64 %z, i64 %y
+  %diff = sub i64 %s, %z
+  ret i64 %diff
+}
+
+define i64 @hoist_slice_shared_undef(i1 noundef %c) {
+entry:
+  br i1 %c, label %p0, label %p1
+p0:
+  br label %join
+p1:
+  br label %join
+join:
+  %vphi = phi i64 [ 10, %p0 ], [ 20, %p1 ]
+  %tag = phi i8 [ 0, %p0 ], [ 1, %p1 ]
+  %d0 = add i64 %vphi, undef
+  %d1 = sub i64 %vphi, 1
+  %use0 = icmp eq i8 %tag, 0
+  %sel = select i1 %use0, i64 %d0, i64 %d1
+  %diff = sub i64 %sel, %d0
+  ret i64 %diff
+}
+
+define i64 @hoist_phi_multiuse_undef(i1 noundef %c) {
+entry:
+  br i1 %c, label %p0, label %p1
+p0:
+  br label %join
+p1:
+  br label %join
+join:
+  %vphi = phi i64 [ undef, %p0 ], [ 20, %p1 ]
+  %tag = phi i8 [ 0, %p0 ], [ 1, %p1 ]
+  %d0 = sub i64 %vphi, %vphi
+  %d1 = sub i64 %vphi, 1
+  %use0 = icmp eq i8 %tag, 0
+  %sel = select i1 %use0, i64 %d0, i64 %d1
+  ret i64 %sel
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::propagate_branch_conditions(mod->module()), 0u) << mod->to_ir_string();
+  }
+
+  // 5. Adversarial `undef`-duplication negative guards for rotation composition, bitwise-XOR
+  //    reconstruction, and reassociated XOR-sub MBA in `simplify_mba`.
+  {
+    const std::string ir_mba_neg = R"(
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+
+define i32 @rot0_multiuse_undef() {
+entry:
+  %outer = call i32 @llvm.fshl.i32(i32 undef, i32 undef, i32 0)
+  %z = xor i32 %outer, %outer
+  ret i32 %z
+}
+
+define i32 @rot_cancel_multiuse_undef() {
+entry:
+  %inner = call i32 @llvm.fshl.i32(i32 undef, i32 undef, i32 8)
+  %outer = call i32 @llvm.fshl.i32(i32 %inner, i32 %inner, i32 24)
+  %z = xor i32 %outer, %outer
+  ret i32 %z
+}
+
+define i32 @rot_compose_escape_undef() {
+entry:
+  %inner = call i32 @llvm.fshl.i32(i32 undef, i32 undef, i32 8)
+  %outer = call i32 @llvm.fshl.i32(i32 %inner, i32 %inner, i32 4)
+  %z = xor i32 %outer, %inner
+  ret i32 %z
+}
+
+define i64 @xor_recon_escape_undef(i64 noundef %b) {
+entry:
+  %na = xor i64 undef, -1
+  %nb = xor i64 %b, -1
+  %t0 = and i64 %na, %b
+  %t1 = and i64 undef, %nb
+  %r = or i64 %t0, %t1
+  %z = xor i64 %r, %na
+  %m = and i64 %z, %b
+  ret i64 %m
+}
+
+define i64 @reassoc_mba_escape_undef(i64 noundef %b) {
+entry:
+  %ab = xor i64 undef, %b
+  %abc = xor i64 %ab, 5
+  %anc = xor i64 undef, -6
+  %anb = and i64 %anc, %b
+  %sh2 = shl i64 %anb, 1
+  %mba = sub i64 %abc, %sh2
+  %z = xor i64 %mba, %abc
+  ret i64 %z
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir_mba_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(mod->module()), 0u) << mod->to_ir_string();
+  }
+}

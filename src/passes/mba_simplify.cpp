@@ -600,6 +600,41 @@ llvm::Value* try_simplify_bit_slice_reassembly(llvm::Instruction* I, const llvm:
 // Associative add/sub/xor/or/and MBA peepholes + odd-affine modular inverse.
 llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, const llvm::DominatorTree& DT, llvm::IRBuilder<>& B,
                                              bool* out_created_freeze = nullptr) {
+  // Exact cyclic rotation composition: rot(rot(x, a), b) -> x (when (a+b)%bw == 0) or rot(x, (a+b)%bw).
+  // Guards against duplicating potentially-`undef` operands via escaping `inner` or multi-use `outer`.
+  if (auto* outer = llvm::dyn_cast<llvm::IntrinsicInst>(I);
+      outer && outer->arg_size() == 3 && outer->getType()->isIntegerTy() &&
+      (outer->getIntrinsicID() == llvm::Intrinsic::fshl || outer->getIntrinsicID() == llvm::Intrinsic::fshr) &&
+      outer->getArgOperand(0) == outer->getArgOperand(1)) {
+    const unsigned bw = outer->getType()->getIntegerBitWidth();
+    if (auto* oc = llvm::dyn_cast<llvm::ConstantInt>(outer->getArgOperand(2)); oc && bw > 0 && bw <= 128) {
+      const uint64_t o_amt = oc->getValue().urem(bw);
+      const uint64_t o_left = (outer->getIntrinsicID() == llvm::Intrinsic::fshl) ? o_amt : ((bw - o_amt) % bw);
+      if (o_left == 0) {
+        llvm::Value* base = outer->getArgOperand(0);
+        if (llvm::isGuaranteedNotToBeUndef(base, nullptr, outer, &DT) || outer->hasOneUse()) return base;
+      } else if (auto* inner = llvm::dyn_cast<llvm::IntrinsicInst>(outer->getArgOperand(0));
+                 inner && inner->arg_size() == 3 && inner->getType() == outer->getType() &&
+                 (inner->getIntrinsicID() == llvm::Intrinsic::fshl ||
+                  inner->getIntrinsicID() == llvm::Intrinsic::fshr) &&
+                 inner->getArgOperand(0) == inner->getArgOperand(1)) {
+        if (auto* ic = llvm::dyn_cast<llvm::ConstantInt>(inner->getArgOperand(2))) {
+          const uint64_t i_amt = ic->getValue().urem(bw);
+          const uint64_t i_left = (inner->getIntrinsicID() == llvm::Intrinsic::fshl) ? i_amt : ((bw - i_amt) % bw);
+          const uint64_t comb = (i_left + o_left) % bw;
+          llvm::Value* base = inner->getArgOperand(0);
+          const bool base_noundef = llvm::isGuaranteedNotToBeUndef(base, nullptr, outer, &DT);
+          const bool inner_excl =
+              std::all_of(inner->user_begin(), inner->user_end(), [&](const llvm::User* u) { return u == outer; });
+          if (base_noundef || (inner_excl && (comb != 0 || outer->hasOneUse()))) {
+            if (comb == 0) return base;
+            return B.CreateIntrinsic(outer->getType(), llvm::Intrinsic::fshl,
+                                     {base, base, llvm::ConstantInt::get(outer->getType(), comb)});
+          }
+        }
+      }
+    }
+  }
   // Consecutive-product parity opaque predicates: ((~x) * x) & 1 == 0, (x * (x +/- 1)) & 1 == 0.
   {
     llvm::Value* v = nullptr;
@@ -646,6 +681,46 @@ llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, const llvm::D
     }
   }
 
+  auto is_not_of = [](llvm::Value* cand, llvm::Value* base) -> bool {
+    if (match(cand, m_Not(m_Specific(base)))) return true;
+    llvm::Value* neg_src = nullptr;
+    if (match(base, m_Neg(m_Value(neg_src))) && match(cand, m_c_Add(m_Specific(neg_src), m_AllOnes()))) return true;
+    if (match(cand, m_Neg(m_Value(neg_src))) && match(base, m_c_Add(m_Specific(neg_src), m_AllOnes()))) return true;
+    return false;
+  };
+  auto is_not_undef_or_one_use = [&](llvm::Value* kept, llvm::Value* dropped) -> bool {
+    if (llvm::isGuaranteedNotToBeUndef(kept, nullptr, I, &DT)) return true;
+    auto* di = llvm::dyn_cast<llvm::Instruction>(dropped);
+    return di && di->hasOneUse();
+  };
+
+  // Exact bitwise-XOR reconstruction: (~a & b) | (a & ~b) -> a ^ b, recognizing `x - 1 == ~(-x)`,
+  // guarded against `undef` duplication when intermediates escape.
+  if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(I); bo && bo->getOpcode() == llvm::Instruction::Or) {
+    llvm::Value *x0 = nullptr, *y0 = nullptr, *x1 = nullptr, *y1 = nullptr;
+    auto* a0 = llvm::dyn_cast<llvm::BinaryOperator>(bo->getOperand(0));
+    auto* a1 = llvm::dyn_cast<llvm::BinaryOperator>(bo->getOperand(1));
+    if (a0 && a1 && match(a0, m_And(m_Value(x0), m_Value(y0))) && match(a1, m_And(m_Value(x1), m_Value(y1)))) {
+      const bool ands_excl = a0->hasOneUse() && a1->hasOneUse();
+      auto try_pair = [&](llvm::Value* p0, llvm::Value* q0, llvm::Value* p1, llvm::Value* q1) -> llvm::Value* {
+        if (is_not_of(p0, p1) && is_not_of(q1, q0)) {
+          const bool safe = (llvm::isGuaranteedNotToBeUndef(p1, nullptr, I, &DT) &&
+                             llvm::isGuaranteedNotToBeUndef(q0, nullptr, I, &DT)) ||
+                            (ands_excl && is_not_undef_or_one_use(p1, p0) && is_not_undef_or_one_use(q0, q1));
+          if (safe) return B.CreateXor(p1, q0);
+        }
+        if (is_not_of(p1, p0) && is_not_of(q0, q1)) {
+          const bool safe = (llvm::isGuaranteedNotToBeUndef(p0, nullptr, I, &DT) &&
+                             llvm::isGuaranteedNotToBeUndef(q1, nullptr, I, &DT)) ||
+                            (ands_excl && is_not_undef_or_one_use(p0, p1) && is_not_undef_or_one_use(q1, q0));
+          if (safe) return B.CreateXor(p0, q1);
+        }
+        return nullptr;
+      };
+      if (auto* r = try_pair(x0, y0, x1, y1)) return r;
+      if (auto* r = try_pair(x0, y0, y1, x1)) return r;
+    }
+  }
   // Sub-based linear MBA identities.
   llvm::Value *lhs = nullptr, *rhs = nullptr;
   if (match(I, m_Sub(m_Value(lhs), m_Value(rhs)))) {
@@ -665,6 +740,68 @@ llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, const llvm::D
     if (match(lhs, m_Xor(m_Value(x), m_Value(y))) && match_2x(rhs, inner) &&
         match(inner, m_c_And(m_Not(m_Value(a)), m_Value(b))) && same_pair(x, y, a, b)) {
       return B.CreateSub(a, b);
+    }
+    // Single-step `((~a & b) | (a & ~b)) - 2*(~a & b) -> a - b` (including `x - 1 == ~(-x)`),
+    // handling shared `t0 = ~a & b` between `or` and `2*t0` without escaping `undef` duplication.
+    if (auto* or_bo = llvm::dyn_cast<llvm::BinaryOperator>(lhs);
+        or_bo && or_bo->getOpcode() == llvm::Instruction::Or && match_2x(rhs, inner)) {
+      llvm::Value* t0 = inner;
+      llvm::Value* t1 = nullptr;
+      if (or_bo->getOperand(0) == t0) {
+        t1 = or_bo->getOperand(1);
+      } else if (or_bo->getOperand(1) == t0) {
+        t1 = or_bo->getOperand(0);
+      }
+      llvm::Value *na = nullptr, *b0 = nullptr, *a1 = nullptr, *nb = nullptr;
+      auto* t0_i = llvm::dyn_cast_or_null<llvm::Instruction>(t0);
+      auto* t1_i = llvm::dyn_cast_or_null<llvm::Instruction>(t1);
+      auto* rhs_i = llvm::dyn_cast<llvm::Instruction>(rhs);
+      if (t0_i && t1_i && rhs_i && match(t0_i, m_And(m_Value(na), m_Value(b0))) &&
+          match(t1_i, m_And(m_Value(a1), m_Value(nb)))) {
+        auto try_sub_or = [&](llvm::Value* cand_na, llvm::Value* cand_b, llvm::Value* cand_a,
+                              llvm::Value* cand_nb) -> llvm::Value* {
+          if (!is_not_of(cand_na, cand_a) || !is_not_of(cand_nb, cand_b)) return nullptr;
+          const bool noundef = llvm::isGuaranteedNotToBeUndef(cand_a, nullptr, I, &DT) &&
+                               llvm::isGuaranteedNotToBeUndef(cand_b, nullptr, I, &DT);
+          const bool t0_excl = std::all_of(t0_i->user_begin(), t0_i->user_end(),
+                                           [&](const llvm::User* u) { return u == or_bo || u == rhs_i; });
+          const bool cone_excl = or_bo->hasOneUse() && rhs_i->hasOneUse() && t1_i->hasOneUse() && t0_excl &&
+                                 is_not_undef_or_one_use(cand_a, cand_na) && is_not_undef_or_one_use(cand_b, cand_nb);
+          return (noundef || cone_excl) ? B.CreateSub(cand_a, cand_b) : nullptr;
+        };
+        if (auto* r = try_sub_or(na, b0, a1, nb)) return r;
+        if (auto* r = try_sub_or(na, b0, nb, a1)) return r;
+        if (auto* r = try_sub_or(b0, na, a1, nb)) return r;
+        if (auto* r = try_sub_or(b0, na, nb, a1)) return r;
+      }
+    }
+    // Reassociated constant-XOR form of `(X ^ b) - 2*(~X & b) == X - b` where `X = a ^ C`:
+    // `((a ^ b) ^ C) - 2*((a ^ ~C) & b) -> (a ^ C) - b`, guarded against `undef` duplication.
+    const llvm::APInt* c1 = nullptr;
+    llvm::Value* inner_xor = nullptr;
+    if (match(lhs, m_c_Xor(m_Value(inner_xor), m_APInt(c1))) && match(inner_xor, m_Xor(m_Value(x), m_Value(y))) &&
+        match_2x(rhs, inner)) {
+      if (auto* and_bo = llvm::dyn_cast<llvm::BinaryOperator>(inner);
+          and_bo && and_bo->getOpcode() == llvm::Instruction::And) {
+        const llvm::APInt want_c2 = ~(*c1);
+        auto* lhs_i = llvm::dyn_cast<llvm::Instruction>(lhs);
+        auto* ix_i = llvm::dyn_cast<llvm::Instruction>(inner_xor);
+        auto* rhs_i = llvm::dyn_cast<llvm::Instruction>(rhs);
+        for (unsigned side = 0; side < 2; ++side) {
+          llvm::Value* xor_side = and_bo->getOperand(side);
+          llvm::Value* b_cand = and_bo->getOperand(1 - side);
+          if (match(xor_side, m_c_Xor(m_Value(a), m_SpecificInt(want_c2))) && same_pair(x, y, a, b_cand)) {
+            auto* xs_i = llvm::dyn_cast<llvm::Instruction>(xor_side);
+            const bool noundef = llvm::isGuaranteedNotToBeUndef(a, nullptr, I, &DT) &&
+                                 llvm::isGuaranteedNotToBeUndef(b_cand, nullptr, I, &DT);
+            const bool cone_excl = lhs_i && lhs_i->hasOneUse() && ix_i && ix_i->hasOneUse() && rhs_i &&
+                                   rhs_i->hasOneUse() && and_bo->hasOneUse() && xs_i && xs_i->hasOneUse();
+            if (noundef || cone_excl) {
+              return B.CreateSub(B.CreateXor(a, llvm::ConstantInt::get(I->getType(), *c1)), b_cand);
+            }
+          }
+        }
+      }
     }
   }
 
@@ -1566,6 +1703,10 @@ uint32_t simplify_mba(llvm::Module& mod) {
         if (in_wl.insert(inst).second) worklist.push_back(inst);
       } else if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(inst);
                  tr && tr->getType()->isIntegerTy() && tr->getType()->getIntegerBitWidth() <= 128) {
+        if (in_wl.insert(inst).second) worklist.push_back(inst);
+      } else if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(inst);
+                 ii &&
+                 (ii->getIntrinsicID() == llvm::Intrinsic::fshl || ii->getIntrinsicID() == llvm::Intrinsic::fshr)) {
         if (in_wl.insert(inst).second) worklist.push_back(inst);
       }
     };

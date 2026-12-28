@@ -43,7 +43,7 @@ std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::Den
   const EvalRes kPoison{std::nullopt, true, true};
   llvm::DenseMap<llvm::Value*, EvalRes> memo;
   unsigned steps = 0;
-  constexpr unsigned kMaxSteps = 96;
+  unsigned max_steps = 96;
 
   std::function<EvalRes(llvm::Value*)> eval = [&](llvm::Value* v) -> EvalRes {
     if (!v || !v->getType()->isIntegerTy() || v->getType()->getIntegerBitWidth() > ir::kMaxFiniteEvalBits) {
@@ -52,7 +52,7 @@ std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::Den
     if (auto it = env.find(v); it != env.end()) return {it->second, false};
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) return {ci->getValue(), false};
     if (auto it = memo.find(v); it != memo.end()) return it->second;
-    if (++steps > kMaxSteps) return {std::nullopt, true};
+    if (++steps > max_steps) return {std::nullopt, true};
     if (llvm::isa<llvm::PoisonValue>(v)) {
       memo[v] = kPoison;
       return kPoison;
@@ -85,6 +85,13 @@ std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::Den
       } else if (c.val) {
         EvalRes arm = c.val->isOne() ? eval(sel->getTrueValue()) : eval(sel->getFalseValue());
         res = arm.poison ? kPoison : EvalRes{arm.val, c.may_be_poison || arm.may_be_poison};
+      } else {
+        if (steps >= max_steps && max_steps < 128) max_steps = std::min<unsigned>(128, steps + 16);
+        EvalRes tv = eval(sel->getTrueValue());
+        EvalRes fv = eval(sel->getFalseValue());
+        if (!tv.poison && !fv.poison && tv.val && fv.val && *tv.val == *fv.val) {
+          res = {tv.val, c.may_be_poison || tv.may_be_poison || fv.may_be_poison};
+        }
       }
     } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(v)) {
       if (ic->getOperand(0)->getType()->isIntegerTy()) {
