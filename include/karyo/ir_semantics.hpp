@@ -48,10 +48,10 @@ inline constexpr VA mask_va(uint64_t va, Arch arch) {
   return (arch == Arch::X86) ? (va & 0xFFFFFFFFULL) : va;
 }
 
-/// Number of register-passed arguments for x86-32 calling conventions (`thiscall` = 1, `fastcall` = 2, others = 0).
+/// Number of register-passed GPR arguments for x86-32 calling conventions (`thiscall`=1, `fastcall`/`vectorcall`=2).
 inline constexpr int x86_cc_reg_arg_count(llvm::CallingConv::ID cc) {
   if (cc == llvm::CallingConv::X86_ThisCall) return 1;
-  if (cc == llvm::CallingConv::X86_FastCall) return 2;
+  if (cc == llvm::CallingConv::X86_FastCall || cc == llvm::CallingConv::X86_VectorCall) return 2;
   return 0;
 }
 

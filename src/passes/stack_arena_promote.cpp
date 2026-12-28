@@ -420,13 +420,60 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
       return off >= kEntryStackOff + 8 && end_off <= kEntryStackOff + 0x28;
     };
 
-    // Any caller-stack byte (`>= kEntryStackOff`) outside Win64 callee shadow space written by a
-    // local store, any byte read without a dominating local store, plus the transitive closure of
-    // overlapping positive-offset stores must stay in `caller_frame_base` (`addrspace(0)`) so
-    // caller memory is preserved and overlapping accesses never split across two bases.
+    // Detect entry-block stores seeding declared stack-passed LLVM `Argument`s into `stack_alloca`
+    // at `off >= kEntryStackOff` so reads/writes wholly inside declared parameter slots promote
+    // directly into `stack_alloca` (forwarding `%arg_stk_i` via SROA) instead of being redirected
+    // to `@llvm.addressofreturnaddress()`.
+    std::unordered_set<int64_t> declared_param_bytes;
+    if (!is_raw_state_abi) {
+      auto is_entry_arg_val = [](const llvm::Value* v) -> bool {
+        for (int depth = 0; depth < 4 && v; ++depth) {
+          if (llvm::isa<llvm::Argument>(v)) return true;
+          if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(v)) {
+            v = bc->getOperand(0);
+          } else if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(v)) {
+            v = ze->getOperand(0);
+          } else {
+            break;
+          }
+        }
+        return false;
+      };
+      for (llvm::Instruction& I : F.getEntryBlock()) {
+        auto* si = llvm::dyn_cast<llvm::StoreInst>(&I);
+        if (!si || si->isVolatile() || si->isAtomic() || si->getPointerAddressSpace() != ir::kLocalAS) continue;
+        if (!is_entry_arg_val(si->getValueOperand())) continue;
+        llvm::APInt off_ap = ir::gep_offset_apint(dl, si->getPointerOperand());
+        const llvm::Value* base =
+            si->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, off_ap, /*AllowNonInbounds=*/true);
+        if (base != stack_alloca || off_ap.isNegative() || off_ap.getActiveBits() > 63) continue;
+        const int64_t off = static_cast<int64_t>(off_ap.getZExtValue());
+        const uint64_t sz = dl.getTypeStoreSize(si->getValueOperand()->getType());
+        if (off >= kEntryStackOff && sz > 0 && static_cast<uint64_t>(off) + sz <= stack_size) {
+          for (uint64_t b = 0; b < sz; ++b) {
+            declared_param_bytes.insert(off + static_cast<int64_t>(b));
+          }
+        }
+      }
+    }
+    auto is_declared_param_slot = [&](int64_t off, uint64_t sz) -> bool {
+      if (declared_param_bytes.empty() || sz == 0 || off < kEntryStackOff) return false;
+      int64_t end_off = 0;
+      if (__builtin_add_overflow(off, static_cast<int64_t>(sz), &end_off)) return false;
+      for (uint64_t b = 0; b < sz; ++b) {
+        if (!declared_param_bytes.contains(off + static_cast<int64_t>(b))) return false;
+      }
+      return true;
+    };
+
+    // Any caller-stack byte (`>= kEntryStackOff`) outside Win64 callee shadow space and declared
+    // stack-passed entry parameters written by a local store, any byte read without a dominating
+    // local store, plus the transitive closure of overlapping positive-offset stores must stay in
+    // `caller_frame_base` (`addrspace(0)`) so caller memory is preserved and overlapping accesses
+    // never split across two bases.
     std::unordered_set<int64_t> caller_frame_bytes;
     for (const auto& ps : pos_stores) {
-      if (!is_callee_shadow_space(ps.off, ps.sz)) {
+      if (!is_callee_shadow_space(ps.off, ps.sz) && !is_declared_param_slot(ps.off, ps.sz)) {
         for (uint64_t b = 0; b < ps.sz; ++b) {
           caller_frame_bytes.insert(ps.off + static_cast<int64_t>(b));
         }
@@ -451,6 +498,7 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
         if (!ptr_op) continue;
         auto info = extract_stack_ptr_off(ptr_op);
         if (info && info->align_req == 0 && info->off >= kEntryStackOff &&
+            !is_declared_param_slot(info->off, access_sz) &&
             (!is_callee_shadow_space(info->off, access_sz) || !has_dominating_local_store(&I, info->off, access_sz))) {
           for (uint64_t b = 0; b < access_sz; ++b) {
             caller_frame_bytes.insert(info->off + static_cast<int64_t>(b));
@@ -550,8 +598,10 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
         return nullptr;
       }
       if (info->align_req == 0 && info->off >= kEntryStackOff &&
-          (!is_callee_shadow_space(info->off, access_sz) || !has_dominating_local_store(inst, info->off, access_sz) ||
-           overlaps_caller_frame(info->off, access_sz))) {
+          (overlaps_caller_frame(info->off, access_sz) ||
+           (!is_declared_param_slot(info->off, access_sz) &&
+            (!is_callee_shadow_space(info->off, access_sz) ||
+             !has_dominating_local_store(inst, info->off, access_sz))))) {
         const uint64_t rel = static_cast<uint64_t>(info->off - kEntryStackOff);
         out_align = proven_off_align(rel, std::min<uint64_t>(access_sz, arch_ptr_size(arch)));
         return emit_caller_stack_ptr(B, rel);
@@ -624,8 +674,10 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
           // host stack accesses stay in addrspace(0) while avoiding BasicAA OOB assumptions on the
           // return-address slot.
           if (info->align_req == 0 && info->off >= kEntryStackOff &&
-              (!is_callee_shadow_space(info->off, access_sz) || !has_dominating_local_store(li, info->off, access_sz) ||
-               overlaps_caller_frame(info->off, access_sz))) {
+              (overlaps_caller_frame(info->off, access_sz) ||
+               (!is_declared_param_slot(info->off, access_sz) &&
+                (!is_callee_shadow_space(info->off, access_sz) ||
+                 !has_dominating_local_store(li, info->off, access_sz))))) {
             llvm::IRBuilder<> B(li);
             llvm::Value* arg_ptr = emit_caller_stack_ptr(B, static_cast<uint64_t>(info->off - kEntryStackOff));
             auto* new_li = B.CreateAlignedLoad(li->getType(), arg_ptr, li->getAlign(), false);
@@ -660,7 +712,8 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
             continue;
           }
           if (info && info->align_req == 0 && info->off >= kEntryStackOff &&
-              (!is_callee_shadow_space(info->off, access_sz) || overlaps_caller_frame(info->off, access_sz))) {
+              (overlaps_caller_frame(info->off, access_sz) ||
+               (!is_declared_param_slot(info->off, access_sz) && !is_callee_shadow_space(info->off, access_sz)))) {
             llvm::IRBuilder<> B(si);
             llvm::Value* arg_ptr = emit_caller_stack_ptr(B, static_cast<uint64_t>(info->off - kEntryStackOff));
             auto* new_si = B.CreateAlignedStore(si->getValueOperand(), arg_ptr, si->getAlign(), false);

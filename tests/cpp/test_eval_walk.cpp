@@ -672,9 +672,9 @@ TEST(EvalWalkTest, X86Stdcall64BitRetAndUnknownSpTailFailClosed) {
     CallEffect ce;
     ce.symbol_name = "ext_ret64";
     ce.arity = 2;
-    ce.calling_conv = X86CallingConv::StdCall;
+    ce.calling_conv = CallingConv::StdCall;
     ce.stdcall_pop_bytes = 8;
-    ce.ret_bits = 64;
+    ce.ret_kind = AbiValKind::Gpr64;
     opts.call_boundary.callee_effects[ext_va] = ce;
 
     EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
@@ -686,7 +686,7 @@ TEST(EvalWalkTest, X86Stdcall64BitRetAndUnknownSpTailFailClosed) {
     ASSERT_TRUE(entry.call.has_value());
     EXPECT_EQ(entry.call->llvm_cc, llvm::CallingConv::X86_StdCall);
     EXPECT_EQ(entry.call->stdcall_pop_bytes, 8u);
-    EXPECT_EQ(entry.call->ret_bits, 64u);
+    EXPECT_EQ(entry.call->ret_kind, AbiValKind::Gpr64);
     EXPECT_NE(entry.call->result_lo, 0u);
     EXPECT_NE(entry.call->result_hi, 0u);
     EXPECT_EQ(entry.call->arguments.size(), 2u);
@@ -3166,11 +3166,11 @@ TEST(EvalWalkTest, X86X64OnlyAbiSigFailsClosedAndPreservesCoffDecoration) {
   {
     CallEffect eff;
     eff.arity = -1;
-    eff.calling_conv = X86CallingConv::Auto;
+    eff.calling_conv = CallingConv::Auto;
     eff.stdcall_pop_bytes = 12;
     apply_win32_api_sig(*sig, Arch::X86, eff);
     EXPECT_EQ(eff.arity, -1);
-    EXPECT_EQ(eff.calling_conv, X86CallingConv::Auto);
+    EXPECT_EQ(eff.calling_conv, CallingConv::Auto);
     EXPECT_EQ(eff.stdcall_pop_bytes, 12u);
   }
 
@@ -3181,7 +3181,7 @@ TEST(EvalWalkTest, X86X64OnlyAbiSigFailsClosedAndPreservesCoffDecoration) {
     CallEffect eff_undec;
     populate_iat_effect_base(undec, Arch::X86, eff_undec);
     EXPECT_EQ(eff_undec.arity, -1);
-    EXPECT_EQ(eff_undec.calling_conv, X86CallingConv::Auto);
+    EXPECT_EQ(eff_undec.calling_conv, CallingConv::Auto);
     EXPECT_EQ(eff_undec.stdcall_pop_bytes, 0u);
 
     IATImportBinding dec;
@@ -3189,7 +3189,7 @@ TEST(EvalWalkTest, X86X64OnlyAbiSigFailsClosedAndPreservesCoffDecoration) {
     dec.stdcall_bytes = 12;
     CallEffect eff_dec;
     populate_iat_effect_base(dec, Arch::X86, eff_dec);
-    EXPECT_EQ(eff_dec.calling_conv, X86CallingConv::StdCall);
+    EXPECT_EQ(eff_dec.calling_conv, CallingConv::StdCall);
     EXPECT_EQ(eff_dec.stdcall_pop_bytes, 12u);
   }
 
@@ -3199,7 +3199,7 @@ TEST(EvalWalkTest, X86X64OnlyAbiSigFailsClosedAndPreservesCoffDecoration) {
     CallEffect eff32;
     eff32.symbol_name = "__karyo_iat_NtOpenJobObjectToken@12";
     apply_default_win32_abi_to_explicit_effect(Arch::X86, eff32);
-    EXPECT_EQ(eff32.calling_conv, X86CallingConv::StdCall);
+    EXPECT_EQ(eff32.calling_conv, CallingConv::StdCall);
     EXPECT_EQ(eff32.stdcall_pop_bytes, 12u);
 
     CallEffect eff64;
@@ -5741,7 +5741,7 @@ TEST(EvalWalkTest, IndirectCallUnderSymbolicRspX64X86AndNonCallFailClosed) {
     opts.post_opt.level = ConcolicOptLevel::Minimal;
     CallEffect se;
     se.arity = 2;
-    se.calling_conv = X86CallingConv::StdCall;
+    se.calling_conv = CallingConv::StdCall;
     opts.call_boundary.site_effects[call_va] = se;
 
     ConcolicReport rep = explorer.explore(h.ov, opts);
@@ -7362,7 +7362,7 @@ TEST(EvalWalkTest, IndirectCallArityInferenceAndClobberTrim) {
       CallEffect eff;
       eff.symbol_name = "VerSetConditionMask";
       eff.arity = -1;
-      eff.calling_conv = X86CallingConv::StdCall;
+      eff.calling_conv = CallingConv::StdCall;
       opts.call_boundary.site_effects[base32 + 10] = eff;
       opts.post_opt.level = ConcolicOptLevel::Full;
       ConcolicReport rep = explorer.explore(h.ov, opts);
@@ -7778,7 +7778,7 @@ TEST(EvalWalkTest, IndirectCallArityInferenceAndClobberTrim) {
     CallEffect cdecl_eff;
     cdecl_eff.symbol_name = "my_cdecl";
     cdecl_eff.arity = -1;
-    cdecl_eff.calling_conv = X86CallingConv::Cdecl;
+    cdecl_eff.calling_conv = CallingConv::Cdecl;
     opts.call_boundary.callee_effects[ext32_va] = cdecl_eff;
     opts.post_opt.level = ConcolicOptLevel::Full;
     ConcolicReport rep = explorer.explore(h.ov, opts);
@@ -8986,7 +8986,7 @@ TEST(EvalWalkTest, CallEffectPreservedFlagsAndVoidRetReg) {
   const VA base = 0x140001000ULL;
   const VA base32 = 0x00401000ULL;
 
-  // (a) Win64 direct call with `ret_bits = 0` and `preserved_regs = {"RAX", "RFLAGS"}`:
+  // (a) Win64 direct call with default `ret_kind` and `preserved_regs = {"RAX", "RFLAGS"}`:
   //     preserves `RAX = 0x1234` and `ZF = 1` across the call (zero `clobber_reg` calls).
   {
     std::vector<uint8_t> code = {
@@ -9010,7 +9010,6 @@ TEST(EvalWalkTest, CallEffectPreservedFlagsAndVoidRetReg) {
     CallEffect eff;
     eff.symbol_name = "print_hello";
     eff.arity = 0;
-    eff.ret_bits = 0;
     eff.preserved_regs = {"RAX", "RFLAGS"};
     opts.call_boundary.callee_effects[base + 0x20] = eff;
 
@@ -9022,8 +9021,8 @@ TEST(EvalWalkTest, CallEffectPreservedFlagsAndVoidRetReg) {
     EXPECT_EQ(ir.find("3735928559"), std::string::npos) << ir;
     EXPECT_EQ(ir.find("@karyo.intrinsic.clobber_reg"), std::string::npos) << ir;
 
-    // Adversarial negative: explicit `ret_bits = 64` MUST still overwrite `RAX` even when `"RAX"` is listed.
-    opts.call_boundary.callee_effects[base + 0x20].ret_bits = 64;
+    // Adversarial negative: explicit `ret_kind = Gpr` MUST still overwrite `RAX` even when `"RAX"` is listed.
+    opts.call_boundary.callee_effects[base + 0x20].ret_kind = AbiValKind::Gpr;
     ConcolicReport rep_clob = ex.explore(h.ov, opts);
     ASSERT_NE(rep_clob.module, nullptr);
     const std::string ir_clob = rep_clob.module->to_ir_string();
@@ -9055,7 +9054,6 @@ TEST(EvalWalkTest, CallEffectPreservedFlagsAndVoidRetReg) {
     CallEffect eff;
     eff.symbol_name = "keep_zf_only";
     eff.arity = 0;
-    eff.ret_bits = 0;
     eff.preserved_regs = {"RAX", "ZF"};
     opts.call_boundary.callee_effects[base + 0x20] = eff;
 
@@ -9068,7 +9066,7 @@ TEST(EvalWalkTest, CallEffectPreservedFlagsAndVoidRetReg) {
     EXPECT_NE(ir.find("@karyo.intrinsic.clobber_reg"), std::string::npos) << ir;
   }
 
-  // (c) Direct tail call returning to `sentinel_va` with `ret_bits = 0` and `preserved_regs = {"RAX"}`
+  // (c) Direct tail call returning to `sentinel_va` with default `ret_kind` and `preserved_regs = {"RAX"}`
   //     must return the preserved pre-call `RAX` value cleanly (never invalid ValueId 0).
   {
     std::vector<uint8_t> code = {
@@ -9087,7 +9085,6 @@ TEST(EvalWalkTest, CallEffectPreservedFlagsAndVoidRetReg) {
     CallEffect eff;
     eff.symbol_name = "void_tail_helper";
     eff.arity = 0;
-    eff.ret_bits = 0;
     eff.preserved_regs = {"RAX", "RFLAGS"};
     opts.call_boundary.callee_effects[base + 0x20] = eff;
 
@@ -9100,7 +9097,7 @@ TEST(EvalWalkTest, CallEffectPreservedFlagsAndVoidRetReg) {
     EXPECT_NE(ir.find("ret i64 21930"), std::string::npos) << ir;
   }
 
-  // (d) Indirect call (`site_effects`) with `ret_bits = 0` and `preserved_regs = {"RAX", "RFLAGS"}`.
+  // (d) Indirect call (`site_effects`) with default `ret_kind` and `preserved_regs = {"RAX", "RFLAGS"}`.
   {
     const std::vector<uint8_t> code = {
         0xB8, 0x77, 0x00, 0x00, 0x00,  // mov eax, 0x77
@@ -9119,7 +9116,6 @@ TEST(EvalWalkTest, CallEffectPreservedFlagsAndVoidRetReg) {
     opts.post_opt.level = ConcolicOptLevel::Full;
     CallEffect eff;
     eff.arity = 0;
-    eff.ret_bits = 0;
     eff.preserved_regs = {"RAX", "RFLAGS"};
     opts.call_boundary.site_effects[base + 7] = eff;
 
@@ -9130,8 +9126,8 @@ TEST(EvalWalkTest, CallEffectPreservedFlagsAndVoidRetReg) {
     EXPECT_EQ(ir.find("ret i64 0"), std::string::npos) << ir;
   }
 
-  // (e) x86-32: `ret_bits = 0` with `preserved_regs = {"EAX", "EFLAGS"}` preserves `EAX` and flags;
-  //     explicit `ret_bits = 32` still overwrites `EAX`.
+  // (e) x86-32: default `ret_kind` with `preserved_regs = {"EAX", "EFLAGS"}` preserves `EAX` and flags;
+  //     explicit `ret_kind = Gpr` still overwrites `EAX`.
   {
     std::vector<uint8_t> code32 = {
         0xB8, 0x42, 0x00, 0x00, 0x00,  // mov eax, 0x42
@@ -9154,7 +9150,6 @@ TEST(EvalWalkTest, CallEffectPreservedFlagsAndVoidRetReg) {
     CallEffect eff;
     eff.symbol_name = "void_x86_helper";
     eff.arity = 0;
-    eff.ret_bits = 0;
     eff.preserved_regs = {"EAX", "EFLAGS"};
     opts.call_boundary.callee_effects[base32 + 0x20] = eff;
 
@@ -9163,21 +9158,21 @@ TEST(EvalWalkTest, CallEffectPreservedFlagsAndVoidRetReg) {
     const std::string ir = rep.module->to_ir_string();
     EXPECT_NE(ir.find("ret i32 66"), std::string::npos) << ir;
 
-    opts.call_boundary.callee_effects[base32 + 0x20].ret_bits = 32;
+    opts.call_boundary.callee_effects[base32 + 0x20].ret_kind = AbiValKind::Gpr;
     ConcolicReport rep_clob = ex.explore(h.ov, opts);
     ASSERT_NE(rep_clob.module, nullptr);
     EXPECT_EQ(rep_clob.module->to_ir_string().find("ret i32 66"), std::string::npos) << rep_clob.module->to_ir_string();
   }
 
-  // (f) Adversarial x86-32: call site 1 caches `helper_i64` with `ret_bits = 64` (`EDX:EAX`),
-  //     and call site 2 calls the same symbol with `ret_bits = 0` and `preserved_regs = {"EAX"}`.
-  //     Because `plan.ret_bits == 64` is inherited from `existing_sig`, `EAX` MUST NOT stay stale
-  //     while `EDX` is overwritten (no split `EDX:EAX` return).
+  // (f) Adversarial x86-32: call site 1 caches `helper_i64` with `ret_kind = Gpr64` (`EDX:EAX`),
+  //     and call site 2 calls the same symbol with default `ret_kind` and `preserved_regs = {"EAX"}`.
+  //     Because `plan.ret_kind == Gpr64` and `ret_explicit` are inherited from `existing_sig`, `EAX`
+  //     MUST NOT stay stale while `EDX` is overwritten (no split `EDX:EAX` return).
   {
     std::vector<uint8_t> code32 = {
-        0xE8, 0x1B, 0x00, 0x00, 0x00,  // call base32 + 0x20 (site 1: caches ret_bits=64)
+        0xE8, 0x1B, 0x00, 0x00, 0x00,  // call base32 + 0x20 (site 1: caches Gpr64)
         0xB8, 0x34, 0x12, 0x00, 0x00,  // mov eax, 0x1234
-        0xE8, 0x11, 0x00, 0x00, 0x00,  // call base32 + 0x20 (site 2: ret_bits=0, preserved_regs={"EAX"})
+        0xE8, 0x11, 0x00, 0x00, 0x00,  // call base32 + 0x20 (site 2: default ret_kind, preserved_regs={"EAX"})
         0xC3,                          // ret (must NOT fold to 0x1234!)
     };
     code32.resize(0x20, 0x90);
@@ -9192,11 +9187,10 @@ TEST(EvalWalkTest, CallEffectPreservedFlagsAndVoidRetReg) {
     CallEffect eff1;
     eff1.symbol_name = "helper_i64";
     eff1.arity = 0;
-    eff1.ret_bits = 64;
+    eff1.ret_kind = AbiValKind::Gpr64;
     CallEffect eff2;
     eff2.symbol_name = "helper_i64";
     eff2.arity = 0;
-    eff2.ret_bits = 0;
     eff2.preserved_regs = {"EAX"};
     opts.call_boundary.site_effects[base32 + 0] = eff1;
     opts.call_boundary.site_effects[base32 + 10] = eff2;

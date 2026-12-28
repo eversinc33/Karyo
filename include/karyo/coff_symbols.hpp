@@ -12,7 +12,9 @@ namespace karyo {
 struct DemangledCoffSymbol {
   std::string base_name;
   std::optional<uint32_t> stack_bytes;
+  std::optional<uint32_t> vectorcall_arg_bytes;
   bool is_fastcall = false;
+  bool is_vectorcall = false;
   bool had_imp_prefix = false;
 };
 

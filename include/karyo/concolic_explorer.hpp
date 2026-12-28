@@ -164,24 +164,17 @@ struct ConcolicNodeKey {
   bool operator==(const ConcolicNodeKey& o) const = default;
 };
 
-/// Calling convention for 32-bit x86 external calls (`Auto` infers stdcall vs cdecl from `stdcall_pop_bytes`).
-enum class X86CallingConv : uint8_t {
-  Auto = 0,
-  Cdecl = 1,
-  StdCall = 2,
-  ThisCall = 3,
-  FastCall = 4,
-};
-
 /// Rich effect specification returned by `CallBoundarySpec::custom_call_effect_fn` or registered in
 /// `CallBoundarySpec::callee_effects` / `site_effects`.
 struct CallEffect {
   std::string symbol_name;
   int arity = 4;
   uint32_t stdcall_pop_bytes = 0;
-  X86CallingConv calling_conv = X86CallingConv::Auto;
-  /// Return bits (`0` = ptr width, or preserved if `RAX`/`EAX` is in `preserved_regs`; `64` on x86 = `EDX:EAX`).
-  uint32_t ret_bits = 0;
+  CallingConv calling_conv = CallingConv::Auto;
+  /// Optional explicit parameter classes (overrides `arity` when non-empty).
+  std::vector<AbiValKind> param_kinds;
+  /// Optional explicit return class (`std::nullopt` = default GPR, respecting `preserved_regs` for `RAX`/`EAX`).
+  std::optional<AbiValKind> ret_kind;
   bool is_noreturn = false;
   bool is_variadic = false;
   bool clobber_writable_image = false;
@@ -205,15 +198,15 @@ inline void apply_win32_api_sig(const Win32ApiSig& sig, Arch arch, CallEffect& e
   }
   if (arch == Arch::X86) {
     if (sig.is_fastcall) {
-      if (eff.calling_conv == X86CallingConv::Auto) {
-        eff.calling_conv = X86CallingConv::FastCall;
+      if (eff.calling_conv == CallingConv::Auto) {
+        eff.calling_conv = CallingConv::FastCall;
       }
       if (eff.stdcall_pop_bytes == 0) {
         eff.stdcall_pop_bytes = sig.x86_stdcall_pop_bytes();
       }
     } else if (!sig.is_stdcall) {
-      if (eff.calling_conv == X86CallingConv::Auto) {
-        eff.calling_conv = X86CallingConv::Cdecl;
+      if (eff.calling_conv == CallingConv::Auto) {
+        eff.calling_conv = CallingConv::Cdecl;
       }
       eff.stdcall_pop_bytes = 0;
     } else if (eff.stdcall_pop_bytes == 0) {
@@ -235,11 +228,11 @@ void populate_iat_effect_base(const IATImportBinding& binding, Arch arch, CallEf
 /// Returns true iff `eff` carries enough ABI information on `arch` that exploration does not need
 /// to fall back to unknown-API heuristic arity/cleanup guessing.
 inline bool is_call_effect_abi_resolved(Arch arch, const CallEffect& eff) {
-  if (eff.arity >= 0 || eff.is_variadic) return true;
+  if (!eff.param_kinds.empty() || eff.arity >= 0 || eff.is_variadic) return true;
   if (arch == Arch::X86) {
     if (eff.stdcall_pop_bytes > 0) return true;
-    if (eff.calling_conv == X86CallingConv::StdCall || eff.calling_conv == X86CallingConv::ThisCall ||
-        eff.calling_conv == X86CallingConv::FastCall) {
+    if (eff.calling_conv == CallingConv::StdCall || eff.calling_conv == CallingConv::ThisCall ||
+        eff.calling_conv == CallingConv::FastCall || eff.calling_conv == CallingConv::VectorCall) {
       return true;
     }
   }
@@ -447,6 +440,7 @@ struct ConcolicOptions {
   bool symbolic_non_arg_regs = true;
   uint32_t num_args = 4;
   bool symbolic_caller_stack_args = true;
+  FuncAbiSpec abi;
 
   /// Controls symbolic path forking policies during concolic exploration.
   struct ForkPolicy {

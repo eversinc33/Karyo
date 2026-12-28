@@ -1,5 +1,7 @@
 #include "eval_walk.hpp"
 
+#include "abi_marshal.hpp"
+
 #include <karyo/coff_symbols.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/pcode_lowering.hpp>
@@ -676,6 +678,7 @@ EvalWalkEnv::EvalWalkEnv(const PEImage& image, Disassembler& disasm, SleighEngin
       ptr_bits_(arch_ptr_size(image.arch()) * 8u),
       block_cache_(&shared_block_cache) {
   opts_.normalize_for_arch(arch_);
+  entry_abi_layout_ = compute_entry_abi_layout(arch_, opts_);
   layout_.init(arch_, *sleigh_);
   init_iat_and_bounds();
   init_arenas();
@@ -719,6 +722,9 @@ void EvalWalkEnv::update_for_resume(const OverlayMap& overlay, const std::option
   leaf_inline_cache_.clear();
   if (updated_options) {
     const ConcolicOptions& u = *updated_options;
+    if (u.abi != opts_.abi) {
+      throw std::invalid_argument("ConcolicExplorer::resume: cannot change FuncAbiSpec across resume");
+    }
     opts_.call_boundary = u.call_boundary;
     opts_.node_key = u.node_key;
     opts_.budgets = u.budgets;
@@ -1122,7 +1128,21 @@ WalkTargetKind EvalWalkEnv::classify_transfer(const EvalState& state, const Walk
     std::ostringstream ss;
     ss << intrinsics::kSymVaPrefix.data() << std::hex << target;
     out_eff.symbol_name = ss.str();
-    out_eff.arity = static_cast<int>(opts_.num_args);
+    const bool has_non_gpr_entry =
+        opts_.abi.is_custom() || std::any_of(entry_abi_layout_.params.begin(), entry_abi_layout_.params.end(),
+                                             [](const AbiParamSlot& p) { return p.kind != AbiValKind::Gpr; });
+    if (has_non_gpr_entry) {
+      out_eff.calling_conv = entry_abi_layout_.calling_conv;
+      out_eff.param_kinds.clear();
+      out_eff.param_kinds.reserve(entry_abi_layout_.params.size());
+      for (const AbiParamSlot& p : entry_abi_layout_.params) {
+        out_eff.param_kinds.push_back(p.kind);
+      }
+      out_eff.ret_kind = entry_abi_layout_.ret.kind;
+      out_eff.arity = static_cast<int>(out_eff.param_kinds.size());
+    } else {
+      out_eff.arity = static_cast<int>(opts_.num_args);
+    }
     return WalkTargetKind::ExternalCall;
   }
 
@@ -1359,28 +1379,53 @@ EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_external_call_plan(const CallEffec
                                                                  std::optional<int> max_stack_args,
                                                                  bool is_tail_sentinel) const {
   CallAbiPlan plan;
-  plan.arity = eff.arity;
+  plan.arity = eff.param_kinds.empty() ? eff.arity : static_cast<int>(eff.param_kinds.size());
   plan.stdcall_pop = eff.stdcall_pop_bytes;
-  const X86CallingConv eff_cc = (arch_ == Arch::X86 && eff.is_variadic) ? X86CallingConv::Cdecl : eff.calling_conv;
-  plan.x86_cc = eff_cc;
-  plan.ret_bits = (arch_ == Arch::X86 && eff.ret_bits == 64u) ? 64u : ptr_bits_;
+  const CallingConv eff_cc = (arch_ == Arch::X86 && eff.is_variadic && eff.calling_conv != CallingConv::VectorCall)
+                                 ? CallingConv::Cdecl
+                                 : eff.calling_conv;
+  plan.calling_conv = eff_cc;
+  plan.ret_kind = eff.ret_kind.value_or(AbiValKind::Gpr);
+  plan.ret_explicit = eff.ret_kind.has_value();
   const int max_inferred = effective_max_inferred_call_arity(opts_);
 
   if (arch_ == Arch::X86) {
     map_x86_calling_conv(eff_cc, llvm::CallingConv::C, plan.stdcall_pop, plan.llvm_cc, plan.x86_reg_arg_count);
+  } else if (eff_cc == CallingConv::VectorCall) {
+    plan.llvm_cc = llvm::CallingConv::X86_VectorCall;
   }
 
-  const bool reuse_existing =
-      !eff.is_variadic && existing != nullptr && eff_cc == X86CallingConv::Auto && eff.stdcall_pop_bytes == 0;
+  const bool reuse_existing = !eff.is_variadic && existing != nullptr && eff_cc == CallingConv::Auto &&
+                              eff.stdcall_pop_bytes == 0 && eff.param_kinds.empty() && !eff.ret_kind.has_value();
 
   if (reuse_existing) {
     plan.arity = existing->arity;
-    plan.ret_bits = existing->ret_bits;
+    plan.param_kinds = existing->param_kinds;
+    plan.ret_kind = existing->ret_kind;
+    plan.ret_explicit = existing->ret_explicit;
+    plan.calling_conv = existing->calling_conv;
+    plan.llvm_cc = existing->llvm_cc;
     if (arch_ == Arch::X86) {
-      plan.llvm_cc = existing->llvm_cc;
       plan.x86_reg_arg_count = existing->x86_reg_arg_count;
       plan.stdcall_pop = existing->stdcall_pop;
     }
+  } else if (!eff.param_kinds.empty()) {
+    plan.param_kinds = eff.param_kinds;
+    plan.arity = static_cast<int>(eff.param_kinds.size());
+    const ResolvedAbiLayout abi_layout =
+        resolve_abi_layout(arch_, eff_cc, plan.param_kinds, plan.ret_kind, eff.is_variadic, /*strict_x64_cc=*/true);
+    plan.llvm_cc = abi_layout.llvm_cc;
+    if (arch_ == Arch::X86) {
+      if (is_x86_callee_cleanup_cc(plan.llvm_cc)) {
+        plan.stdcall_pop = abi_layout.stack_arg_bytes;
+      } else if (eff_cc == CallingConv::Auto && plan.stdcall_pop > 0 &&
+                 plan.stdcall_pop == abi_layout.stack_arg_bytes) {
+        plan.llvm_cc = llvm::CallingConv::X86_StdCall;
+      } else if (plan.llvm_cc == llvm::CallingConv::C) {
+        plan.stdcall_pop = 0;
+      }
+    }
+    return plan;
   } else if (plan.arity < 0) {
     if (arch_ == Arch::X86 &&
         reconcile_x86_stack_pop_arity(plan.llvm_cc, plan.stdcall_pop, plan.x86_reg_arg_count, plan.arity)) {
@@ -1415,6 +1460,11 @@ EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_external_call_plan(const CallEffec
       plan.stdcall_pop = 0;
     }
   }
+  if (plan.param_kinds.empty() && plan.arity > 0) {
+    plan.param_kinds.assign(static_cast<size_t>(plan.arity), AbiValKind::Gpr);
+  }
+  validate_abi_signature(arch_, llvm_cc_to_calling_conv(plan.llvm_cc), plan.param_kinds, plan.ret_kind, eff.is_variadic,
+                         /*strict_x64_cc=*/false);
   return plan;
 }
 
@@ -1422,18 +1472,44 @@ EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_indirect_call_plan(int arity, cons
                                                                  const EvalState& state, VA sp_at_call,
                                                                  bool is_tail_sentinel) const {
   CallAbiPlan plan;
-  plan.arity = arity;
+  plan.arity =
+      (eff_override && !eff_override->param_kinds.empty()) ? static_cast<int>(eff_override->param_kinds.size()) : arity;
   plan.stdcall_pop = eff_override ? eff_override->stdcall_pop_bytes : 0;
-  const X86CallingConv eff_cc =
+  const CallingConv eff_cc =
       !eff_override
-          ? X86CallingConv::Auto
-          : ((arch_ == Arch::X86 && eff_override->is_variadic) ? X86CallingConv::Cdecl : eff_override->calling_conv);
-  plan.x86_cc = eff_cc;
-  plan.ret_bits = (arch_ == Arch::X86 && eff_override && eff_override->ret_bits == 64u) ? 64u : ptr_bits_;
+          ? CallingConv::Auto
+          : ((arch_ == Arch::X86 && eff_override->is_variadic && eff_override->calling_conv != CallingConv::VectorCall)
+                 ? CallingConv::Cdecl
+                 : eff_override->calling_conv);
+  plan.calling_conv = eff_cc;
+  plan.ret_kind = (eff_override && eff_override->ret_kind) ? *eff_override->ret_kind : AbiValKind::Gpr;
+  plan.ret_explicit = (eff_override && eff_override->ret_kind.has_value());
   const int max_inferred = effective_max_inferred_call_arity(opts_);
 
   if (arch_ == Arch::X86 && eff_override) {
     map_x86_calling_conv(eff_cc, llvm::CallingConv::C, plan.stdcall_pop, plan.llvm_cc, plan.x86_reg_arg_count);
+  } else if (arch_ == Arch::X86_64 && eff_cc == CallingConv::VectorCall) {
+    plan.llvm_cc = llvm::CallingConv::X86_VectorCall;
+  }
+
+  if (eff_override && !eff_override->param_kinds.empty()) {
+    plan.param_kinds = eff_override->param_kinds;
+    plan.arity = static_cast<int>(plan.param_kinds.size());
+    const ResolvedAbiLayout abi_layout =
+        resolve_abi_layout(arch_, eff_cc, plan.param_kinds, plan.ret_kind, eff_override->is_variadic,
+                           /*strict_x64_cc=*/true);
+    plan.llvm_cc = abi_layout.llvm_cc;
+    if (arch_ == Arch::X86) {
+      if (is_x86_callee_cleanup_cc(plan.llvm_cc)) {
+        plan.stdcall_pop = abi_layout.stack_arg_bytes;
+      } else if (eff_cc == CallingConv::Auto && plan.stdcall_pop > 0 &&
+                 plan.stdcall_pop == abi_layout.stack_arg_bytes) {
+        plan.llvm_cc = llvm::CallingConv::X86_StdCall;
+      } else if (plan.llvm_cc == llvm::CallingConv::C) {
+        plan.stdcall_pop = 0;
+      }
+    }
+    return plan;
   }
 
   if (eff_override && eff_override->arity >= 0) {
@@ -1471,6 +1547,11 @@ EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_indirect_call_plan(int arity, cons
       plan.stdcall_pop = 0;
     }
   }
+  if (plan.param_kinds.empty() && plan.arity > 0) {
+    plan.param_kinds.assign(static_cast<size_t>(plan.arity), AbiValKind::Gpr);
+  }
+  validate_abi_signature(arch_, llvm_cc_to_calling_conv(plan.llvm_cc), plan.param_kinds, plan.ret_kind,
+                         eff_override ? eff_override->is_variadic : false, /*strict_x64_cc=*/false);
   return plan;
 }
 

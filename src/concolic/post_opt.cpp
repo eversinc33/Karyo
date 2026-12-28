@@ -1,5 +1,8 @@
 #include "post_opt.hpp"
 
+#include "abi_marshal.hpp"
+
+#include <karyo/abi_spec.hpp>
 #include <karyo/alloca_analysis.hpp>
 #include <karyo/iat_binding.hpp>
 #include <karyo/intrinsics.hpp>
@@ -596,16 +599,22 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
           call->arg_size() >= 1) {
         if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
             ci && ci->getBitWidth() <= 64 && (ci->getZExtValue() & ptr_mask) == sentinel_masked) {
-          if (auto bundle = call->getOperandBundle(intrinsics::kBundleSiteRet); bundle && bundle->Inputs.size() == 1) {
+          auto get_site_bname = [&]() -> std::string {
+            if (auto* md = call->getMetadata(intrinsics::kMdSite); md && md->getNumOperands() >= 1) {
+              if (auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0))) {
+                return mds->getString().str();
+              }
+            }
+            return {};
+          };
+          if (fn_->getReturnType()->isVoidTy()) {
+            folded_sentinels.push_back(FoldedSentinelSite{&bb, call, nullptr, get_site_bname()});
+            changed = true;
+          } else if (auto bundle = call->getOperandBundle(intrinsics::kBundleSiteRet);
+                     bundle && bundle->Inputs.size() == 1) {
             llvm::Value* rv = bundle->Inputs[0].get();
             if (rv && rv->getType() == fn_->getReturnType()) {
-              std::string bname;
-              if (auto* md = call->getMetadata(intrinsics::kMdSite); md && md->getNumOperands() >= 1) {
-                if (auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0))) {
-                  bname = mds->getString().str();
-                }
-              }
-              folded_sentinels.push_back(FoldedSentinelSite{&bb, call, rv, std::move(bname)});
+              folded_sentinels.push_back(FoldedSentinelSite{&bb, call, rv, get_site_bname()});
               changed = true;
             }
           }
@@ -613,7 +622,11 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
         continue;
       }
       if (call->getCalledFunction() != nullptr) continue;
-      if (call->getType() != iptr_ty && !(ctx_.arch == Arch::X86 && call->getType()->isIntegerTy(64))) continue;
+      const llvm::Type* cty = call->getType();
+      const bool supported_ret = (cty == iptr_ty) || (ctx_.arch == Arch::X86 && cty->isIntegerTy(64)) ||
+                                 cty->isFloatTy() || cty->isDoubleTy() || cty->isVoidTy() ||
+                                 (cty->isVectorTy() && cty->getPrimitiveSizeInBits().getFixedValue() == 128);
+      if (!supported_ret) continue;
       llvm::Value* callee = call->getCalledOperand();
       if (!callee || llvm::isa<llvm::InlineAsm>(callee)) continue;
       VA target = 0;
@@ -634,18 +647,19 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
       if (!opt_eff || opt_eff->symbol_name.empty()) continue;
       const CallEffect& eff = *opt_eff;
 
-      llvm::Type* ret_ty = resolve_call_ret_ty(ctx_.arch, eff.ret_bits, *lctx_, iptr_ty);
+      const AbiValKind eff_ret_kind = eff.ret_kind.value_or(AbiValKind::Gpr);
+      llvm::Type* ret_ty = abi_val_kind_to_llvm_type(ctx_.arch, eff_ret_kind, *lctx_);
       if (call->getType() != ret_ty) continue;
 
-      int arity = eff.arity;
-      llvm::CallingConv::ID x86_cc = call->getCallingConv();
+      int arity = eff.param_kinds.empty() ? eff.arity : static_cast<int>(eff.param_kinds.size());
+      llvm::CallingConv::ID target_cc = call->getCallingConv();
       llvm::Function* existing = mod_->getFunction(eff.symbol_name);
       bool emit_variadic = eff.is_variadic;
       bool promote_existing_to_vararg = false;
       llvm::SmallVector<llvm::CallInst*, 8> existing_calls_to_promote;
-      const bool can_use_vararg_cc =
-          (ctx_.arch == Arch::X86_64) ||
-          (x86_cc == llvm::CallingConv::C && (!existing || existing->getCallingConv() == llvm::CallingConv::C));
+      const bool eff_is_vc = (eff.calling_conv == CallingConv::VectorCall);
+      const bool can_use_vararg_cc = !eff_is_vc && (target_cc == llvm::CallingConv::C) &&
+                                     (!existing || existing->getCallingConv() == llvm::CallingConv::C);
 
       if (existing != nullptr && !eff.is_variadic) {
         if (existing->getReturnType() != ret_ty) continue;
@@ -654,32 +668,29 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
           if (ctx_.arch == Arch::X86) {
             uint32_t tmp_pop = eff.stdcall_pop_bytes;
             int reg_cnt = 0;
-            map_x86_calling_conv(eff.calling_conv, x86_cc, tmp_pop, x86_cc, reg_cnt);
-            reconcile_x86_stack_pop_arity(x86_cc, tmp_pop, reg_cnt, arity);
-            if (arity < 0) {
-              arity = static_cast<int>(call->arg_size());
-            }
-            finalize_x86_calling_conv(eff.calling_conv, arity, /*allow_synth_pop=*/false, tmp_pop, x86_cc, reg_cnt);
-            if (x86_cc != llvm::CallingConv::C) continue;
+            map_x86_calling_conv(eff.calling_conv, target_cc, tmp_pop, target_cc, reg_cnt);
+            reconcile_x86_stack_pop_arity(target_cc, tmp_pop, reg_cnt, arity);
+            if (arity < 0) arity = static_cast<int>(call->arg_size());
+            finalize_x86_calling_conv(eff.calling_conv, arity, /*allow_synth_pop=*/false, tmp_pop, target_cc, reg_cnt);
+            if (target_cc != llvm::CallingConv::C) continue;
           } else if (arity < 0) {
             arity = static_cast<int>(call->arg_size());
           }
           emit_variadic = true;
         } else {
-          bool sig_ok = true;
-          for (const llvm::Argument& arg : existing->args()) {
-            if (arg.getType() != iptr_ty) {
-              sig_ok = false;
-              break;
-            }
-          }
-          if (!sig_ok) continue;
           const bool need_vararg_promote =
-              (eff.arity < 0) && (call->arg_size() != existing->arg_size()) &&
-              (ctx_.arch == Arch::X86_64 || (eff.calling_conv == X86CallingConv::Auto && eff.stdcall_pop_bytes == 0) ||
-               eff.calling_conv == X86CallingConv::Cdecl);
+              eff.param_kinds.empty() && (eff.arity < 0) && (call->arg_size() != existing->arg_size()) &&
+              (ctx_.arch == Arch::X86_64 || (eff.calling_conv == CallingConv::Auto && eff.stdcall_pop_bytes == 0) ||
+               eff.calling_conv == CallingConv::Cdecl);
           if (need_vararg_promote) {
-            if (!existing->isDeclaration() || !can_use_vararg_cc) continue;
+            bool sig_all_iptr = true;
+            for (const llvm::Argument& arg : existing->args()) {
+              if (arg.getType() != iptr_ty) {
+                sig_all_iptr = false;
+                break;
+              }
+            }
+            if (!sig_all_iptr || !existing->isDeclaration() || !can_use_vararg_cc) continue;
             bool uses_ok = true;
             for (const llvm::Use& u : existing->uses()) {
               auto* ci = llvm::dyn_cast<llvm::CallInst>(u.getUser());
@@ -696,50 +707,108 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
             promote_existing_to_vararg = true;
           } else {
             arity = static_cast<int>(existing->arg_size());
-            if (ctx_.arch == Arch::X86) {
-              if (!existing->use_empty()) {
-                x86_cc = existing->getCallingConv();
-              } else {
-                uint32_t tmp_pop = eff.stdcall_pop_bytes;
-                int reg_cnt = 0;
-                map_x86_calling_conv(eff.calling_conv, x86_cc, tmp_pop, x86_cc, reg_cnt);
-                finalize_x86_calling_conv(eff.calling_conv, arity, /*allow_synth_pop=*/false, tmp_pop, x86_cc, reg_cnt);
-              }
+            if (!existing->use_empty()) {
+              target_cc = existing->getCallingConv();
+            } else if (ctx_.arch == Arch::X86) {
+              uint32_t tmp_pop = eff.stdcall_pop_bytes;
+              int reg_cnt = 0;
+              map_x86_calling_conv(eff.calling_conv, target_cc, tmp_pop, target_cc, reg_cnt);
+              finalize_x86_calling_conv(eff.calling_conv, arity, /*allow_synth_pop=*/false, tmp_pop, target_cc,
+                                        reg_cnt);
+            } else if (eff_is_vc) {
+              target_cc = llvm::CallingConv::X86_VectorCall;
             }
           }
         }
       } else {
         if (ctx_.arch == Arch::X86) {
-          const X86CallingConv eff_cc = eff.is_variadic ? X86CallingConv::Cdecl : eff.calling_conv;
+          const CallingConv eff_cc = eff.is_variadic ? CallingConv::Cdecl : eff.calling_conv;
           uint32_t tmp_pop = eff.stdcall_pop_bytes;
           int reg_cnt = 0;
-          map_x86_calling_conv(eff_cc, x86_cc, tmp_pop, x86_cc, reg_cnt);
-          reconcile_x86_stack_pop_arity(x86_cc, tmp_pop, reg_cnt, arity);
-          if (arity < 0) {
-            arity = static_cast<int>(call->arg_size());
+          map_x86_calling_conv(eff_cc, target_cc, tmp_pop, target_cc, reg_cnt);
+          if (eff.param_kinds.empty()) {
+            reconcile_x86_stack_pop_arity(target_cc, tmp_pop, reg_cnt, arity);
+            if (arity < 0) arity = static_cast<int>(call->arg_size());
+            finalize_x86_calling_conv(eff_cc, arity, /*allow_synth_pop=*/false, tmp_pop, target_cc, reg_cnt);
           }
-          finalize_x86_calling_conv(eff_cc, arity, /*allow_synth_pop=*/false, tmp_pop, x86_cc, reg_cnt);
-        } else if (arity < 0) {
-          arity = static_cast<int>(call->arg_size());
+        } else {
+          if (eff_is_vc) target_cc = llvm::CallingConv::X86_VectorCall;
+          if (arity < 0) arity = static_cast<int>(call->arg_size());
         }
       }
-      if (ctx_.arch == Arch::X86 && x86_cc_reg_arg_count(x86_cc) != x86_cc_reg_arg_count(call->getCallingConv())) {
+      if (ctx_.arch == Arch::X86 &&
+          ir::x86_cc_reg_arg_count(target_cc) != ir::x86_cc_reg_arg_count(call->getCallingConv())) {
         continue;
       }
-      if (arity < 0 || arity > (kMaxCallArity + 2) || static_cast<unsigned>(arity) > call->arg_size()) continue;
+      if ((target_cc == llvm::CallingConv::X86_VectorCall) !=
+          (call->getCallingConv() == llvm::CallingConv::X86_VectorCall)) {
+        continue;
+      }
+      if (arity < 0 || static_cast<size_t>(arity) > kMaxAbiParams || static_cast<unsigned>(arity) > call->arg_size()) {
+        continue;
+      }
 
+      const bool use_existing_fixed_sig = (existing && !existing->isVarArg() && !promote_existing_to_vararg);
+      std::vector<AbiValKind> param_kinds = eff.param_kinds;
+      if (!param_kinds.empty() && static_cast<int>(param_kinds.size()) != arity) {
+        continue;
+      }
+      if (param_kinds.empty()) {
+        param_kinds.reserve(static_cast<size_t>(arity));
+        if (use_existing_fixed_sig) {
+          bool kinds_ok = true;
+          for (int a = 0; a < arity; ++a) {
+            const llvm::Type* aty = existing->getArg(static_cast<unsigned>(a))->getType();
+            if (aty == iptr_ty) {
+              param_kinds.push_back(AbiValKind::Gpr);
+            } else if (aty->isFloatTy()) {
+              param_kinds.push_back(AbiValKind::F32);
+            } else if (aty->isDoubleTy()) {
+              param_kinds.push_back(AbiValKind::F64);
+            } else if (aty->isVectorTy() && aty->getPrimitiveSizeInBits().getFixedValue() == 128) {
+              param_kinds.push_back(AbiValKind::Vec128);
+            } else {
+              kinds_ok = false;
+              break;
+            }
+          }
+          if (!kinds_ok) continue;
+        } else {
+          param_kinds.assign(static_cast<size_t>(arity), AbiValKind::Gpr);
+        }
+      }
       bool args_ok = true;
       std::vector<llvm::Value*> call_args;
+      std::vector<llvm::Type*> arg_tys;
       call_args.reserve(static_cast<size_t>(arity));
+      arg_tys.reserve(static_cast<size_t>(arity));
       for (int a = 0; a < arity; ++a) {
         llvm::Value* av = call->getArgOperand(static_cast<unsigned>(a));
-        if (av->getType() != iptr_ty) {
+        llvm::Type* expected_ty =
+            use_existing_fixed_sig ? existing->getArg(static_cast<unsigned>(a))->getType()
+                                   : abi_val_kind_to_llvm_type(ctx_.arch, param_kinds[static_cast<size_t>(a)], *lctx_);
+        if (av->getType() != expected_ty) {
+          args_ok = false;
+          break;
+        }
+        if (use_existing_fixed_sig &&
+            call->paramHasAttr(static_cast<unsigned>(a), llvm::Attribute::InReg) !=
+                existing->hasParamAttribute(static_cast<unsigned>(a), llvm::Attribute::InReg)) {
           args_ok = false;
           break;
         }
         call_args.push_back(av);
+        arg_tys.push_back(expected_ty);
       }
       if (!args_ok) continue;
+
+      std::optional<ResolvedAbiLayout> eff_layout;
+      try {
+        eff_layout = resolve_abi_layout(ctx_.arch, llvm_cc_to_calling_conv(target_cc), param_kinds, eff_ret_kind,
+                                        emit_variadic, /*strict_x64_cc=*/false);
+      } catch (const std::invalid_argument&) {
+        continue;
+      }
 
       if (promote_existing_to_vararg) {
         auto* vararg_ty = llvm::FunctionType::get(ret_ty, /*isVarArg=*/true);
@@ -759,38 +828,24 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
         existing = vararg_fn;
       }
 
-      std::vector<llvm::Type*> arg_tys(static_cast<size_t>(arity), iptr_ty);
       auto* ext_ty = emit_variadic ? llvm::FunctionType::get(ret_ty, /*isVarArg=*/true)
                                    : llvm::FunctionType::get(ret_ty, arg_tys, false);
       llvm::FunctionCallee ext_fn = (existing && existing->getFunctionType() != ext_ty)
                                         ? llvm::FunctionCallee(ext_ty, existing)
                                         : mod_->getOrInsertFunction(eff.symbol_name, ext_ty);
-      if (ctx_.arch == Arch::X86 && x86_cc != llvm::CallingConv::C) {
-        if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee());
-            fdecl && (!existing || existing->use_empty())) {
-          fdecl->setCallingConv(x86_cc);
-          if (x86_cc == llvm::CallingConv::X86_FastCall) {
-            const unsigned reg_n = static_cast<unsigned>(std::min<size_t>(fdecl->arg_size(), 2));
-            for (unsigned ai = 0; ai < reg_n; ++ai) {
-              fdecl->addParamAttr(ai, llvm::Attribute::InReg);
-            }
-          }
-        }
+      if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee());
+          fdecl && (!existing || existing->use_empty())) {
+        apply_abi_attrs_to_function(*fdecl, *eff_layout);
       }
 
       llvm::IRBuilder<> B(call);
       llvm::CallInst* repl = B.CreateCall(ext_fn, call_args);
-      if (ctx_.arch == Arch::X86 && x86_cc != llvm::CallingConv::C) {
-        repl->setCallingConv(x86_cc);
-      } else if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee());
-                 fdecl && fdecl->getCallingConv() != llvm::CallingConv::C) {
-        repl->setCallingConv(fdecl->getCallingConv());
-      }
-      if (ctx_.arch == Arch::X86 && repl->getCallingConv() == llvm::CallingConv::X86_FastCall) {
-        const unsigned reg_n = static_cast<unsigned>(std::min<size_t>(repl->arg_size(), 2));
-        for (unsigned ai = 0; ai < reg_n; ++ai) {
-          repl->addParamAttr(ai, llvm::Attribute::InReg);
-        }
+      if (use_existing_fixed_sig) {
+        apply_existing_decl_attrs(*repl, *existing);
+      } else if (target_cc != llvm::CallingConv::C) {
+        apply_abi_attrs_to_call(*repl, *eff_layout);
+      } else if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee())) {
+        apply_existing_decl_attrs(*repl, *fdecl);
       }
       if (eff.is_noreturn) {
         if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee())) {
@@ -798,7 +853,9 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
         }
         repl->setDoesNotReturn();
       }
-      call->replaceAllUsesWith(repl);
+      if (!call->getType()->isVoidTy()) {
+        call->replaceAllUsesWith(repl);
+      }
       to_erase.push_back(call);
       if (auto* itp = llvm::dyn_cast<llvm::Instruction>(callee)) {
         maybe_dead_ptrs.push_back(itp);
@@ -839,7 +896,11 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
       if (done) break;
     }
     llvm::IRBuilder<> rb(fs.bb);
-    rb.CreateRet(fs.ret_val);
+    if (fn_->getReturnType()->isVoidTy()) {
+      rb.CreateRetVoid();
+    } else {
+      rb.CreateRet(fs.ret_val);
+    }
     if (!fs.site_bname.empty()) {
       candidate_sentinel_sites.insert(fs.site_bname);
     }

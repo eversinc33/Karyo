@@ -740,6 +740,14 @@ DifferentialTestResult Project::verify_by_emulation(VA va, const std::vector<Emu
         } else if (image_->arch() == Arch::X86_64 && rty->isDoubleTy()) {
           auto_regs.emplace_back("xmm0");
           cmp_primary = false;
+        } else if (image_->arch() == Arch::X86 && fn->getCallingConv() == llvm::CallingConv::X86_VectorCall &&
+                   rty->isFloatTy()) {
+          auto_regs.emplace_back("xmm0_32");
+          cmp_primary = false;
+        } else if (image_->arch() == Arch::X86 && fn->getCallingConv() == llvm::CallingConv::X86_VectorCall &&
+                   rty->isDoubleTy()) {
+          auto_regs.emplace_back("xmm0");
+          cmp_primary = false;
         } else if (image_->arch() == Arch::X86 && (rty->isFloatTy() || rty->isDoubleTy())) {
           cmp_primary = false;
         } else if (rty->isVectorTy()) {

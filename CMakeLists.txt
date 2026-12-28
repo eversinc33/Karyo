@@ -82,6 +82,7 @@ endfunction()
 add_library(karyo_base STATIC
   src/overlay.cpp
   src/pe_image.cpp
+  src/abi_spec.cpp
   src/coff_symbols.cpp
   src/win32_abi_db.cpp
   src/disasm.cpp
@@ -237,6 +238,7 @@ add_library(karyo_concolic STATIC
   src/concolic/eval_walk.cpp
   src/concolic/eval_walk_join.cpp
   src/concolic/eval_walk_calls.cpp
+  src/concolic/abi_marshal.cpp
   src/concolic/eval_lift.cpp
   src/concolic/state.cpp
   src/concolic/post_opt.cpp
@@ -371,6 +373,7 @@ if(KARYO_BUILD_TESTS)
     tests/cpp/test_project_discovery.cpp
     tests/cpp/test_region_slice_and_loop_invariants.cpp
     tests/cpp/test_trace_lifter.cpp
+    tests/cpp/test_xmm_abi.cpp
     tests/cpp/test_general_pass_upgrades.cpp
   )
   add_dependencies(karyo_tests karyo_test_pass_plugin)

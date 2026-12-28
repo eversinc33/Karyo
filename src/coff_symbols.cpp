@@ -30,6 +30,32 @@ DemangledCoffSymbol demangle_coff_symbol(std::string_view raw, Arch arch) {
     out.had_imp_prefix = true;
   }
 
+  // Windows __vectorcall decoration (`<name>@@<arg_bytes>`) applies on both x86-64 and x86-32
+  // with no leading underscore. Keep `stack_bytes = std::nullopt` because `@@N` counts register
+  // arguments too and must never be treated as x86 stdcall stack-cleanup bytes.
+  if (size_t vc_at = raw.rfind("@@"); vc_at != std::string_view::npos && vc_at > 0 && vc_at + 2 < raw.size()) {
+    std::string_view suffix = raw.substr(vc_at + 2);
+    uint32_t arg_bytes = 0;
+    bool valid = true;
+    for (char c : suffix) {
+      if (c < '0' || c > '9') {
+        valid = false;
+        break;
+      }
+      arg_bytes = arg_bytes * 10u + static_cast<uint32_t>(c - '0');
+      if (arg_bytes > 0xFFFFu) {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) {
+      out.is_vectorcall = true;
+      out.vectorcall_arg_bytes = arg_bytes;
+      out.base_name = std::string(raw.substr(0, vc_at));
+      return out;
+    }
+  }
+
   if (arch == Arch::X86 && !raw.empty()) {
     static constexpr std::string_view kKaryoPrefix("__karyo_");
     if (raw.front() == '@') {

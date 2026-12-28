@@ -382,7 +382,7 @@ def test_nested_dual_vm_boundary_handoff(tmp_path: Path) -> None:
             entry_end_va=outer_end,
             internal_ranges=[(text_lo, text_hi)],
             external_ranges=[(inner_va, inner_end)],
-            callee_effects={inner_va: karyo.CallEffect("inner_vm_fn", 2, ret_bits=64)},
+            callee_effects={inner_va: karyo.CallEffect("inner_vm_fn", 2, ret_kind="gpr")},
         ),
         budgets=karyo.ConcolicBudgetSpec(max_nodes=500, max_node_revisits=16),
         post_opt=karyo.ConcolicPostOptSpec(level="full"),
@@ -494,7 +494,7 @@ def test_xor_decoded_indirect_tail_call_modes(tmp_path: Path) -> None:
         return fn.explore_concolic(config=cfg)
 
     # (a) Anonymous dynamic indirect site effect with exact arity=2.
-    res_ind = _run(site_effects={jmp_va: karyo.CallEffect("", 2, ret_bits=64)}, speculative=False)
+    res_ind = _run(site_effects={jmp_va: karyo.CallEffect("", 2, ret_kind="gpr")}, speculative=False)
     assert len(res_ind.unresolved_sites) == 0, res_ind.unresolved_sites
     assert len(res_ind.jump_indirect_sites) == 0, res_ind.jump_indirect_sites
     assert res_ind.ir.verify()[0]
@@ -506,7 +506,7 @@ def test_xor_decoded_indirect_tail_call_modes(tmp_path: Path) -> None:
 
     # (b) Named direct site effect with exact arity=2.
     res_dir = _run(
-        site_effects={jmp_va: karyo.CallEffect("decoded_cb", 2, ret_bits=64)},
+        site_effects={jmp_va: karyo.CallEffect("decoded_cb", 2, ret_kind="gpr")},
         speculative=False,
     )
     assert len(res_dir.unresolved_sites) == 0, res_dir.unresolved_sites

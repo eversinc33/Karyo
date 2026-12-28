@@ -466,22 +466,24 @@ std::string format_apint_decimal(const llvm::APInt& ap) {
   return std::string(s.begin(), s.end());
 }
 
-llvm::Function* get_or_create_preview_stub_fn(llvm::Module& mod, const std::string& base_name,
-                                              llvm::FunctionType* fty) {
+llvm::Function* get_or_create_preview_stub_fn(llvm::Module& mod, const std::string& base_name, llvm::FunctionType* fty,
+                                              llvm::CallingConv::ID expected_cc = llvm::CallingConv::C) {
   const unsigned prog_as = mod.getDataLayout().getProgramAddressSpace();
   std::string cand = base_name;
   for (uint32_t suffix = 2;; ++suffix) {
     llvm::GlobalValue* existing = mod.getNamedValue(cand);
     if (!existing) {
       auto* fn = llvm::Function::Create(fty, llvm::GlobalValue::ExternalLinkage, prog_as, cand, &mod);
+      if (expected_cc != llvm::CallingConv::C) {
+        fn->setCallingConv(expected_cc);
+      }
       fn->setDSOLocal(true);
       return fn;
     }
     if (auto* fn = llvm::dyn_cast<llvm::Function>(existing);
         fn && fn->isDeclaration() && fn->hasExternalLinkage() && fn->hasDefaultVisibility() &&
-        !fn->hasDLLImportStorageClass() && fn->getFunctionType() == fty &&
-        fn->getCallingConv() == llvm::CallingConv::C && fn->getAddressSpace() == prog_as &&
-        fn->getAttributes().isEmpty()) {
+        !fn->hasDLLImportStorageClass() && fn->getFunctionType() == fty && fn->getCallingConv() == expected_cc &&
+        fn->getAddressSpace() == prog_as && fn->getAttributes().isEmpty()) {
       fn->setDSOLocal(true);
       return fn;
     }
@@ -631,7 +633,10 @@ uint32_t stub_open_sites_for_preview(llvm::Module& mod, bool zero_clobber_regs, 
     llvm::FunctionType* stub_fty = site.is_unexplored
                                        ? llvm::FunctionType::get(F->getReturnType(), {}, false)
                                        : llvm::FunctionType::get(F->getReturnType(), {tgt->getType()}, false);
-    llvm::Function* stub_fn = get_or_create_preview_stub_fn(mod, base_name, stub_fty);
+    const llvm::CallingConv::ID stub_cc = (F->getCallingConv() == llvm::CallingConv::X86_VectorCall)
+                                              ? llvm::CallingConv::X86_VectorCall
+                                              : llvm::CallingConv::C;
+    llvm::Function* stub_fn = get_or_create_preview_stub_fn(mod, base_name, stub_fty, stub_cc);
 
     if (!ci->use_empty()) {
       ci->replaceAllUsesWith(llvm::PoisonValue::get(ci->getType()));
@@ -640,6 +645,9 @@ uint32_t stub_open_sites_for_preview(llvm::Module& mod, bool zero_clobber_regs, 
 
     llvm::IRBuilder<> B(BB);
     llvm::CallInst* stub_call = site.is_unexplored ? B.CreateCall(stub_fn) : B.CreateCall(stub_fn, {tgt});
+    if (stub_cc != llvm::CallingConv::C) {
+      stub_call->setCallingConv(stub_cc);
+    }
     if (va_md) {
       stub_call->setMetadata(intrinsics::kMdVa, va_md);
     }

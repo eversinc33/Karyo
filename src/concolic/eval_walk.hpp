@@ -2,6 +2,7 @@
 
 #include "state.hpp"
 
+#include <karyo/abi_spec.hpp>
 #include <karyo/concolic_explorer.hpp>
 #include <karyo/eval_state.hpp>
 #include <karyo/func_summary.hpp>
@@ -86,8 +87,7 @@ class EvalRegLayout {
   uint32_t ip_off_ = 0;
 };
 
-/// Path-local non-byte metadata carried alongside `EvalState` (stack-pointer provenance,
-/// IAT slot provenance, invalidation flags, active internal call stack, and fork branch tag).
+/// Path-local non-byte metadata carried alongside `EvalState`.
 struct WalkPathMeta {
   bool writable_image_invalidated = false;
   bool constant_memory_invalidated = false;
@@ -95,17 +95,15 @@ struct WalkPathMeta {
   bool sym_stack_ptr_spilled = false;
   uint8_t branch_tag = 0;
   std::vector<CallFrame> call_stack;
-  std::map<uint32_t, uint32_t> reg_stack_ptr;  // compact_off -> ptr_bytes
-  std::map<VA, uint32_t> mem_stack_ptr;        // va -> ptr_bytes
+  std::map<uint32_t, uint32_t> reg_stack_ptr;
+  std::map<VA, uint32_t> mem_stack_ptr;
   std::unordered_set<uint32_t> reg_stack_taint;
-  std::map<uint32_t, VA> reg_iat_slot;  // compact_off -> iat_va
-  std::map<VA, VA> mem_iat_slot;        // va -> iat_va
-
+  std::map<uint32_t, VA> reg_iat_slot;
+  std::map<VA, VA> mem_iat_slot;
   bool operator==(const WalkPathMeta&) const = default;
 };
 
-/// Read-only `ConcolicStateView` backed by pure-P-Code `EvalState` + `OverlayMap`, used for
-/// `StateExpr` (`vpc_expr`, `key_exprs`), `custom_key_fn`, and `custom_call_effect_fn`.
+/// Read-only `ConcolicStateView` backed by `EvalState` + `OverlayMap`.
 class EvalStateView final : public ConcolicStateView {
  public:
   EvalStateView(const EvalState& state, const WalkPathMeta& meta, const OverlayMap& overlay,
@@ -256,12 +254,15 @@ class EvalWalkEnv {
   struct CallAbiPlan {
     int arity = 0;
     int x86_reg_arg_count = 0;
-    X86CallingConv x86_cc = X86CallingConv::Auto;
+    CallingConv calling_conv = CallingConv::Auto;
     llvm::CallingConv::ID llvm_cc = llvm::CallingConv::C;
     uint32_t stdcall_pop = 0;
-    uint32_t ret_bits = 0;
+    std::vector<AbiValKind> param_kinds;
+    AbiValKind ret_kind = AbiValKind::Gpr;
+    bool ret_explicit = false;
     bool arity_inferred = false;
   };
+  const ResolvedAbiLayout& entry_abi_layout() const { return entry_abi_layout_; }
   CallAbiPlan resolve_external_call_plan(const CallEffect& eff, const EvalState& state, VA sp_at_call,
                                          const CallAbiPlan* existing = nullptr,
                                          std::optional<int> max_stack_args = std::nullopt,
@@ -279,6 +280,7 @@ class EvalWalkEnv {
   SleighEngine* sleigh_ = nullptr;
   OverlayMap overlay_;
   ConcolicOptions opts_;
+  ResolvedAbiLayout entry_abi_layout_;
   Arch arch_ = Arch::X86_64;
   uint32_t ptr_bytes_ = 8;
   uint32_t ptr_bits_ = 64;
@@ -305,12 +307,8 @@ class EvalWalkEnv {
 inline constexpr uint32_t kMaxWayPhiArms = 64;
 inline constexpr size_t kMaxIndirectTargets = 64;
 
-/// Returns true iff `sym` matches a memory-protection or cross-process write API that may alter
-/// `MemoryMutability::Constant` image pages (e.g. `VirtualProtect`, `NtProtectVirtualMemory`,
-/// `WriteProcessMemory`, `NtWriteVirtualMemory`).
+/// Returns true iff `sym` may alter `MemoryMutability::Constant` image pages.
 bool is_const_memory_clobbering_api(std::string_view sym);
-
-/// Shared range-erasure, provenance, and walk-graph helpers used across `EvalWalk` units.
 void append_unique_constraints(ValueFacts::Constraints& dst, const ValueFacts::Constraints& extra);
 void add_unique_u32(std::vector<uint32_t>& vec, uint32_t val);
 bool has_overlap_u32_range(const std::map<uint32_t, uint32_t>& m, uint32_t start, uint32_t sz);
@@ -462,7 +460,8 @@ struct WalkCall {
   uint64_t tail_site_id = 0;
   llvm::CallingConv::ID llvm_cc = llvm::CallingConv::C;
   uint32_t stdcall_pop_bytes = 0;
-  uint32_t ret_bits = 0;
+  std::vector<AbiValKind> param_kinds;
+  AbiValKind ret_kind = AbiValKind::Gpr;
   std::vector<ValueId> arguments;
   std::vector<bool> arg_is_stack_ptr;
   ValueId result_lo = 0;
@@ -988,6 +987,7 @@ class EvalWalk {
                                const ValueFacts::Constraints& constraints, const std::optional<WalkRetMeta>& ret_meta,
                                bool bypass_defer);
 
+  std::pair<ValueId, bool> read_entry_return_value(uint32_t node_id, EvalState& st, const WalkPathMeta& meta);
   bool is_unwritten_win64_arg_reg(const EvalState& st, uint32_t reg_off, int arg_idx, bool is_tail_sentinel) const;
   void trim_inferred_win64_arity(EvalWalkEnv::CallAbiPlan& plan, const EvalState& st, bool is_tail_sentinel) const;
   void marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPlan& plan, VA site_pc, VA sp_at_call,
@@ -999,8 +999,8 @@ class EvalWalk {
   void clobber_call_memory(VA sp_at_call, const std::vector<CallPtrArg>& ptr_args, const CallEffect* eff, EvalState& st,
                            WalkPathMeta& meta, WalkCall& wcall);
   void clobber_call_regs_and_record_return(uint32_t node_id, const EvalWalkEnv::CallAbiPlan& plan,
-                                           const std::vector<std::string>& preserved_regs, uint32_t raw_ret_bits,
-                                           EvalState& st, WalkPathMeta& meta, WalkCall& wcall);
+                                           const std::vector<std::string>& preserved_regs, EvalState& st,
+                                           WalkPathMeta& meta, WalkCall& wcall);
   void apply_external_call(uint32_t node_id, const CallEffect& eff, VA target_va, VA site_pc, VA call_next_va,
                            bool is_call, EvalState& st, WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
                            const ValueFacts::Constraints& constraints);
@@ -1008,9 +1008,8 @@ class EvalWalk {
                            bool is_tail_sentinel, const CallEffect* eff_override, bool is_call,
                            const std::optional<WalkRetMeta>& ret_meta, EvalState& st, WalkPathMeta& meta,
                            const std::map<ValueId, uint64_t>& known, const ValueFacts::Constraints& constraints);
-  void pop_and_continue_after_call(uint32_t node_id, VA site_pc, VA call_next_va, ValueId call_res_lo,
-                                   bool call_res_is_stack_ptr, uint32_t extra_pop, bool is_call, EvalState& st,
-                                   WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
+  void pop_and_continue_after_call(uint32_t node_id, VA site_pc, VA call_next_va, uint32_t extra_pop, bool is_call,
+                                   EvalState& st, WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
                                    const ValueFacts::Constraints& constraints,
                                    std::optional<VA> pre_call_ret_va = std::nullopt, VA pre_call_sp = 0);
   void emit_open_indirect_switch(

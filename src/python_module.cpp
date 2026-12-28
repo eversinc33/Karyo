@@ -89,29 +89,113 @@ karyo::Arch parse_arch(const std::string& a) {
   return karyo::Arch::X86_64;
 }
 
-karyo::X86CallingConv parse_calling_conv(std::string s) {
+karyo::CallingConv parse_calling_conv(std::string s) {
   std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  if (s.empty() || s == "auto") return karyo::X86CallingConv::Auto;
-  if (s == "cdecl") return karyo::X86CallingConv::Cdecl;
-  if (s == "stdcall") return karyo::X86CallingConv::StdCall;
-  if (s == "thiscall") return karyo::X86CallingConv::ThisCall;
-  if (s == "fastcall") return karyo::X86CallingConv::FastCall;
-  throw nb::value_error(("Unknown CallEffect.calling_conv: " + s).c_str());
+  if (s.empty() || s == "auto") return karyo::CallingConv::Auto;
+  if (s == "cdecl") return karyo::CallingConv::Cdecl;
+  if (s == "stdcall") return karyo::CallingConv::StdCall;
+  if (s == "thiscall") return karyo::CallingConv::ThisCall;
+  if (s == "fastcall") return karyo::CallingConv::FastCall;
+  if (s == "vectorcall") return karyo::CallingConv::VectorCall;
+  throw nb::value_error(("Unknown calling_conv: " + s).c_str());
 }
 
-std::string calling_conv_name(karyo::X86CallingConv cc) {
+std::string calling_conv_name(karyo::CallingConv cc) {
   switch (cc) {
-    case karyo::X86CallingConv::Cdecl:
+    case karyo::CallingConv::Cdecl:
       return "cdecl";
-    case karyo::X86CallingConv::StdCall:
+    case karyo::CallingConv::StdCall:
       return "stdcall";
-    case karyo::X86CallingConv::ThisCall:
+    case karyo::CallingConv::ThisCall:
       return "thiscall";
-    case karyo::X86CallingConv::FastCall:
+    case karyo::CallingConv::FastCall:
       return "fastcall";
+    case karyo::CallingConv::VectorCall:
+      return "vectorcall";
     default:
       return "auto";
   }
+}
+
+karyo::AbiValKind parse_abi_val_kind(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (s == "gpr") return karyo::AbiValKind::Gpr;
+  if (s == "gpr64") return karyo::AbiValKind::Gpr64;
+  if (s == "f32") return karyo::AbiValKind::F32;
+  if (s == "f64") return karyo::AbiValKind::F64;
+  if (s == "v128") return karyo::AbiValKind::Vec128;
+  if (s == "void") return karyo::AbiValKind::Void;
+  throw nb::value_error(("Unknown ABI value kind (expected 'gpr'|'gpr64'|'f32'|'f64'|'v128'|'void'): " + s).c_str());
+}
+
+std::string abi_val_kind_name(karyo::AbiValKind k) {
+  switch (k) {
+    case karyo::AbiValKind::Gpr:
+      return "gpr";
+    case karyo::AbiValKind::Gpr64:
+      return "gpr64";
+    case karyo::AbiValKind::F32:
+      return "f32";
+    case karyo::AbiValKind::F64:
+      return "f64";
+    case karyo::AbiValKind::Vec128:
+      return "v128";
+    case karyo::AbiValKind::Void:
+      return "void";
+  }
+  return "gpr";
+}
+
+std::vector<karyo::AbiValKind> parse_abi_val_kinds_py(nb::handle obj, const char* err_msg) {
+  std::vector<karyo::AbiValKind> out;
+  for (nb::handle item : nb::iter(obj)) {
+    std::string s;
+    try {
+      s = nb::cast<std::string>(item);
+    } catch (const nb::cast_error&) {
+      throw nb::type_error(err_msg);
+    }
+    out.push_back(parse_abi_val_kind(std::move(s)));
+  }
+  return out;
+}
+
+nb::list abi_val_kinds_to_py(const std::vector<karyo::AbiValKind>& kinds) {
+  nb::list out;
+  for (karyo::AbiValKind k : kinds) {
+    out.append(abi_val_kind_name(k));
+  }
+  return out;
+}
+
+nb::dict func_abi_to_dict(const karyo::FuncAbiSpec& abi) {
+  nb::dict d;
+  d["calling_conv"] = calling_conv_name(abi.calling_conv);
+  d["params"] = abi_val_kinds_to_py(abi.params);
+  d["ret"] = abi.ret ? nb::cast(abi_val_kind_name(*abi.ret)) : nb::none();
+  return d;
+}
+
+karyo::FuncAbiSpec parse_func_abi_py(nb::handle obj) {
+  if (obj.is_none()) return {};
+  if (nb::isinstance<karyo::FuncAbiSpec>(obj)) {
+    return nb::cast<karyo::FuncAbiSpec>(obj);
+  }
+  if (nb::isinstance<nb::dict>(obj)) {
+    auto d = nb::borrow<nb::dict>(obj);
+    karyo::FuncAbiSpec abi;
+    if (d.contains("calling_conv") && !d["calling_conv"].is_none()) {
+      abi.calling_conv = parse_calling_conv(nb::cast<std::string>(d["calling_conv"]));
+    }
+    if (d.contains("params") && !d["params"].is_none()) {
+      abi.params = parse_abi_val_kinds_py(d["params"], "FuncAbi.params items must be str");
+    }
+    if (d.contains("ret") && !d["ret"].is_none()) {
+      abi.ret = parse_abi_val_kind(nb::cast<std::string>(d["ret"]));
+    }
+    return abi;
+  }
+  throw nb::type_error("Expected FuncAbi, dict, or None");
 }
 
 std::string state_expr_kind_name(karyo::StateExprKind k) {
@@ -466,7 +550,8 @@ nb::dict call_effect_to_dict(const karyo::CallEffect& ce) {
   d["arity"] = ce.arity;
   d["stdcall_pop_bytes"] = ce.stdcall_pop_bytes;
   d["calling_conv"] = calling_conv_name(ce.calling_conv);
-  d["ret_bits"] = ce.ret_bits;
+  d["param_kinds"] = abi_val_kinds_to_py(ce.param_kinds);
+  d["ret_kind"] = ce.ret_kind ? nb::cast(abi_val_kind_name(*ce.ret_kind)) : nb::none();
   d["is_noreturn"] = ce.is_noreturn;
   d["is_variadic"] = ce.is_variadic;
   d["clobber_writable_image"] = ce.clobber_writable_image;
@@ -503,8 +588,11 @@ karyo::CallEffect parse_call_effect_py(nb::handle obj) {
     if (d.contains("calling_conv") && !d["calling_conv"].is_none())
       ce.calling_conv =
           parse_calling_conv(cast_or_type_error<std::string>(d["calling_conv"], "CallEffect.calling_conv must be str"));
-    if (d.contains("ret_bits") && !d["ret_bits"].is_none())
-      ce.ret_bits = cast_or_type_error<uint32_t>(d["ret_bits"], "CallEffect.ret_bits must be int");
+    if (d.contains("param_kinds") && !d["param_kinds"].is_none())
+      ce.param_kinds = parse_abi_val_kinds_py(d["param_kinds"], "CallEffect.param_kinds items must be str");
+    if (d.contains("ret_kind") && !d["ret_kind"].is_none())
+      ce.ret_kind =
+          parse_abi_val_kind(cast_or_type_error<std::string>(d["ret_kind"], "CallEffect.ret_kind must be str"));
     if (d.contains("is_noreturn") && !d["is_noreturn"].is_none()) ce.is_noreturn = py_to_bool(d["is_noreturn"]);
     if (d.contains("is_variadic") && !d["is_variadic"].is_none()) ce.is_variadic = py_to_bool(d["is_variadic"]);
     if (d.contains("clobber_writable_image") && !d["clobber_writable_image"].is_none())
@@ -661,6 +749,12 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
   }
   opts.num_args = nb::cast<uint32_t>(cfg.attr("num_args"));
   opts.symbolic_caller_stack_args = py_to_bool(cfg.attr("symbolic_caller_stack_args"));
+  if (nb::hasattr(cfg, "abi")) {
+    nb::object abi_obj = cfg.attr("abi");
+    if (!abi_obj.is_none()) {
+      opts.abi = parse_func_abi_py(abi_obj);
+    }
+  }
 
   // ForkPolicy
   nb::object fp = cfg.attr("fork_policy");
@@ -838,9 +932,9 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
         nb::object res = slot->fn(StateViewHandle{vbox}, target_va);
         if (res.is_none()) return std::nullopt;
         karyo::CallEffect ce = parse_call_effect_py(res);
-        if (!ce.symbol_name.empty() || ce.calling_conv != karyo::X86CallingConv::Auto || ce.stdcall_pop_bytes > 0 ||
-            ce.ret_bits > 0 || ce.is_noreturn || ce.clobber_writable_image || ce.clobber_constant_memory ||
-            !ce.clobber_ranges.empty() || !ce.preserved_regs.empty()) {
+        if (!ce.symbol_name.empty() || ce.calling_conv != karyo::CallingConv::Auto || ce.stdcall_pop_bytes > 0 ||
+            !ce.param_kinds.empty() || ce.ret_kind.has_value() || ce.is_noreturn || ce.clobber_writable_image ||
+            ce.clobber_constant_memory || !ce.clobber_ranges.empty() || !ce.preserved_regs.empty()) {
           return ce;
         }
         return std::nullopt;
@@ -1483,19 +1577,59 @@ NB_MODULE(_karyo_native, m) {
       .def("__rshift__", make_bin(karyo::StateExprKind::LShr), nb::arg("other"))
       .def("to_dict", &state_expr_to_dict);
 
+  nb::class_<karyo::FuncAbiSpec>(m, "FuncAbi")
+      .def(
+          "__init__",
+          [](karyo::FuncAbiSpec* self, std::string calling_conv, nb::object params, std::optional<std::string> ret) {
+            std::vector<karyo::AbiValKind> pvec;
+            if (!params.is_none()) {
+              pvec = parse_abi_val_kinds_py(params, "FuncAbi.params items must be str");
+            }
+            std::optional<karyo::AbiValKind> rk;
+            if (ret) rk = parse_abi_val_kind(std::move(*ret));
+            new (self) karyo::FuncAbiSpec{parse_calling_conv(std::move(calling_conv)), std::move(pvec), rk};
+          },
+          nb::arg("calling_conv") = "auto", nb::arg("params") = nb::list(), nb::arg("ret") = std::nullopt)
+      .def_prop_rw(
+          "calling_conv", [](const karyo::FuncAbiSpec& a) { return calling_conv_name(a.calling_conv); },
+          [](karyo::FuncAbiSpec& a, std::string s) { a.calling_conv = parse_calling_conv(std::move(s)); })
+      .def_prop_rw(
+          "params", [](const karyo::FuncAbiSpec& a) { return abi_val_kinds_to_py(a.params); },
+          [](karyo::FuncAbiSpec& a, nb::object p) {
+            a.params = p.is_none() ? std::vector<karyo::AbiValKind>{}
+                                   : parse_abi_val_kinds_py(p, "FuncAbi.params items must be str");
+          })
+      .def_prop_rw(
+          "ret",
+          [](const karyo::FuncAbiSpec& a) -> std::optional<std::string> {
+            return a.ret ? std::optional<std::string>(abi_val_kind_name(*a.ret)) : std::nullopt;
+          },
+          [](karyo::FuncAbiSpec& a, std::optional<std::string> s) {
+            a.ret = s ? std::optional<karyo::AbiValKind>(parse_abi_val_kind(std::move(*s))) : std::nullopt;
+          })
+      .def("__eq__", [](const karyo::FuncAbiSpec& a, const karyo::FuncAbiSpec& b) { return a == b; })
+      .def("to_dict", &func_abi_to_dict);
+
   nb::class_<karyo::CallEffect>(m, "CallEffect")
       .def(
           "__init__",
           [](karyo::CallEffect* self, std::string symbol_name, int arity, uint32_t stdcall_pop_bytes,
-             std::string calling_conv, uint32_t ret_bits, bool is_noreturn, bool clobber_writable_image,
-             std::vector<std::pair<karyo::VA, uint64_t>> clobber_ranges, std::vector<std::string> preserved_regs,
-             bool is_variadic, bool clobber_constant_memory) {
+             std::string calling_conv, nb::object param_kinds, std::optional<std::string> ret_kind, bool is_noreturn,
+             bool clobber_writable_image, std::vector<std::pair<karyo::VA, uint64_t>> clobber_ranges,
+             std::vector<std::string> preserved_regs, bool is_variadic, bool clobber_constant_memory) {
+            std::vector<karyo::AbiValKind> pvec;
+            if (!param_kinds.is_none()) {
+              pvec = parse_abi_val_kinds_py(param_kinds, "CallEffect.param_kinds items must be str");
+            }
+            std::optional<karyo::AbiValKind> rk;
+            if (ret_kind) rk = parse_abi_val_kind(std::move(*ret_kind));
             new (self) karyo::CallEffect{
                 std::move(symbol_name),
                 arity,
                 stdcall_pop_bytes,
                 parse_calling_conv(std::move(calling_conv)),
-                ret_bits,
+                std::move(pvec),
+                rk,
                 is_noreturn,
                 is_variadic,
                 clobber_writable_image,
@@ -1505,8 +1639,8 @@ NB_MODULE(_karyo_native, m) {
             };
           },
           nb::arg("symbol_name"), nb::arg("arity") = 4, nb::arg("stdcall_pop_bytes") = 0,
-          nb::arg("calling_conv") = "auto", nb::arg("ret_bits") = 0, nb::arg("is_noreturn") = false,
-          nb::arg("clobber_writable_image") = false,
+          nb::arg("calling_conv") = "auto", nb::arg("param_kinds") = nb::list(), nb::arg("ret_kind") = std::nullopt,
+          nb::arg("is_noreturn") = false, nb::arg("clobber_writable_image") = false,
           nb::arg("clobber_ranges") = std::vector<std::pair<karyo::VA, uint64_t>>{},
           nb::arg("preserved_regs") = std::vector<std::string>{}, nb::arg("is_variadic") = false,
           nb::arg("clobber_constant_memory") = false)
@@ -1516,7 +1650,20 @@ NB_MODULE(_karyo_native, m) {
       .def_prop_rw(
           "calling_conv", [](const karyo::CallEffect& c) { return calling_conv_name(c.calling_conv); },
           [](karyo::CallEffect& c, std::string s) { c.calling_conv = parse_calling_conv(std::move(s)); })
-      .def_rw("ret_bits", &karyo::CallEffect::ret_bits)
+      .def_prop_rw(
+          "param_kinds", [](const karyo::CallEffect& c) { return abi_val_kinds_to_py(c.param_kinds); },
+          [](karyo::CallEffect& c, nb::object p) {
+            c.param_kinds = p.is_none() ? std::vector<karyo::AbiValKind>{}
+                                        : parse_abi_val_kinds_py(p, "CallEffect.param_kinds items must be str");
+          })
+      .def_prop_rw(
+          "ret_kind",
+          [](const karyo::CallEffect& c) -> std::optional<std::string> {
+            return c.ret_kind ? std::optional<std::string>(abi_val_kind_name(*c.ret_kind)) : std::nullopt;
+          },
+          [](karyo::CallEffect& c, std::optional<std::string> s) {
+            c.ret_kind = s ? std::optional<karyo::AbiValKind>(parse_abi_val_kind(std::move(*s))) : std::nullopt;
+          })
       .def_rw("is_noreturn", &karyo::CallEffect::is_noreturn)
       .def_rw("is_variadic", &karyo::CallEffect::is_variadic)
       .def_rw("clobber_writable_image", &karyo::CallEffect::clobber_writable_image)
@@ -2732,13 +2879,17 @@ NB_MODULE(_karyo_native, m) {
           "lift_function",
           [](karyo::Project& p, karyo::VA va, const karyo::OverlayMap* ov, bool elim_dead_flags, bool promote_regs,
              bool fold_overlay, bool raw_state_abi, std::string opt_pipe,
-             std::optional<std::unordered_map<karyo::VA, std::vector<karyo::VA>>> extra_edges, size_t max_blocks) {
+             std::optional<std::unordered_map<karyo::VA, std::vector<karyo::VA>>> extra_edges, size_t max_blocks,
+             nb::object abi_obj) {
             karyo::LiftOptions opts;
             opts.eliminate_dead_flags = elim_dead_flags;
             opts.promote_registers = promote_regs;
             opts.fold_overlay_constants = fold_overlay;
             opts.raw_state_abi = raw_state_abi;
             opts.opt_pipeline = std::move(opt_pipe);
+            if (!abi_obj.is_none()) {
+              opts.abi = parse_func_abi_py(abi_obj);
+            }
             auto edges = extra_edges.value_or(std::unordered_map<karyo::VA, std::vector<karyo::VA>>{});
             nb::gil_scoped_release rel;
             return std::shared_ptr<karyo::LiftedModule>(p.lift_function(va, ov, opts, edges, max_blocks));
@@ -2746,7 +2897,7 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("va"), nb::arg("overlay").none() = nullptr, nb::arg("eliminate_dead_flags") = true,
           nb::arg("promote_registers") = true, nb::arg("fold_overlay") = true, nb::arg("raw_state_abi") = false,
           nb::arg("opt_pipeline") = karyo::LiftOptions{}.opt_pipeline, nb::arg("extra_edges") = std::nullopt,
-          nb::arg("max_blocks") = 4096)
+          nb::arg("max_blocks") = 4096, nb::arg("abi") = nb::none())
       .def(
           "resolve_indirect_jumps",
           [](karyo::Project& p, karyo::VA va, const karyo::OverlayMap* ov, std::string opt_pipe, uint32_t max_iters,

@@ -26,6 +26,7 @@ if TYPE_CHECKING:
         DispatcherInfo as DispatcherInfo,
         EmulationResult as EmulationResult,
         ExperimentDiff as ExperimentDiff,
+        FuncAbi as FuncAbi,
         GlobalMemoryCluster as GlobalMemoryCluster,
         IndirectSiteBlocker as IndirectSiteBlocker,
         IRBasicBlock as IRBasicBlock,
@@ -74,6 +75,7 @@ else:
     DispatcherInfo = _native.DispatcherInfo
     EmulationResult = _native.EmulationResult
     ExperimentDiff = _native.ExperimentDiff
+    FuncAbi = _native.FuncAbi
     GlobalMemoryCluster = _native.GlobalMemoryCluster
     IndirectSiteBlocker = _native.IndirectSiteBlocker
     IRBasicBlock = _native.IRBasicBlock
@@ -245,6 +247,7 @@ class ConcolicConfig:
     initial_reg_policy: str = "symbolic"  # "symbolic" | "zero"
     num_args: int = 4
     symbolic_caller_stack_args: bool = True
+    abi: Optional[FuncAbi] = None
     fork_policy: ForkPolicy = field(default_factory=ForkPolicy)
     memory: ConcolicMemorySpec = field(default_factory=ConcolicMemorySpec)
     node_key: NodeKeySpec = field(default_factory=NodeKeySpec)
@@ -311,6 +314,7 @@ class ConcolicConfig:
             "symbolic_non_arg_regs": sym_non_arg,
             "num_args": self.num_args,
             "symbolic_caller_stack_args": self.symbolic_caller_stack_args,
+            "abi": self.abi.to_dict() if isinstance(self.abi, FuncAbi) else (dict(self.abi) if isinstance(self.abi, dict) else None),
             "fork_policy": {
                 "fork_on_setcc": bool(self.fork_policy.fork_on_setcc),
                 "fork_two_val_loads": bool(self.fork_policy.fork_two_val_loads),

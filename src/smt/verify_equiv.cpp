@@ -111,6 +111,10 @@ EquivResult SmtEngine::verify_equiv(const LiftedModule& mod_a, const LiftedModul
   const bool raw_abi = raw_a;
   const auto rnames = state_reg_names(arch);
   std::unordered_set<std::string> reg_set(rnames.begin(), rnames.end());
+  const uint32_t xmm_cnt = X86SimdLayout::max_vec_regs(arch);
+  for (uint32_t xi = 0; xi < xmm_cnt; ++xi) {
+    reg_set.insert("xmm" + std::to_string(xi));
+  }
   std::vector<std::string> arg_keys;
   if (!raw_abi) {
     arg_keys.reserve(fa->arg_size());
@@ -397,7 +401,14 @@ EquivResult SmtEngine::verify_equiv(const LiftedModule& mod_a, const LiftedModul
         result.status = EquivStatus::CounterexampleFound;
         const auto& sym_inputs = raw_abi ? translator.input_regs() : translator.input_args();
         for (const auto& [nm, sym_v] : sym_inputs) {
-          if (const std::optional<uint64_t> cval = diff_solver->value(sym_v).as_u64()) {
+          if (sym_v.bw() == 128) {
+            if (const std::optional<uint64_t> lo = diff_solver->value(sym_v.extract(63, 0)).as_u64()) {
+              result.counterexample[nm] = *lo;
+            }
+            if (const std::optional<uint64_t> hi = diff_solver->value(sym_v.extract(127, 64)).as_u64()) {
+              result.counterexample[nm + "_hi"] = *hi;
+            }
+          } else if (const std::optional<uint64_t> cval = diff_solver->value(sym_v).as_u64()) {
             result.counterexample[nm] = *cval;
           }
         }

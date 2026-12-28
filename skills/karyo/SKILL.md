@@ -373,9 +373,12 @@ with proj.experiment("concolic_devirt") as exp:
             # `custom_call_fn(state, target_va)` (with `state.pc` for call-site VA, `target_va == 0` for indirect calls; maps to C++ `custom_call_effect_fn`)
             # and `callee_effects` (`VA -> CallEffect | (name, arity[, pop])`; `entry_va` and `custom_symbols` removed)
             # may return `(name, arity)`, `(name, arity, pop)`, or `karyo.CallEffect(symbol_name, arity,
-            # calling_conv="cdecl"|"stdcall"|"thiscall"|"fastcall", ret_bits=0|32|64, stdcall_pop_bytes=...,
+            # calling_conv="cdecl"|"stdcall"|"thiscall"|"fastcall"|"vectorcall", param_kinds=["gpr","f64",...],
+            # ret_kind=None|"gpr"|"gpr64"|"f32"|"f64"|"v128"|"void", stdcall_pop_bytes=...,
             # is_noreturn=..., is_variadic=..., clobber_writable_image=..., clobber_constant_memory=..., clobber_ranges=[...], preserved_regs=[...])`;
             # custom symbol addresses are recorded in `!karyo.extern_syms` so `patch_binary` resolves them automatically.
+            # For XMM/vectorcall entry signatures, pass `abi=karyo.FuncAbi(calling_conv="auto"|"vectorcall"|..., params=["f64","gpr",...], ret="f64"|"f32"|"v128"|"gpr"|"gpr64"|"void")`
+            # on `ConcolicConfig(..., abi=...)` or `fn.lift(..., abi=...)` (cannot combine with `raw_state_abi=True`).
         ),
     )
     dev = fn.explore_concolic(config=cfg, overlay=ov)

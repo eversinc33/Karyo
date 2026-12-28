@@ -103,6 +103,41 @@ SmtEvalResult smt_eval_pure_value(const llvm::Value* v, const SmtIREvalContext& 
   if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
     return SmtEvalResult::make_ok(smt_bv_from_apint(eval_ctx.ctx, ci->getValue()));
   }
+  if (auto* cfp = llvm::dyn_cast<llvm::ConstantFP>(v)) {
+    return SmtEvalResult::make_ok(smt_bv_from_apint(eval_ctx.ctx, cfp->getValueAPF().bitcastToAPInt()));
+  }
+  if (auto* caz = llvm::dyn_cast<llvm::ConstantAggregateZero>(v)) {
+    if (auto bw = smt_fixed_type_bits(caz->getType(), eval_ctx.ptr_bits)) {
+      return SmtEvalResult::make_ok(smt_bv_from_apint(eval_ctx.ctx, llvm::APInt::getZero(*bw)));
+    }
+    return SmtEvalResult::make_unsupported("Unsupported ConstantAggregateZero type");
+  }
+  if (auto* cdv = llvm::dyn_cast<llvm::ConstantDataVector>(v)) {
+    const unsigned n = cdv->getNumElements();
+    if (n == 0) return SmtEvalResult::make_unsupported("Empty ConstantDataVector");
+    SmtEvalResult first = smt_eval_pure_value(cdv->getElementAsConstant(0), eval_ctx);
+    if (!first.ok()) return first;
+    smt::Expr acc = *first.expr;
+    for (unsigned i = 1; i < n; ++i) {
+      SmtEvalResult elem = smt_eval_pure_value(cdv->getElementAsConstant(i), eval_ctx);
+      if (!elem.ok()) return elem;
+      acc = smt::concat(*elem.expr, acc);
+    }
+    return SmtEvalResult::make_ok(std::move(acc));
+  }
+  if (auto* cv = llvm::dyn_cast<llvm::ConstantVector>(v)) {
+    const unsigned n = cv->getNumOperands();
+    if (n == 0) return SmtEvalResult::make_unsupported("Empty ConstantVector");
+    SmtEvalResult first = smt_eval_pure_value(cv->getOperand(0), eval_ctx);
+    if (!first.ok()) return first;
+    smt::Expr acc = *first.expr;
+    for (unsigned i = 1; i < n; ++i) {
+      SmtEvalResult elem = smt_eval_pure_value(cv->getOperand(i), eval_ctx);
+      if (!elem.ok()) return elem;
+      acc = smt::concat(*elem.expr, acc);
+    }
+    return SmtEvalResult::make_ok(std::move(acc));
+  }
   if (llvm::isa<llvm::PoisonValue>(v)) {
     if (eval_ctx.on_poison) {
       eval_ctx.on_poison(v, "Poison value encountered in Bitwuzla IR evaluator");
@@ -132,7 +167,12 @@ SmtEvalResult smt_eval_pure_instruction(const llvm::Instruction* inst, const Smt
   smt::Context& ctx = eval_ctx.ctx;
 
   if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
-    if (!bo->getType()->isIntegerTy()) {
+    const unsigned opc = bo->getOpcode();
+    const bool is_int_vec_bitwise =
+        (opc == llvm::Instruction::And || opc == llvm::Instruction::Or || opc == llvm::Instruction::Xor) &&
+        llvm::isa<llvm::FixedVectorType>(bo->getType()) &&
+        llvm::cast<llvm::FixedVectorType>(bo->getType())->getElementType()->isIntegerTy();
+    if (!bo->getType()->isIntegerTy() && !is_int_vec_bitwise) {
       return SmtEvalResult::make_unsupported(std::string("Unsupported non-integer BinaryOperator: ") +
                                              bo->getOpcodeName());
     }
@@ -142,7 +182,6 @@ SmtEvalResult smt_eval_pure_instruction(const llvm::Instruction* inst, const Smt
     smt::Expr res;
     smt::Expr defined = ctx.bool_val(true);
     bool need_guard = false;
-    const unsigned opc = bo->getOpcode();
     switch (opc) {
       case llvm::Instruction::Add:
         res = a + b;

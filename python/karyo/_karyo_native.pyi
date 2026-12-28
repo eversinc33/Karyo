@@ -339,12 +339,27 @@ class StateExpr:
     def to_dict(self) -> Dict[str, Any]: ...
 
 
+class FuncAbi:
+    calling_conv: str
+    params: List[str]
+    ret: Optional[str]
+    def __init__(
+        self,
+        calling_conv: str = "auto",
+        params: Sequence[str] = (),
+        ret: Optional[str] = None,
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def to_dict(self) -> Dict[str, Any]: ...
+
+
 class CallEffect:
     symbol_name: str
     arity: int
     stdcall_pop_bytes: int
     calling_conv: str
-    ret_bits: int
+    param_kinds: List[str]
+    ret_kind: Optional[str]
     is_noreturn: bool
     is_variadic: bool
     clobber_writable_image: bool
@@ -357,7 +372,8 @@ class CallEffect:
         arity: int = 4,
         stdcall_pop_bytes: int = 0,
         calling_conv: str = "auto",
-        ret_bits: int = 0,
+        param_kinds: Sequence[str] = (),
+        ret_kind: Optional[str] = None,
         is_noreturn: bool = False,
         clobber_writable_image: bool = False,
         clobber_ranges: Sequence[Tuple[int, int]] = (),
@@ -1142,6 +1158,7 @@ class Project:
         opt_pipeline: str = ...,
         extra_edges: Optional[Dict[int, List[int]]] = None,
         max_blocks: int = 4096,
+        abi: Optional[FuncAbi] = None,
     ) -> LiftedModule: ...
     def resolve_indirect_jumps(
         self,

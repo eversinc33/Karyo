@@ -1,5 +1,6 @@
 #include "lifter_internal.hpp"
 
+#include <karyo/abi_spec.hpp>
 #include <karyo/iat_binding.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
@@ -317,10 +318,18 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
   auto* void_ty = llvm::Type::getVoidTy(ctx);
   auto* target_ptr_ty = llvm::PointerType::get(ctx, kTargetAS);
 
-  // Build function signature (Windows x64 / x86 ABI or Raw State ABI)
+  // Build function signature (Windows x64 / x86 ABI, custom FuncAbiSpec, or Raw State ABI)
+  if (opts.raw_state_abi && opts.abi.is_custom()) {
+    throw std::invalid_argument("LiftOptions: raw_state_abi cannot be combined with custom FuncAbiSpec");
+  }
+  std::optional<ResolvedAbiLayout> custom_abi;
   llvm::FunctionType* fty = nullptr;
   if (opts.raw_state_abi) {
     fty = llvm::FunctionType::get(iptr_ty, {llvm::PointerType::get(ctx, kLocalAS)}, false);
+  } else if (opts.abi.is_custom()) {
+    custom_abi =
+        resolve_abi_layout(arch_, opts.abi.calling_conv, opts.abi.params, opts.abi.ret.value_or(AbiValKind::Gpr));
+    fty = build_abi_function_type(*custom_abi, ctx);
   } else if (arch_ == Arch::X86_64) {
     // Win64 fastcall: rcx, rdx, r8, r9 -> rax
     fty = llvm::FunctionType::get(i64_ty, {i64_ty, i64_ty, i64_ty, i64_ty}, false);
@@ -332,7 +341,20 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
   llvm::Function* fn = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, fname, mod);
   fn->addFnAttr(intrinsics::kAttrEntryFunc);
   if (!opts.raw_state_abi) {
-    if (arch_ == Arch::X86_64) {
+    if (custom_abi) {
+      apply_abi_attrs_to_function(*fn, *custom_abi);
+      for (const AbiParamSlot& p : custom_abi->params) {
+        if (p.in_reg) {
+          std::string nm = p.reg_name;
+          for (char& c : nm) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+          }
+          fn->getArg(p.param_index)->setName(nm);
+        } else {
+          fn->getArg(p.param_index)->setName("arg_stk_" + std::to_string(p.param_index));
+        }
+      }
+    } else if (arch_ == Arch::X86_64) {
       fn->getArg(0)->setName("rcx");
       fn->getArg(1)->setName("rdx");
       fn->getArg(2)->setName("r8");
@@ -526,7 +548,33 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
     builder.CreateStore(stack_top_int, sp_cr->alloca);
   }
   if (!opts.raw_state_abi) {
-    if (arch_ == Arch::X86_64) {
+    if (custom_abi) {
+      for (const AbiParamSlot& p : custom_abi->params) {
+        llvm::Value* raw_int = bitcast_abi_val_to_int(builder, fn->getArg(p.param_index), arch_, p.kind);
+        if (p.in_reg) {
+          CanonicalReg* cr = find_reg(reg_by_name, p.reg_name);
+          if (!cr) {
+            if (auto vn = sleigh_.register_varnode(p.reg_name)) {
+              cr = find_parent_reg(vn->offset, vn->size);
+            }
+          }
+          if (cr) {
+            auto* dst_ty = llvm::Type::getIntNTy(ctx, cr->size * 8u);
+            llvm::Value* coerced =
+                (raw_int->getType() == dst_ty) ? raw_int : builder.CreateZExtOrTrunc(raw_int, dst_ty);
+            builder.CreateStore(coerced, cr->alloca);
+          }
+        } else {
+          const uint64_t slot_off = static_cast<uint64_t>(kLiftedEntryStackOff) + p.stack_offset;
+          if (slot_off + p.byte_size <= kLiftedStackBufSize) {
+            auto* slot_ptr = builder.CreateInBoundsGEP(
+                stack_arr_ty, stack_alloca,
+                {llvm::ConstantInt::get(iptr_ty, 0), llvm::ConstantInt::get(iptr_ty, slot_off)});
+            builder.CreateAlignedStore(raw_int, slot_ptr, llvm::Align(1));
+          }
+        }
+      }
+    } else if (arch_ == Arch::X86_64) {
       constexpr std::array<std::string_view, 4> kWin64Args = {"RCX", "RDX", "R8", "R9"};
       for (size_t i = 0; i < kWin64Args.size(); ++i) {
         if (auto* cr = find_reg(reg_by_name, kWin64Args[i])) {
@@ -562,7 +610,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
     va_to_bb[va] = llvm::BasicBlock::Create(ctx, oss.str(), fn);
   }
 
-  // Exit block returning RAX / EAX (and marshaling live-outs in raw_state_abi mode)
+  // Exit block returning ABI return register(s) (and marshaling live-outs in raw_state_abi mode)
   auto* exit_bb = llvm::BasicBlock::Create(ctx, "exit", fn);
   {
     llvm::IRBuilder<> exb(exit_bb);
@@ -578,11 +626,36 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
         }
       }
     }
-    llvm::Value* ret_val = llvm::ConstantInt::get(iptr_ty, 0);
-    if (auto* ret_cr = find_reg(reg_by_name, ret_reg_name(arch_))) {
-      ret_val = exb.CreateLoad(iptr_ty, ret_cr->alloca, "ret_val");
+    const AbiValKind ret_kind = custom_abi ? custom_abi->ret.kind : AbiValKind::Gpr;
+    if (ret_kind == AbiValKind::Void) {
+      exb.CreateRetVoid();
+    } else if (ret_kind == AbiValKind::Gpr64) {
+      llvm::Value* lo = llvm::ConstantInt::get(iptr_ty, 0);
+      llvm::Value* hi = llvm::ConstantInt::get(iptr_ty, 0);
+      if (auto* cr = find_reg(reg_by_name, "EAX")) lo = exb.CreateLoad(iptr_ty, cr->alloca);
+      if (auto* cr = find_reg(reg_by_name, "EDX")) hi = exb.CreateLoad(iptr_ty, cr->alloca);
+      llvm::Value* lo64 = exb.CreateZExt(lo, i64_ty);
+      llvm::Value* hi64 = exb.CreateShl(exb.CreateZExt(hi, i64_ty), exb.getInt64(32));
+      exb.CreateRet(exb.CreateOr(lo64, hi64, "ret_val"));
+    } else if (is_xmm_abi_kind(ret_kind)) {
+      CanonicalReg* cr = find_reg(reg_by_name, "XMM0");
+      if (!cr) {
+        if (auto vn = sleigh_.register_varnode("XMM0")) {
+          cr = find_parent_reg(vn->offset, vn->size);
+        }
+      }
+      llvm::Value* raw = llvm::ConstantInt::get(llvm::Type::getIntNTy(ctx, abi_val_kind_bits(arch_, ret_kind)), 0);
+      if (cr) {
+        raw = exb.CreateLoad(llvm::Type::getIntNTy(ctx, cr->size * 8u), cr->alloca);
+      }
+      exb.CreateRet(bitcast_int_to_abi_val(exb, raw, arch_, ret_kind));
+    } else {
+      llvm::Value* ret_val = llvm::ConstantInt::get(iptr_ty, 0);
+      if (auto* ret_cr = find_reg(reg_by_name, ret_reg_name(arch_))) {
+        ret_val = exb.CreateLoad(iptr_ty, ret_cr->alloca, "ret_val");
+      }
+      exb.CreateRet(ret_val);
     }
-    exb.CreateRet(ret_val);
   }
 
   const unsigned karyo_va_kind = ctx.getMDKindID(intrinsics::kMdVa);

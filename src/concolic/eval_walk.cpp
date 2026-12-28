@@ -177,24 +177,20 @@ void EvalWalk::seed_entry_state(EvalState& out_state, WalkPathMeta& out_meta) {
     set_concrete_reg(rname, rval, /*is_stack_ptr=*/sp_ov);
   }
 
-  std::vector<std::string> sym_regs = opts.symbolic_regs;
-  if (sym_regs.empty()) {
-    if (env_.arch() == Arch::X86_64) {
-      static const char* kDef64[4] = {"RCX", "RDX", "R8", "R9"};
-      for (uint32_t i = 0; i < std::min<uint32_t>(opts.num_args, 4); ++i) {
-        sym_regs.emplace_back(kDef64[i]);
-      }
-    } else {
-      static const char* kDef32[2] = {"ECX", "EDX"};
-      for (uint32_t i = 0; i < std::min<uint32_t>(opts.num_args, 2); ++i) {
-        sym_regs.emplace_back(kDef32[i]);
+  // Mark caller-stack argument slots opaque BEFORE writing any declared stack-passed `EntryArg`s
+  // so declared stack parameters override opaque cells while undeclared bytes stay opaque.
+  const ResolvedAbiLayout& entry_layout = env_.entry_abi_layout();
+  if (opts.fresh_stack && opts.symbolic_caller_stack_args) {
+    const VA caller_lo = opts.stack_top + (env_.arch() == Arch::X86_64 ? 0x28ULL : 0x04ULL);
+    VA caller_hi = opts.stack_top + (env_.arch() == Arch::X86_64 ? 0xA8ULL : 0x44ULL);
+    for (const AbiParamSlot& p : entry_layout.params) {
+      if (!p.in_reg) {
+        const VA slot_end = opts.stack_top + p.stack_offset + p.byte_size;
+        if (slot_end > caller_hi) caller_hi = slot_end;
       }
     }
+    out_state.mark_mem_opaque(caller_lo, caller_hi, /*mark_unset=*/true);
   }
-
-  const uint32_t fn_arg_count = (env_.arch() == Arch::X86_64)
-                                    ? (opts.symbolic_regs.empty() ? std::min<uint32_t>(opts.num_args, 4u) : 4u)
-                                    : ((opts.num_args == 0 && opts.symbolic_regs.empty()) ? 0u : 2u);
 
   std::unordered_set<std::string> explicit_init_or_arg;
   for (const auto& [rname, _] : opts.initial_regs) {
@@ -204,31 +200,59 @@ void EvalWalk::seed_entry_state(EvalState& out_state, WalkPathMeta& out_meta) {
   explicit_init_or_arg.insert("GS_OFFSET");
   explicit_init_or_arg.insert("FS_OFFSET");
 
-  auto bind_arg_reg = [&](const std::string& up, uint32_t arg_idx) {
-    auto slot = layout.find_reg(up);
-    if (!slot || arg_idx >= fn_arg_count) return;
-    explicit_init_or_arg.insert(up);
+  uint32_t sym_id_seq = 100;
+
+  // Chunk wide `EntryReg` ranges into `<= pb`-byte unknowns so every `@karyo.intrinsic.entry_reg`
+  // has width `<= ptr_bits` and is never silently zero-extended at lift time.
+  auto seed_entry_reg_range = [&](uint32_t off, uint32_t sz) {
+    uint32_t cur = 0;
+    while (cur < sz) {
+      const uint32_t chunk = std::min(pb, sz - cur);
+      const uint32_t rid = ++sym_id_seq;
+      ValueId u =
+          alloc_unknown(chunk * 8u, UnknownOrigin{UnknownOrigin::Kind::EntryReg, 0, rid, 0, off + cur, chunk, 0});
+      out_state.write_reg(graph_, off + cur, chunk, u);
+      cur += chunk;
+    }
+  };
+
+  auto bind_abi_param = [&](const AbiParamSlot& p) {
+    if (!p.in_reg) {
+      ValueId v = alloc_unknown(p.byte_size * 8u,
+                                UnknownOrigin{UnknownOrigin::Kind::EntryArg, 0, p.param_index, 0, 0, p.byte_size, 0});
+      out_state.write_mem(graph_, opts.stack_top + p.stack_offset, p.byte_size, v);
+      return;
+    }
+    auto slot = layout.find_reg(p.reg_name);
+    if (!slot) return;
+    explicit_init_or_arg.insert(p.reg_name);
     const auto [off, sz] = *slot;
     erase_u32_range(out_meta.reg_stack_ptr, off, sz);
     erase_iat_u32(out_meta.reg_iat_slot, off, sz, pb);
     for (uint32_t i = 0; i < sz; ++i)
       out_meta.reg_stack_taint.erase(off + i);
 
-    ValueId v = alloc_unknown(pbits, UnknownOrigin{UnknownOrigin::Kind::EntryArg, 0, arg_idx, 0, off, pb, 0});
-    if (sz > pb) {
-      out_state.write_reg(graph_, off, pb, v);
-      for (uint32_t i = pb; i < sz; ++i) {
-        out_state.set_reg_cell(off + i, EvalCell{0, 0, 0, EvalCell::Known});
-      }
-    } else if (sz < pb) {
+    const uint32_t bind_sz = std::min(p.byte_size, sz);
+    ValueId v = alloc_unknown(p.byte_size * 8u,
+                              UnknownOrigin{UnknownOrigin::Kind::EntryArg, 0, p.param_index, 0, off, bind_sz, 0});
+    if (sz < p.byte_size) {
       ValueId tr = graph_.op(static_cast<uint32_t>(ghidra::CPUI_SUBPIECE), v, 0, sz * 8u, 0);
       out_state.write_reg(graph_, off, sz, tr);
     } else {
-      out_state.write_reg(graph_, off, sz, v);
+      out_state.write_reg(graph_, off, p.byte_size, v);
+      if (sz > p.byte_size) {
+        if (opts.symbolic_non_arg_regs) {
+          seed_entry_reg_range(off + p.byte_size, sz - p.byte_size);
+        } else {
+          for (uint32_t i = p.byte_size; i < sz; ++i) {
+            out_state.set_reg_cell(off + i, EvalCell{0, 0, 0, EvalCell::Known});
+          }
+        }
+      }
     }
   };
 
-  auto seed_entry_sym_reg = [&](const std::string& up, uint32_t reg_id) {
+  auto seed_entry_sym_reg = [&](const std::string& up) {
     auto slot = layout.find_reg(up);
     if (!slot) return;
     const auto [off, sz] = *slot;
@@ -236,53 +260,43 @@ void EvalWalk::seed_entry_state(EvalState& out_state, WalkPathMeta& out_meta) {
     erase_iat_u32(out_meta.reg_iat_slot, off, sz, pb);
     for (uint32_t i = 0; i < sz; ++i)
       out_meta.reg_stack_taint.erase(off + i);
-
-    ValueId base = alloc_unknown(pbits, UnknownOrigin{UnknownOrigin::Kind::EntryReg, 0, reg_id, 0, off, pb, 0});
-    if (sz > pb) {
-      out_state.write_reg(graph_, off, pb, base);
-      for (uint32_t i = pb; i < sz; ++i) {
-        out_state.set_reg_cell(off + i, EvalCell{0, 0, 0, EvalCell::Known});
-      }
-    } else if (sz < pb) {
-      ValueId tr = graph_.op(static_cast<uint32_t>(ghidra::CPUI_SUBPIECE), base, 0, sz * 8u, 0);
-      out_state.write_reg(graph_, off, sz, tr);
-    } else {
-      out_state.write_reg(graph_, off, sz, base);
-    }
+    seed_entry_reg_range(off, sz);
   };
 
-  uint32_t sym_id_seq = 100;
-  for (const auto& sr : sym_regs) {
-    const std::string up = to_upper_ascii(sr);
-    if (env_.arch() == Arch::X86_64) {
-      if (up == "RCX" || up == "XMM0") {
-        bind_arg_reg(up, 0);
-        continue;
-      }
-      if (up == "RDX" || up == "XMM1") {
-        bind_arg_reg(up, 1);
-        continue;
-      }
-      if (up == "R8" || up == "XMM2") {
-        bind_arg_reg(up, 2);
-        continue;
-      }
-      if (up == "R9" || up == "XMM3") {
-        bind_arg_reg(up, 3);
-        continue;
-      }
-    } else {
-      if (up == "ECX") {
-        bind_arg_reg("ECX", 0);
-        continue;
-      }
-      if (up == "EDX") {
-        bind_arg_reg("EDX", 1);
-        continue;
+  if (opts.abi.is_custom()) {
+    std::unordered_set<std::string> bound_arg_regs;
+    for (const AbiParamSlot& p : entry_layout.params) {
+      bind_abi_param(p);
+      if (p.in_reg) bound_arg_regs.insert(p.reg_name);
+    }
+    for (const auto& sr : opts.symbolic_regs) {
+      const std::string up = to_upper_ascii(sr);
+      if (bound_arg_regs.contains(up)) continue;
+      explicit_init_or_arg.insert(up);
+      seed_entry_sym_reg(up);
+    }
+  } else {
+    std::vector<std::string> sym_regs = opts.symbolic_regs;
+    if (sym_regs.empty()) {
+      for (const AbiParamSlot& p : entry_layout.params) {
+        if (p.in_reg) sym_regs.push_back(p.reg_name);
       }
     }
-    explicit_init_or_arg.insert(up);
-    seed_entry_sym_reg(up, ++sym_id_seq);
+    std::unordered_map<std::string, const AbiParamSlot*> reg_to_param;
+    for (const AbiParamSlot& p : entry_layout.params) {
+      if (p.in_reg) reg_to_param.emplace(p.reg_name, &p);
+    }
+    std::unordered_set<std::string> bound_arg_regs;
+    for (const auto& sr : sym_regs) {
+      const std::string up = to_upper_ascii(sr);
+      if (auto it = reg_to_param.find(up); it != reg_to_param.end() && bound_arg_regs.insert(up).second) {
+        bind_abi_param(*it->second);
+        continue;
+      }
+      if (bound_arg_regs.contains(up)) continue;
+      explicit_init_or_arg.insert(up);
+      seed_entry_sym_reg(up);
+    }
   }
 
   if (opts.symbolic_non_arg_regs) {
@@ -291,20 +305,22 @@ void EvalWalk::seed_entry_state(EvalState& out_state, WalkPathMeta& out_meta) {
       if (std::string_view(r) == layout.sp_name()) continue;
       ++gpr_idx;
       if (!explicit_init_or_arg.contains(r)) {
-        seed_entry_sym_reg(r, gpr_idx);
+        if (auto slot = layout.find_reg(r)) {
+          const auto [off, sz] = *slot;
+          erase_u32_range(out_meta.reg_stack_ptr, off, sz);
+          erase_iat_u32(out_meta.reg_iat_slot, off, sz, pb);
+          for (uint32_t i = 0; i < sz; ++i)
+            out_meta.reg_stack_taint.erase(off + i);
+          ValueId base = alloc_unknown(pbits, UnknownOrigin{UnknownOrigin::Kind::EntryReg, 0, gpr_idx, 0, off, pb, 0});
+          out_state.write_reg(graph_, off, std::min(sz, pb), base);
+        }
       }
     }
     for (const char* fl : kX86CoreStatusFlags) {
       if (!explicit_init_or_arg.contains(fl)) {
-        seed_entry_sym_reg(fl, ++sym_id_seq);
+        seed_entry_sym_reg(fl);
       }
     }
-  }
-
-  if (opts.fresh_stack && opts.symbolic_caller_stack_args) {
-    const VA caller_lo = opts.stack_top + (env_.arch() == Arch::X86_64 ? 0x28ULL : 0x04ULL);
-    const VA caller_hi = opts.stack_top + (env_.arch() == Arch::X86_64 ? 0xA8ULL : 0x44ULL);
-    out_state.mark_mem_opaque(caller_lo, caller_hi, /*mark_unset=*/true);
   }
 }
 

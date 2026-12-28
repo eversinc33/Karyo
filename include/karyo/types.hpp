@@ -18,6 +18,37 @@ enum class Arch : uint8_t {
   X86_64 = 1,
 };
 
+/// Calling convention for lifted functions and external calls.
+enum class CallingConv : uint8_t {
+  Auto = 0,
+  Cdecl = 1,
+  StdCall = 2,
+  ThisCall = 3,
+  FastCall = 4,
+  VectorCall = 5,
+};
+
+/// Value class for a parameter or return value in a Windows x86/x86-64 ABI signature.
+enum class AbiValKind : uint8_t {
+  Gpr = 0,     // i64 on x64, i32 on x86
+  Gpr64 = 1,   // i64 (EDX:EAX) return on x86-32 only
+  F32 = 2,     // float (low 32 bits of XMM; 4-byte stack slot)
+  F64 = 3,     // double (low 64 bits of XMM; 8-byte stack slot)
+  Vec128 = 4,  // <2 x i64> (full 128-bit XMM; 16-byte 16B-aligned stack slot on x86 non-vectorcall)
+  Void = 5,    // void (valid for return only)
+};
+
+/// Declarative ABI signature for an entry function (static or concolic lifter).
+struct FuncAbiSpec {
+  CallingConv calling_conv = CallingConv::Auto;
+  std::vector<AbiValKind> params;
+  std::optional<AbiValKind> ret;
+
+  bool operator==(const FuncAbiSpec&) const = default;
+
+  bool is_custom() const { return calling_conv != CallingConv::Auto || !params.empty() || ret.has_value(); }
+};
+
 inline const char* arch_name(Arch a) {
   return a == Arch::X86_64 ? "x86_64" : "x86";
 }
@@ -176,6 +207,8 @@ struct LiftOptions {
   /// Authoritative PE image bounds `[image_base, image_end)` for COFF VA symbolization (0 = unset).
   VA image_base = 0;
   VA image_end = 0;
+  /// Optional declarative entry-function ABI (calling convention, parameter & return classes).
+  FuncAbiSpec abi;
 };
 
 struct IRMetrics {

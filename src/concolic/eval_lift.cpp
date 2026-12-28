@@ -1,4 +1,6 @@
 #include "eval_lift.hpp"
+
+#include "abi_marshal.hpp"
 #include "site_mem_bundle.hpp"
 
 #include <karyo/intrinsics.hpp>
@@ -618,30 +620,7 @@ class DirectSsaLifter {
     i8_ty_ = llvm::Type::getInt8Ty(*ctx_);
 
     const auto& opts = env_.opts();
-    llvm::FunctionType* fty = nullptr;
-    if (arch_ == Arch::X86_64) {
-      const uint32_t win64_argc = opts.symbolic_regs.empty() ? std::min<uint32_t>(opts.num_args, 4u) : 4u;
-      std::vector<llvm::Type*> param_tys(win64_argc, iptr_ty_);
-      fty = llvm::FunctionType::get(iptr_ty_, param_tys, false);
-    } else if (opts.num_args == 0 && opts.symbolic_regs.empty()) {
-      fty = llvm::FunctionType::get(iptr_ty_, {}, false);
-    } else {
-      fty = llvm::FunctionType::get(iptr_ty_, {iptr_ty_, iptr_ty_}, false);
-    }
-    fn_ = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, func_name_, *mod_);
-    fn_->addFnAttr(intrinsics::kAttrEntryFunc);
-    if (arch_ == Arch::X86_64) {
-      static constexpr const char* kWin64ArgNames[4] = {"rcx", "rdx", "r8", "r9"};
-      for (unsigned ai = 0; ai < fn_->arg_size() && ai < 4; ++ai) {
-        fn_->getArg(ai)->setName(kWin64ArgNames[ai]);
-      }
-    } else if (fn_->arg_size() == 2) {
-      fn_->setCallingConv(llvm::CallingConv::X86_FastCall);
-      fn_->addParamAttr(0, llvm::Attribute::InReg);
-      fn_->addParamAttr(1, llvm::Attribute::InReg);
-      fn_->getArg(0)->setName("ecx");
-      fn_->getArg(1)->setName("edx");
-    }
+    fn_ = create_entry_function(*mod_, func_name_, env_.entry_abi_layout());
 
     entry_bb_ = llvm::BasicBlock::Create(*ctx_, "entry", fn_);
     bb_dom_depth_[entry_bb_] = 0;
@@ -722,15 +701,12 @@ class DirectSsaLifter {
       }
     }
 
-    // Pre-bind `EntryArg` unknowns directly to LLVM `Argument`s.
+    // Pre-bind `EntryArg` unknowns directly to LLVM `Argument`s (bitcasting FP/vector args to int).
+    const auto& eparams = env_.entry_abi_layout().params;
     for (const auto& [vid, orig] : walk_.unknown_origins()) {
       if (orig.kind == UnknownOrigin::Kind::EntryArg && orig.index < fn_->arg_size()) {
-        llvm::Value* arg = fn_->getArg(orig.index);
-        const unsigned vbits = graph_.bits(vid);
-        if (arg->getType()->getIntegerBitWidth() != vbits) {
-          arg = coerce_pcode_int(eb, arg, vbits);
-        }
-        global_emitted_[vid] = arg;
+        const AbiValKind pk = (orig.index < eparams.size()) ? eparams[orig.index].kind : AbiValKind::Gpr;
+        global_emitted_[vid] = emit_entry_arg_as_int(eb, fn_->getArg(orig.index), arch_, pk, graph_.bits(vid));
       }
     }
   }
@@ -874,11 +850,10 @@ class DirectSsaLifter {
     switch (orig.kind) {
       case UnknownOrigin::Kind::EntryArg: {
         if (orig.index < fn_->arg_size()) {
-          llvm::Value* v = fn_->getArg(orig.index);
-          if (v->getType()->getIntegerBitWidth() != vbits) {
-            llvm::IRBuilder<> eb(entry_bb_, entry_bb_->getTerminator()->getIterator());
-            v = coerce_pcode_int(eb, v, vbits);
-          }
+          const auto& eparams = env_.entry_abi_layout().params;
+          const AbiValKind pk = (orig.index < eparams.size()) ? eparams[orig.index].kind : AbiValKind::Gpr;
+          llvm::IRBuilder<> eb(entry_bb_, entry_bb_->getTerminator()->getIterator());
+          llvm::Value* v = emit_entry_arg_as_int(eb, fn_->getArg(orig.index), arch_, pk, vbits);
           global_emitted_[id] = v;
           return v;
         }
@@ -1181,12 +1156,16 @@ class DirectSsaLifter {
     if (attach_site_bundles_) {
       const uint32_t ret_off = env_.layout().ret_off();
       const uint32_t sp_off = env_.layout().sp_off();
-      const bool ret_is_stk = site.meta_snapshot.reg_stack_ptr.contains(ret_off);
+      const AbiValKind entry_ret_kind = env_.entry_abi_layout().ret.kind;
+      const bool ret_is_stk = (entry_ret_kind == AbiValKind::Gpr) && site.meta_snapshot.reg_stack_ptr.contains(ret_off);
       const bool sp_is_stk = site.meta_snapshot.reg_stack_ptr.contains(sp_off);
-      llvm::Value* ret_v = coerce_pcode_int(ir, emit_value(site.ret_reg_val, ir, local_cache, ret_is_stk), ptr_bits_);
       llvm::Value* rsp_v = coerce_pcode_int(ir, emit_value(site.rsp_val, ir, local_cache, sp_is_stk), ptr_bits_);
       llvm::SmallVector<llvm::OperandBundleDef, 3> bundles;
-      bundles.emplace_back(std::string(intrinsics::kBundleSiteRet), ret_v);
+      if (entry_ret_kind != AbiValKind::Void) {
+        llvm::Value* ret_v = coerce_int_for_abi_ret(ir, emit_value(site.ret_reg_val, ir, local_cache, ret_is_stk),
+                                                    arch_, entry_ret_kind);
+        bundles.emplace_back(std::string(intrinsics::kBundleSiteRet), ret_v);
+      }
       bundles.emplace_back(std::string(intrinsics::kBundleSiteRsp), rsp_v);
       if (!site.sym_gpr_vals.empty()) {
         std::vector<llvm::Value*> reg_bundle_args;
@@ -1481,22 +1460,20 @@ class DirectSsaLifter {
                       std::unordered_map<ValueId, llvm::Value*>& local_cache) {
     if (!n.call) return;
     const WalkCall& wc = *n.call;
-    llvm::Type* ret_ty = resolve_call_ret_ty(arch_, wc.ret_bits, *ctx_, iptr_ty_);
+    const ResolvedAbiLayout call_layout = resolve_walk_call_layout(arch_, wc);
 
     std::vector<llvm::Value*> args;
     args.reserve(wc.arguments.size());
-    std::vector<llvm::Type*> arg_tys;
-    arg_tys.reserve(wc.arguments.size());
     for (size_t a = 0; a < wc.arguments.size(); ++a) {
+      const AbiValKind pk = (a < call_layout.params.size()) ? call_layout.params[a].kind : AbiValKind::Gpr;
       const bool is_stk = (a < wc.arg_is_stack_ptr.size() && wc.arg_is_stack_ptr[a]);
-      llvm::Value* av = coerce_pcode_int(ir, emit_value(wc.arguments[a], ir, local_cache, is_stk), ptr_bits_);
+      llvm::Value* raw = emit_value(wc.arguments[a], ir, local_cache, is_stk);
+      llvm::Value* av = coerce_int_for_abi_ret(ir, raw, arch_, pk);
       args.push_back(av);
-      arg_tys.push_back(iptr_ty_);
     }
 
     const bool emit_variadic = wc.is_variadic || (!wc.is_indirect && variadic_direct_syms_.contains(wc.symbol));
-    auto* fty = emit_variadic ? llvm::FunctionType::get(ret_ty, /*isVarArg=*/true)
-                              : llvm::FunctionType::get(ret_ty, arg_tys, false);
+    llvm::FunctionType* fty = build_abi_function_type(call_layout, *ctx_, emit_variadic);
     llvm::CallInst* ci = nullptr;
     llvm::Value* ind_target_v = nullptr;
     if (!wc.is_indirect) {
@@ -1508,14 +1485,7 @@ class DirectSsaLifter {
       } else {
         auto ext_fn = mod_->getOrInsertFunction(wc.symbol, fty);
         if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee())) {
-          if (arch_ == Arch::X86 && wc.llvm_cc != llvm::CallingConv::C) {
-            fdecl->setCallingConv(wc.llvm_cc);
-            if (wc.llvm_cc == llvm::CallingConv::X86_FastCall) {
-              const unsigned reg_n = static_cast<unsigned>(std::min<size_t>(fdecl->arg_size(), 2));
-              for (unsigned ai = 0; ai < reg_n; ++ai)
-                fdecl->addParamAttr(ai, llvm::Attribute::InReg);
-            }
-          }
+          apply_abi_attrs_to_function(*fdecl, call_layout);
           if (!wc.returns) fdecl->setDoesNotReturn();
         }
         ci = ir.CreateCall(ext_fn, args);
@@ -1547,21 +1517,11 @@ class DirectSsaLifter {
       }
     }
 
-    if (arch_ == Arch::X86 && wc.llvm_cc != llvm::CallingConv::C) {
-      ci->setCallingConv(wc.llvm_cc);
-      if (wc.llvm_cc == llvm::CallingConv::X86_FastCall) {
-        const unsigned reg_n = static_cast<unsigned>(std::min<size_t>(args.size(), 2));
-        for (unsigned ai = 0; ai < reg_n; ++ai)
-          ci->addParamAttr(ai, llvm::Attribute::InReg);
-      }
+    if (call_layout.llvm_cc != llvm::CallingConv::C) {
+      apply_abi_attrs_to_call(*ci, call_layout);
     } else if (!wc.is_indirect) {
-      if (auto* fdecl = ci->getCalledFunction(); fdecl && fdecl->getCallingConv() != llvm::CallingConv::C) {
-        ci->setCallingConv(fdecl->getCallingConv());
-        if (fdecl->getCallingConv() == llvm::CallingConv::X86_FastCall) {
-          const unsigned reg_n = static_cast<unsigned>(std::min<size_t>(args.size(), 2));
-          for (unsigned ai = 0; ai < reg_n; ++ai)
-            ci->addParamAttr(ai, llvm::Attribute::InReg);
-        }
+      if (auto* fdecl = ci->getCalledFunction()) {
+        apply_existing_decl_attrs(*ci, *fdecl);
       }
     }
     if (!wc.returns) {
@@ -1613,11 +1573,17 @@ class DirectSsaLifter {
       global_emitted_[cr.value] = ir.CreateCall(cfn, {ir.getInt32(cr.reg_off), ir.getInt64(cr.clobber_site_id)});
     }
 
-    // Bind call return value(s) (`EAX` / `RAX`, plus `EDX` for x86 64-bit returns).
-    if (arch_ == Arch::X86 && ci->getType()->isIntegerTy(64)) {
+    // Bind call return value(s) according to `wc.ret_kind`.
+    if (wc.ret_kind == AbiValKind::Void) {
+      // No return value to bind.
+    } else if (arch_ == Arch::X86 && wc.ret_kind == AbiValKind::Gpr64) {
       if (wc.result_lo != 0) global_emitted_[wc.result_lo] = ir.CreateTrunc(ci, iptr_ty_);
       if (wc.result_hi != 0) {
         global_emitted_[wc.result_hi] = ir.CreateTrunc(ir.CreateLShr(ci, ir.getInt64(32)), iptr_ty_);
+      }
+    } else if (is_xmm_abi_kind(wc.ret_kind)) {
+      if (wc.result_lo != 0) {
+        global_emitted_[wc.result_lo] = bitcast_abi_val_to_int(ir, ci, arch_, wc.ret_kind);
       }
     } else if (wc.result_lo != 0) {
       global_emitted_[wc.result_lo] = coerce_pcode_int(ir, ci, ptr_bits_);
@@ -1725,9 +1691,13 @@ class DirectSsaLifter {
           break;
         }
         case WalkTerminator::Kind::Return: {
-          llvm::Value* rv = coerce_pcode_int(
-              ir, emit_value(n.term.return_value, ir, local_cache, n.term.return_is_stack_ptr), ptr_bits_);
-          ir.CreateRet(rv);
+          const AbiValKind rkind = env_.entry_abi_layout().ret.kind;
+          if (rkind == AbiValKind::Void) {
+            ir.CreateRetVoid();
+          } else {
+            llvm::Value* raw = emit_value(n.term.return_value, ir, local_cache, n.term.return_is_stack_ptr);
+            emit_abi_return(ir, raw, arch_, rkind);
+          }
           break;
         }
         case WalkTerminator::Kind::OpenIndirect: {
@@ -1877,10 +1847,10 @@ class DirectSsaLifter {
   void compute_variadic_direct_symbols() {
     struct SymCallShape {
       size_t first_arity = 0;
-      uint32_t first_ret_bits = 0;
+      AbiValKind first_ret = AbiValKind::Gpr;
       bool mixed_arity = false;
       bool mixed_ret = false;
-      bool has_non_c_x86_cc = false;
+      bool has_non_c_cc = false;
     };
     std::unordered_map<std::string, SymCallShape> shapes;
     const auto& nodes = walk_.nodes();
@@ -1889,21 +1859,20 @@ class DirectSsaLifter {
       const WalkNode& n = nodes[nid];
       if (!n.call || n.call->is_indirect || n.call->symbol.empty() || n.call->symbol == func_name_) continue;
       const WalkCall& wc = *n.call;
-      const uint32_t eff_ret_bits = (arch_ == Arch::X86 && wc.ret_bits == 64u) ? 64u : ptr_bits_;
-      const bool non_c = (arch_ == Arch::X86 && wc.llvm_cc != llvm::CallingConv::C);
+      const bool non_c = (wc.llvm_cc != llvm::CallingConv::C);
       auto [it, inserted] = shapes.try_emplace(wc.symbol);
       if (inserted) {
         it->second.first_arity = wc.arguments.size();
-        it->second.first_ret_bits = eff_ret_bits;
-        it->second.has_non_c_x86_cc = non_c;
+        it->second.first_ret = wc.ret_kind;
+        it->second.has_non_c_cc = non_c;
       } else {
         if (wc.arguments.size() != it->second.first_arity) it->second.mixed_arity = true;
-        if (eff_ret_bits != it->second.first_ret_bits) it->second.mixed_ret = true;
-        if (non_c) it->second.has_non_c_x86_cc = true;
+        if (wc.ret_kind != it->second.first_ret) it->second.mixed_ret = true;
+        if (non_c) it->second.has_non_c_cc = true;
       }
     }
     for (const auto& [sym, sh] : shapes) {
-      if (sh.mixed_arity && !sh.mixed_ret && !sh.has_non_c_x86_cc) {
+      if (sh.mixed_arity && !sh.mixed_ret && !sh.has_non_c_cc) {
         variadic_direct_syms_.insert(sym);
       }
     }

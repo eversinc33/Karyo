@@ -194,7 +194,7 @@ def test_x86_thiscall_fastcall_and_64bit_return_call_effects(tmp_path: Path) -> 
     text += bytes([0x8B, 0x54, 0x24, 0x08])                         # mov edx, [esp+8]
     text += bytes([0x6A, 0x07])                                     # push 7
     rel2 = 0x120 - (len(text) + 5)
-    text += b"\xE8" + struct.pack("<i", rel2)                       # call 0x401120 (fastcall, ret 4, ret_bits=64)
+    text += b"\xE8" + struct.pack("<i", rel2)                       # call 0x401120 (fastcall, ret 4, ret_kind="gpr64")
     text += bytes([0x01, 0xD0])                                     # add eax, edx
     text += bytes([0xC3])                                           # ret
     text += b"\xCC" * (0x100 - len(text))
@@ -218,7 +218,7 @@ def test_x86_thiscall_fastcall_and_64bit_return_call_effects(tmp_path: Path) -> 
             internal_ranges=[(0x401000, 0x401080)],
             callee_effects={
                 0x401100: CallEffect(symbol_name="thiscall_fn", arity=2, calling_conv="thiscall"),
-                0x401120: CallEffect(symbol_name="fastcall_i64_fn", arity=3, calling_conv="fastcall", ret_bits=64),
+                0x401120: CallEffect(symbol_name="fastcall_i64_fn", arity=3, calling_conv="fastcall", ret_kind="gpr64"),
             },
         ),
     )

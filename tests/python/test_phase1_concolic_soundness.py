@@ -290,7 +290,7 @@ def test_indirect_call_site_effects_applies_clobbers_and_x86_arity(tmp_path: Pat
 
 
 def test_x86_second_auto_call_and_folded_indirect_call_preserve_stdcall(tmp_path: Path) -> None:
-    """Second `auto` call to stdcall sym, folded indirect stdcall, and ret_bits=64 EDX invalidation."""
+    """Second `auto` call to stdcall sym, folded indirect stdcall, and ret_kind='gpr64' EDX invalidation."""
     # (a) Second call with calling_conv="auto" to existing @ext_std2 must still pop 8 bytes
     text_a = bytearray(b"\xCC" * 0x200)
     # 0x401000:
@@ -379,7 +379,7 @@ def test_x86_second_auto_call_and_folded_indirect_call_preserve_stdcall(tmp_path
         f"Folded indirect call to stdcall target lost x86_stdcallcc:\n{res_b.ir.text}"
     )
 
-    # (c) ret_bits=64 with preserved_regs=["EDX"] must still invalidate concrete pre-call EDX
+    # (c) ret_kind="gpr64" with preserved_regs=["EDX"] must still invalidate concrete pre-call EDX
     text_c = bytearray(b"\xCC" * 0x200)
     # 0x401000:
     #   mov edx, 0xCAFEBABE    ; BA BE BA FE CA (5 bytes)
@@ -400,7 +400,7 @@ def test_x86_second_auto_call_and_folded_indirect_call_preserve_stdcall(tmp_path
             internal_ranges=[(0x401000, 0x401040)],
             external_ranges=[(0x401100, 0x401200)],
             callee_effects={
-                0x401100: CallEffect(symbol_name="ext_i64", arity=0, ret_bits=64, preserved_regs=["EDX"])
+                0x401100: CallEffect(symbol_name="ext_i64", arity=0, ret_kind="gpr64", preserved_regs=["EDX"])
             },
         ),
     )
@@ -409,7 +409,7 @@ def test_x86_second_auto_call_and_folded_indirect_call_preserve_stdcall(tmp_path
     assert ok_c, err_c
     ir_c = res_c.ir.text
     assert "-889275714" not in ir_c and "3405691582" not in ir_c, (
-        f"ret_bits=64 call with preserved_regs=['EDX'] folded post-call EDX to stale 0xCAFEBABE:\n{ir_c}"
+        f"ret_kind='gpr64' call with preserved_regs=['EDX'] folded post-call EDX to stale 0xCAFEBABE:\n{ir_c}"
     )
 
 

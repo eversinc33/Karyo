@@ -19,6 +19,7 @@ from .types import (
     ConcolicResult,
     DifferentialTestResult,
     EmulationResult,
+    FuncAbi,
     IndirectResolveResult,
     InputCase,
     MemoryArena,
@@ -69,6 +70,7 @@ class Function:
         raw_state_abi: bool = False,
         extra_edges: Optional[Dict[int, List[int]]] = None,
         max_blocks: int = 4096,
+        abi: Optional[FuncAbi] = None,
     ) -> LiftedIR:
         ov_handle = overlay._handle if overlay is not None else None
         mod_handle = self._project._handle.lift_function(
@@ -81,6 +83,7 @@ class Function:
             format_pipeline(opt_pipeline),
             extra_edges,
             max_blocks,
+            abi,
         )
         return LiftedIR(mod_handle, project=self._project, va=self.va)
 

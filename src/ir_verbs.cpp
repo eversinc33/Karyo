@@ -750,7 +750,8 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
                 continue;
               }
               if (arch_ == Arch::X86) {
-                if (ir::x86_cc_reg_arg_count(target_cc) != ir::x86_cc_reg_arg_count(ci->getCallingConv())) {
+                if (ci->getCallingConv() == llvm::CallingConv::X86_VectorCall ||
+                    ir::x86_cc_reg_arg_count(target_cc) != ir::x86_cc_reg_arg_count(ci->getCallingConv())) {
                   continue;
                 }
               } else if (ci->getCallingConv() != llvm::CallingConv::C) {

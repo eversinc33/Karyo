@@ -597,6 +597,7 @@ class ExplorerSession {
   }
 
   VA entry_va() const { return env_->opts().entry_va; }
+  const FuncAbiSpec& abi() const { return env_->opts().abi; }
 
   void rebind_host(SleighEngine& sleigh, BlockCacheMap& shared_block_cache) {
     env_->rebind_host(sleigh, shared_block_cache);
@@ -1648,8 +1649,8 @@ class ExplorerSession {
               [](const JumpIndirectSiteInfo& a, const JumpIndirectSiteInfo& b) { return a.site_id < b.site_id; });
 
     // Promote x86 entry function to `stdcall` / `fastcall` with stack args when every `vm_exit_sentinel`
-    // agrees on a positive 4-byte-aligned `stack_top_delta`.
-    if (arch == Arch::X86 && opts.fresh_stack && out.vm_exits > 0) {
+    // agrees on a positive 4-byte-aligned `stack_top_delta` (skipped when custom `FuncAbiSpec` is set).
+    if (arch == Arch::X86 && opts.fresh_stack && !opts.abi.is_custom() && out.vm_exits > 0) {
       std::optional<uint32_t> consistent_pop;
       bool pop_ok = true;
       uint32_t exit_count = 0;
@@ -1837,6 +1838,10 @@ ConcolicReport ConcolicExplorer::resume(const OverlayMap& overlay, std::shared_p
       resume_opts.updated_options->entry_va != session->impl->entry_va()) {
     session->consumed.store(false);
     throw std::invalid_argument("ConcolicExplorer::resume: updated_options.entry_va does not match session entry_va");
+  }
+  if (resume_opts.updated_options && resume_opts.updated_options->abi != session->impl->abi()) {
+    session->consumed.store(false);
+    throw std::invalid_argument("ConcolicExplorer::resume: updated_options.abi does not match session abi");
   }
   impl_->sync_overlay(overlay);
   auto next_sess = std::make_shared<ConcolicSession>();
