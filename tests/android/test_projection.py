@@ -1,6 +1,7 @@
 """End-to-end Android projection checks. Only fold LLVM constants, never run a target."""
 
 import json
+import struct
 import sys
 from zipfile import ZipFile
 
@@ -110,6 +111,24 @@ def test_native_abi_and_pseudocode(code, mode, expected):
     if code == CBZ:
         assert fold(lib['llvm_ir'], 0, 10) == 0
         assert len(lib['native']['dispatcher_candidates']) == 1
+
+
+def test_readonly_global_constant_overlay():
+    code = bytes.fromhex('08000090 008140b9 c0035fd6')
+    data = bytearray(image(183, 64, code))
+    data[0x80:0x84] = struct.pack('<I', 0x11223344)
+    lib = read_elf(bytes(data), va=0x1100, lift=True, decompile=True)
+    assert fold(lib['llvm_ir'], 0, 0) == 0x11223344
+    assert '0x11223344' in lib['pseudocode']
+
+    writable = bytearray(image(183, 64, code, flags=7))
+    writable[0x80:0x84] = struct.pack('<I', 0x11223344)
+    with pytest.raises(ValueError, match='writable'):
+        read_elf(bytes(writable), va=0x1100, lift=True)
+
+    store = bytes.fromhex('08000090 008100b9 c0035fd6')
+    with pytest.raises(ValueError, match='stores to global'):
+        read_elf(bytes(data[:0x100] + store + data[0x10c:]), va=0x1100, lift=True)
 
 
 # stp x29,x30,[sp,#-16]!; bl helper; ldp x29,x30,[sp],#16; ret; helper: add x0,x0,x1; ret

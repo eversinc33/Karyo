@@ -37,9 +37,9 @@ def _native_report(text):
     }
 
 
-def project_arm(data, abi, instructions, *, unroll, native, decompile, inline_depth):
+def project_arm(data, abi, instructions, *, unroll, native, decompile, inline_depth, overlay=None):
     from .arm_lift import lift_arm
-    text = lift_arm(data, abi, instructions, unroll=unroll, inline_depth=inline_depth)
+    text = lift_arm(data, abi, instructions, unroll=unroll, inline_depth=inline_depth, overlay=overlay)
     result = {}
     if native:
         text, result['native'] = _native_report(text)

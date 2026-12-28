@@ -192,6 +192,7 @@ def read_elf(data: bytes, *, symbol=None, va=None, mode=None, count=16, lift=Fal
     lib = dict(abi=abi, bits=bits, segments=loads, needed=needed, imports=imports,
                exports=exports, has_dynsym=has_dynsym, instructions=instructions)
     if lift:
+        from .overlay import Overlay
         lib.update(project_arm(data, abi, instructions, unroll=unroll, native=native, decompile=decompile,
-                               inline_depth=inline_depth))
+                               inline_depth=inline_depth, overlay=Overlay.from_segments(data, loads)))
     return lib

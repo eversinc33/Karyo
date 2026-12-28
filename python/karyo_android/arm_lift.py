@@ -70,6 +70,28 @@ def _integer(value, purpose):
     return value
 
 
+def _constant_int(value):
+    """Fold a constant address expression without executing any generated IR."""
+    if isinstance(value, ir.Constant):
+        return int(value.constant)
+    if not isinstance(value, ir.Instruction) or value.type.width > 64:
+        return None
+    args = [_constant_int(operand) for operand in value.operands]
+    if any(arg is None for arg in args):
+        return None
+    mask = (1 << value.type.width) - 1
+    if value.opname == 'add':
+        return sum(args) & mask
+    if value.opname == 'sub' and len(args) == 2:
+        return (args[0] - args[1]) & mask
+    if value.opname in ('and', 'or', 'xor') and len(args) == 2:
+        fn = {'and': lambda a, b: a & b, 'or': lambda a, b: a | b, 'xor': lambda a, b: a ^ b}[value.opname]
+        return fn(args[0], args[1]) & mask
+    if value.opname in ('zext', 'trunc') and len(args) == 1:
+        return args[0] & mask
+    return None
+
+
 def _scalar(builder, opcode, args, bits):
     if opcode == 'COPY':
         return args[0]
@@ -92,10 +114,11 @@ def _alias(var):
 
 
 class _Block:
-    def __init__(self, builder, state, target):
+    def __init__(self, builder, state, target, overlay=None):
         self.builder = builder
         self.state = state
         self.target = target
+        self.overlay = overlay
 
     def read(self, var):
         space = var.space.name
@@ -136,15 +159,25 @@ class _Block:
         store = op.opcode.name == 'STORE'
         address = self.read(op.inputs[1])
         width = op.inputs[2].size if store else op.output.size
-        if op.inputs[0].getSpaceFromConst().name != 'ram' or not isinstance(address, _Frame):
+        if op.inputs[0].getSpaceFromConst().name != 'ram':
             raise ValueError('only fixed private stack slots are supported')
-        off = address.offset
-        if not -65536 <= off <= -width:
-            raise ValueError('access outside private stack frame')
-        if store:
-            _store(self.builder, self.state, off, width, self.read(op.inputs[2]))
-        else:
-            self.write(op.output, _load(self.builder, self.state, off, width))
+        if isinstance(address, _Frame):
+            off = address.offset
+            if not -65536 <= off <= -width:
+                raise ValueError('access outside private stack frame')
+            if store:
+                _store(self.builder, self.state, off, width, self.read(op.inputs[2]))
+            else:
+                self.write(op.output, _load(self.builder, self.state, off, width))
+            return
+        const_address = _constant_int(address)
+        if const_address is not None and not store and self.overlay is not None:
+            raw = self.overlay.read_const(const_address, width)
+            self.write(op.output, ir.Constant(ir.IntType(width * 8), int.from_bytes(raw, 'little')))
+            return
+        if const_address is not None and store:
+            raise ValueError('stores to global memory are not supported by the read-only overlay')
+        raise ValueError('only fixed private stack slots and read-only global constants are supported')
 
     def step(self, op, returns, call_site=False):
         code = op.opcode.name
@@ -270,14 +303,14 @@ def _constant_edge(block, op, remaining):
     raise ValueError('ARM unroll requires a constant branch condition')
 
 
-def _unroll(graph, fn, initial, limit):
+def _unroll(graph, fn, initial, limit, overlay):
     # A cyclic graph must reduce to one statically proven trace. Bound the
     # entire trace and repeated LLVM prefix processing independently of visits.
     visits = {}
     remaining_ops = 100_000
     remaining_probe_work = 500_000
     start = 0
-    block = _Block(ir.IRBuilder(fn.append_basic_block('entry')), initial, graph.target)
+    block = _Block(ir.IRBuilder(fn.append_basic_block('entry')), initial, graph.target, overlay)
     while True:
         visits[start] = visits.get(start, 0) + 1
         if visits[start] > limit:
@@ -302,7 +335,7 @@ def _unroll(graph, fn, initial, limit):
         start = dest
 
 
-def lift_arm(data: bytes, abi: str, instructions: list[dict], *, unroll=0, inline_depth=0) -> str:
+def lift_arm(data: bytes, abi: str, instructions: list[dict], *, unroll=0, inline_depth=0, overlay=None) -> str:
     """Produce a verified SSA module for the integer return register, not a replacement function."""
     if type(unroll) is not int or not 0 <= unroll <= 64:
         raise ValueError('unroll must be an integer in 0..64')
@@ -320,20 +353,20 @@ def lift_arm(data: bytes, abi: str, instructions: list[dict], *, unroll=0, inlin
         arg.name = name
         initial[name] = arg
     if graph.order is None:
-        _unroll(graph, fn, initial, unroll)
+        _unroll(graph, fn, initial, unroll, overlay)
     else:
-        _acyclic(graph, fn, initial)
+        _acyclic(graph, fn, initial, overlay)
     with _optimize(module) as parsed:
         return str(parsed)
 
 
-def _acyclic(graph, fn, initial):
+def _acyclic(graph, fn, initial, overlay):
     blocks = {i: fn.append_basic_block(f'va_{graph.address[graph.starts[i]]:x}_{i}') for i in graph.order}
     ends = {}
     for start in graph.order:
         builder = ir.IRBuilder(blocks[start])
         incoming = [(blocks[p], ends[p]) for p in graph.predecessors[start]]
-        block = _Block(builder, _join(builder, incoming) if incoming else initial, graph.target)
+        block = _Block(builder, _join(builder, incoming) if incoming else initial, graph.target, overlay)
         block.translate(graph, start)
         block.finish(graph, start, [blocks[i] for i in graph.edges[start]])
         ends[start] = block.state
