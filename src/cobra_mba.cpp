@@ -246,7 +246,7 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
 uint32_t CoBRAEngine::simplify_module(llvm::Module& mod, bool verify_smt, uint32_t max_vars, uint32_t min_ast_size,
                                       uint32_t total_timeout_ms, uint32_t max_exprs) {
   // Normalize common subexpressions (e.g. duplicate ZExt/SExt leaves) before tree extraction.
-  run_module_cleanup_pipeline(mod, "function(early-cse,instcombine<max-iterations=4>)");
+  run_module_cleanup_pipeline(mod, "function(early-cse,instcombine<max-iterations=8;no-verify-fixpoint>)");
 
   uint32_t total = 0;
   for (auto& F : mod) {
@@ -254,7 +254,7 @@ uint32_t CoBRAEngine::simplify_module(llvm::Module& mod, bool verify_smt, uint32
     total += cobra::RunCobraOnFunction(F, max_vars, min_ast_size, verify_smt, total_timeout_ms, max_exprs);
   }
   if (total > 0) {
-    run_module_cleanup_pipeline(mod, "function(instcombine<max-iterations=4>,dce)");
+    run_module_cleanup_pipeline(mod, "function(instcombine<max-iterations=8;no-verify-fixpoint>,dce)");
   }
   return total;
 }

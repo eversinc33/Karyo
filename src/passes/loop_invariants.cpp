@@ -80,15 +80,15 @@ struct CandidatePhi {
 
 constexpr const char* kDefaultProbeWithOverlay =
     "overlay_fold,fold_luts,mba_simplify,branch_cond_prop,finite_set_prop,forward_alloca_loads,"
-    "function(early-cse,instcombine<max-iterations=4>,gvn,simplifycfg,dce),"
+    "function(early-cse,instcombine<max-iterations=8;no-verify-fixpoint>,gvn,simplifycfg,dce),"
     "mba_simplify,branch_cond_prop,finite_set_prop,"
-    "function(instcombine<max-iterations=4>,gvn,dce)";
+    "function(instcombine<max-iterations=8;no-verify-fixpoint>,gvn,dce)";
 
 constexpr const char* kDefaultProbeNoOverlay =
     "fold_luts,mba_simplify,branch_cond_prop,finite_set_prop,forward_alloca_loads,"
-    "function(early-cse,instcombine<max-iterations=4>,gvn,simplifycfg,dce),"
+    "function(early-cse,instcombine<max-iterations=8;no-verify-fixpoint>,gvn,simplifycfg,dce),"
     "mba_simplify,branch_cond_prop,finite_set_prop,"
-    "function(instcombine<max-iterations=4>,gvn,dce)";
+    "function(instcombine<max-iterations=8;no-verify-fixpoint>,gvn,dce)";
 
 }  // namespace
 

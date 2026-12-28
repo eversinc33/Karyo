@@ -35,7 +35,7 @@ BYTE_COND_PATTERN = re.compile(
     r"\[\s*\d+\s*\]\s*==\s*0x[0-9a-fA-F]{2}\b.*&&.*\[\s*\d+\s*\]\s*==\s*0x[0-9a-fA-F]{2}\b"
 )
 DISASM_TEXT_MATCH = re.compile(r'\.(?:find|contains|starts_with)\s*\(\s*"')
-NO_VERIFY_FIXPOINT = re.compile(r"no-verify-fixpoint")
+INSTCOMBINE_PARAMS = re.compile(r"\binstcombine<([^>]*)>")
 GEP_APINT_64 = re.compile(r"\bAPInt\s*\(\s*64\b")
 ACCUM_CONST_OFF = re.compile(r"\baccumulateConstantOffset\b")
 RAW_INTRINSIC_LITERAL = re.compile(
@@ -147,7 +147,7 @@ llvm_lifter.cpp / src/concolic/*.cpp / src/passes/*.cpp / src/smt/*.cpp / pe_pat
   - instruction recog.  -> Zydis or the shared recognizer/table for that concept
   - Karyo intrinsics    -> intrinsics.hpp constants/helpers instead of raw string literals
   - GEP offset bitwidth -> DataLayout::getIndexSizeInBits instead of hardcoded APInt(64, ...)
-  - LLVM InstCombine    -> instcombine<max-iterations=4> instead of no-verify-fixpoint
+  - LLVM InstCombine    -> instcombine<max-iterations=8;no-verify-fixpoint> (bounded and non-fatal)
   - IR op evaluation    -> single owner ir_semantics / smt_ir_eval (no duplicate switches)
   - layer boundaries    -> never include src/passes/ from smt/concolic/finite_domain
   - SmtEngine read-only -> SmtEngine takes const llvm::Module&; mutate IR in a pass
@@ -295,14 +295,14 @@ def check_structural_diff_rules(
         has_parse_now = bool(PARSE_PASS_PIPELINE.search(code))
         if has_bare_lit and PIPELINE_VAR_ASSIGN.search(code) and "run_passes(" not in code:
             problems.append(
-                (path, "bare instcombine in pass pipeline string; use instcombine<max-iterations=4>", line)
+                (path, "bare instcombine in pass pipeline string; use instcombine<max-iterations=8;no-verify-fixpoint>", line)
             )
         pwin = parse_pipe_windows[path]
         if (has_parse_now and any(prev_bare for _, prev_bare in pwin)) or (
             has_bare_lit and any(prev_parse for prev_parse, _ in pwin)
         ) or (has_parse_now and has_bare_lit):
             problems.append(
-                (path, "bare instcombine in parsePassPipeline call; use instcombine<max-iterations=4>", line)
+                (path, "bare instcombine in parsePassPipeline call; use instcombine<max-iterations=8;no-verify-fixpoint>", line)
             )
         pwin.append((has_parse_now, has_bare_lit))
 
@@ -340,10 +340,26 @@ def check_diff():
             if not BENIGN_HEX.fullmatch(hex_lit):
                 problems.append((path, "magic VA / hex constant", line))
                 break
-        if NO_VERIFY_FIXPOINT.search(line):
-            problems.append(
-                (path, "instcombine<no-verify-fixpoint> banned; use max-iterations=4", line)
-            )
+        for ic_m in INSTCOMBINE_PARAMS.finditer(line):
+            ic_opts = [p.strip() for p in ic_m.group(1).split(";") if p.strip()]
+            has_max = any(re.fullmatch(r"max-iterations=[1-9]\d*", p) for p in ic_opts)
+            has_no_verify = "no-verify-fixpoint" in ic_opts
+            if not has_max:
+                problems.append(
+                    (
+                        path,
+                        "instcombine<...> without max-iterations= banned; use instcombine<max-iterations=8;no-verify-fixpoint>",
+                        line,
+                    )
+                )
+            elif not has_no_verify:
+                problems.append(
+                    (
+                        path,
+                        "instcombine<max-iterations=...> without no-verify-fixpoint fatally aborts in LLVM 19; use instcombine<max-iterations=8;no-verify-fixpoint>",
+                        line,
+                    )
+                )
         if not INTRINSICS_PATH.search(path) and RAW_INTRINSIC_LITERAL.search(line):
             problems.append(
                 (path, "raw Karyo intrinsic/symbol literal outside intrinsics.{hpp,cpp}", line)
@@ -518,13 +534,13 @@ def check_tree(root_arg: str | None = None) -> int:
                         has_parse_now = bool(PARSE_PASS_PIPELINE.search(code))
                         if has_bare_lit and PIPELINE_VAR_ASSIGN.search(code) and "run_passes(" not in code:
                             failures.append(
-                                f"{rel}:{lineno}: bare instcombine in pass pipeline string; use instcombine<max-iterations=4>"
+                                f"{rel}:{lineno}: bare instcombine in pass pipeline string; use instcombine<max-iterations=8;no-verify-fixpoint>"
                             )
                         if (has_parse_now and any(prev_bare for _, prev_bare in pwin)) or (
                             has_bare_lit and any(prev_parse for prev_parse, _ in pwin)
                         ) or (has_parse_now and has_bare_lit):
                             failures.append(
-                                f"{rel}:{lineno}: bare instcombine in parsePassPipeline call; use instcombine<max-iterations=4>"
+                                f"{rel}:{lineno}: bare instcombine in parsePassPipeline call; use instcombine<max-iterations=8;no-verify-fixpoint>"
                             )
                         pwin.append((has_parse_now, has_bare_lit))
                     if code.strip():

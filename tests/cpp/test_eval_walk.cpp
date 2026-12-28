@@ -9363,3 +9363,216 @@ TEST(EvalWalkTest, StackOutParamSyncWindowAndWin32ExactClobberWidths) {
     EXPECT_EQ(ir_clob28_zero.find("ret i64 572662306"), std::string::npos) << ir_clob28_zero;
   }
 }
+
+TEST(EvalWalkTest, CustomCallFnIgnoredOnStraightLineFallthroughAndLocalizeFreshStackFalseArg) {
+  const VA base = 0x140001000ULL;
+
+  // 1. Straight-line block-split fallthrough (>64 insns) MUST NOT invoke `custom_call_effect_fn`,
+  //    while an actual `call` instruction at the end DOES invoke it.
+  {
+    std::vector<uint8_t> code;
+    code.insert(code.end(), {0x48, 0x89, 0xC8});  // mov rax, rcx
+    // 80 straight-line `add rax, 1` instructions (4 bytes each = 320 bytes; forces mid-block split!).
+    for (int i = 0; i < 80; ++i) {
+      code.insert(code.end(), {0x48, 0x83, 0xC0, 0x01});
+    }
+    // call base + 0x180
+    const uint32_t call_next_off = static_cast<uint32_t>(code.size() + 5);
+    const int32_t rel = static_cast<int32_t>(0x180u - call_next_off);
+    code.push_back(0xE8);
+    for (int i = 0; i < 4; ++i)
+      code.push_back(static_cast<uint8_t>((rel >> (8 * i)) & 0xFF));
+    code.push_back(0xC3);  // ret
+    code.resize(0x180, 0x90);
+    code.push_back(0xC3);
+
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    std::vector<VA> callback_targets;
+    opts.call_boundary.custom_call_effect_fn = [&](const ConcolicStateView&, VA tgt) -> std::optional<CallEffect> {
+      callback_targets.push_back(tgt);
+      CallEffect ce;
+      ce.symbol_name = "real_ext_call";
+      ce.arity = 0;
+      ce.preserved_regs = {"RAX", "RFLAGS"};
+      return ce;
+    };
+
+    ConcolicReport rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    const std::string ir = rep.module->to_ir_string();
+    ASSERT_EQ(callback_targets.size(), 1u) << ir;
+    EXPECT_EQ(callback_targets[0], base + 0x180);
+    EXPECT_NE(ir.find("@real_ext_call()"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("add i64 %rcx, 80"), std::string::npos) << ir;
+  }
+
+  // 2. Under `fresh_stack = false` with a concrete stack arena `[0x5000000FF000, 0x500000100000)`,
+  //    passing an unaccessed stack out-param (`lea r9, [rsp+0x30]` = `0x5000000FFFF0`) to `WriteFile`
+  //    must be localized by `localize_stack_frame` into a real `alloca` pointer (never left as literal `i64`).
+  {
+    std::vector<uint8_t> code;
+    code.insert(code.end(), {0x48, 0x83, 0xEC, 0x48});        // sub rsp, 0x48 (rsp = 0x5000000FFF78)
+    code.insert(code.end(), {0x4C, 0x8D, 0x4C, 0x24, 0x30});  // lea r9, [rsp+0x30] (= 0x5000000FFFA8)
+    const uint32_t call_next_off = static_cast<uint32_t>(code.size() + 5);
+    const int32_t rel = static_cast<int32_t>(0x40u - call_next_off);
+    code.push_back(0xE8);
+    for (int i = 0; i < 4; ++i)
+      code.push_back(static_cast<uint8_t>((rel >> (8 * i)) & 0xFF));
+    code.insert(code.end(), {0x48, 0x83, 0xC4, 0x48, 0xC3});  // add rsp, 0x48; ret
+    code.resize(0x40, 0x90);
+    code.push_back(0xC3);
+
+    WalkHarness h(build_pe64(code, {}));
+    const VA stk_base = 0x5000000FF000ULL;
+    const VA stk_top = 0x500000100000ULL;
+    const VA init_rsp = 0x5000000FFFC0ULL;
+    const VA sentinel = 0x000000500000FFFFULL;
+    std::vector<uint8_t> ret_bytes(8, 0);
+    std::memcpy(ret_bytes.data(), &sentinel, 8);
+    h.ov.add_region(init_rsp, ret_bytes, MemoryMutability::Constant, "ret");
+
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 3;
+    opts.fresh_stack = false;
+    opts.stack_base = stk_base;
+    opts.stack_top = stk_top;
+    opts.sentinel_va = sentinel;
+    opts.initial_regs["RSP"] = init_rsp;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    CallEffect wf;
+    wf.symbol_name = "__karyo_iat_WriteFile";
+    wf.arity = 5;
+    opts.call_boundary.callee_effects[base + 0x40] = wf;
+
+    ConcolicReport rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string err;
+    ASSERT_TRUE(rep.module->verify(&err)) << err;
+    const std::string ir = rep.module->to_ir_string();
+    // 0x5000000FFFA8 = 87960931270568 must NOT survive as a raw integer literal in the WriteFile call!
+    EXPECT_EQ(ir.find("87960931270568"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("@__karyo_iat_WriteFile("), std::string::npos) << ir;
+    EXPECT_NE(ir.find("alloca"), std::string::npos) << ir;
+  }
+
+  // 3. Conditional branch not-taken fallthroughs (`jcc` fallthrough arm, constant-folded always-false
+  //    `jcc`, and `je $+2` where `true_va == false_va == insn_next_va`) MUST NOT invoke `custom_call_effect_fn`.
+  {
+    // (a) Symbolic `jcc` not-taken fallthrough: `test rcx, rcx; je +4; add rcx, 1; mov rax, rcx; ret`
+    std::vector<uint8_t> code_sym = {
+        0x48, 0x85, 0xC9,        // test rcx, rcx
+        0x74, 0x04,              // je +4 (skips `add rcx, 1`)
+        0x48, 0x83, 0xC1, 0x01,  // add rcx, 1 (fallthrough at base+5)
+        0x48, 0x89, 0xC8,        // mov rax, rcx
+        0xC3,                    // ret
+    };
+    WalkHarness h(build_pe64(code_sym, {}));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    std::vector<VA> cb_targets;
+    opts.call_boundary.custom_call_effect_fn = [&](const ConcolicStateView&, VA tgt) -> std::optional<CallEffect> {
+      cb_targets.push_back(tgt);
+      CallEffect ce;
+      ce.symbol_name = "unexpected_fallthrough_call";
+      ce.arity = 0;
+      return ce;
+    };
+    ConcolicReport rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    // Taken `je +4` target (`base + 9`) IS a real branch target and may invoke the callback,
+    // whereas the not-taken straight-line fallthrough (`base + 5`, `add rcx, 1`) MUST NOT.
+    EXPECT_EQ(std::count(cb_targets.begin(), cb_targets.end(), base + 5), 0) << rep.module->to_ir_string();
+    EXPECT_GE(std::count(cb_targets.begin(), cb_targets.end(), base + 9), 1) << rep.module->to_ir_string();
+    EXPECT_NE(rep.module->to_ir_string().find("add i64 %rcx, 1"), std::string::npos) << rep.module->to_ir_string();
+
+    // (b) Constant-folded always-false `jcc` + `je $+2` fallthrough:
+    //     `xor eax, eax; test eax, eax; jne +4; je +0; mov rax, rcx; add rax, 7; ret`
+    std::vector<uint8_t> code_const = {
+        0x31, 0xC0,              // xor eax, eax
+        0x85, 0xC0,              // test eax, eax
+        0x75, 0x09,              // jne +9 (never taken; fallthrough at base+6)
+        0x74, 0x00,              // je +0 (true_va == false_va == insn_next_va)
+        0x48, 0x89, 0xC8,        // mov rax, rcx
+        0x48, 0x83, 0xC0, 0x07,  // add rax, 7
+        0xC3,                    // ret
+    };
+    WalkHarness h2(build_pe64(code_const, {}));
+    ConcolicExplorer ex2(h2.img, h2.disasm, h2.sleigh);
+    cb_targets.clear();
+    ConcolicReport rep2 = ex2.explore(h2.ov, opts);
+    ASSERT_NE(rep2.module, nullptr);
+    EXPECT_TRUE(cb_targets.empty()) << rep2.module->to_ir_string();
+    EXPECT_NE(rep2.module->to_ir_string().find("add i64 %rcx, 7"), std::string::npos) << rep2.module->to_ir_string();
+  }
+
+  // 4. Under `fresh_stack = false` with a subset stack `MemoryArenaSpec` inside `[stack_base, stack_top)`,
+  //    a stack store and an escaped concrete `WriteFile` out-param MUST reuse the SINGLE arena alloca
+  //    (never split into two non-aliasing allocas).
+  {
+    std::vector<uint8_t> code;
+    code.insert(code.end(), {0x48, 0x83, 0xEC, 0x48});                          // sub rsp, 0x48 (rsp = 0x5000000FFF78)
+    code.insert(code.end(), {0xC7, 0x44, 0x24, 0x30, 0x78, 0x56, 0x34, 0x12});  // mov dword [rsp+0x30], 0x12345678
+    code.insert(code.end(), {0x4C, 0x8D, 0x4C, 0x24, 0x30});                    // lea r9, [rsp+0x30] (= 0x5000000FFFA8)
+    const uint32_t call_next_off = static_cast<uint32_t>(code.size() + 5);
+    const int32_t rel = static_cast<int32_t>(0x40u - call_next_off);
+    code.push_back(0xE8);
+    for (int i = 0; i < 4; ++i)
+      code.push_back(static_cast<uint8_t>((rel >> (8 * i)) & 0xFF));
+    code.insert(code.end(), {0x8B, 0x44, 0x24, 0x30});        // mov eax, dword [rsp+0x30]
+    code.insert(code.end(), {0x48, 0x83, 0xC4, 0x48, 0xC3});  // add rsp, 0x48; ret
+    code.resize(0x40, 0x90);
+    code.push_back(0xC3);
+
+    WalkHarness h(build_pe64(code, {}));
+    const VA stk_base = 0x500000000000ULL;
+    const VA stk_top = 0x500000100000ULL;
+    const VA init_rsp = 0x5000000FFFC0ULL;
+    const VA sentinel = 0x000000500000FFFFULL;
+    std::vector<uint8_t> ret_bytes(8, 0);
+    std::memcpy(ret_bytes.data(), &sentinel, 8);
+    h.ov.add_region(init_rsp, ret_bytes, MemoryMutability::Constant, "ret");
+
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 3;
+    opts.fresh_stack = false;
+    opts.stack_base = stk_base;
+    opts.stack_top = stk_top;
+    opts.sentinel_va = sentinel;
+    opts.initial_regs["RSP"] = init_rsp;
+    opts.memory.arenas.push_back(MemoryArenaSpec{"stk", 0x5000000FF000ULL, 0x1000ULL});
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    CallEffect wf;
+    wf.symbol_name = "__karyo_iat_WriteFile";
+    wf.arity = 5;
+    opts.call_boundary.callee_effects[base + 0x40] = wf;
+
+    ConcolicReport rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string err;
+    ASSERT_TRUE(rep.module->verify(&err)) << err;
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_EQ(ir.find("87960931270568"), std::string::npos) << ir;
+    // Exactly one static alloca in the entry block (no split `%karyo_local_frame` alongside `%stk`).
+    size_t alloca_count = 0;
+    for (llvm::Function& F : rep.module->module()) {
+      if (F.isDeclaration()) continue;
+      for (llvm::Instruction& I : F.getEntryBlock()) {
+        if (llvm::isa<llvm::AllocaInst>(&I)) ++alloca_count;
+      }
+    }
+    EXPECT_EQ(alloca_count, 1u) << ir;
+    EXPECT_EQ(ir.find("karyo_local_frame"), std::string::npos) << ir;
+  }
+}

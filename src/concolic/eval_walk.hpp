@@ -242,7 +242,7 @@ class EvalWalkEnv {
   WalkTargetKind classify_transfer(const EvalState& state, const WalkPathMeta& meta, bool has_target, VA target,
                                    bool is_call_or_jmp_out, CallEffect& out_eff, VA site_pc = 0,
                                    bool record_auto_bound = true, bool bypass_defer = false,
-                                   std::optional<bool> record_unknown_api = std::nullopt);
+                                   std::optional<bool> record_unknown_api = std::nullopt, bool is_fallthrough = false);
 
   VA eval_vpc(const EvalState& state, const WalkPathMeta& meta) const;
   uint64_t track_rsp_for(VA next_addr, const EvalState& state) const;

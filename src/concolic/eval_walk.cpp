@@ -952,22 +952,28 @@ void EvalWalk::evaluate_node(uint32_t node_id) {
 
   const VA site_pc = stop.insn_va ? stop.insn_va : node_addr;
 
+  auto emit_fallthrough_or_transfer = [&](VA target_va) {
+    CallEffect dummy;
+    const WalkTargetKind k =
+        env_.classify_transfer(st, meta, true, target_va, /*is_call_or_jmp_out=*/false, dummy, site_pc,
+                               /*record_auto_bound=*/false, /*bypass_defer=*/false, std::nullopt,
+                               /*is_fallthrough=*/true);
+    if (k == WalkTargetKind::InternalCode) {
+      const uint32_t tid =
+          route_to_target(node_id, /*edge_tag=*/0, target_va, st, meta, entry_known, entry_constraints);
+      nodes_[node_id].term.kind = WalkTerminator::Kind::Branch;
+      nodes_[node_id].term.target = tid;
+      add_unique_u32(nodes_[node_id].outgoing, tid);
+    } else {
+      handle_control_transfer(node_id, site_pc, stop.insn_next_va, WalkIndirectXferKind::Jmp,
+                              graph_.constant(target_va, env_.ptr_bits()), false, std::nullopt, st, meta, entry_known,
+                              entry_constraints, std::nullopt, /*bypass_defer=*/false);
+    }
+  };
+
   switch (stop.kind) {
     case BlockEvalStop::Kind::Fallthrough: {
-      CallEffect dummy;
-      const WalkTargetKind k = env_.classify_transfer(st, meta, true, stop.fallthrough_va, /*is_call_or_jmp_out=*/false,
-                                                      dummy, site_pc, /*record_auto_bound=*/false);
-      if (k == WalkTargetKind::InternalCode) {
-        const uint32_t tid =
-            route_to_target(node_id, /*edge_tag=*/0, stop.fallthrough_va, st, meta, entry_known, entry_constraints);
-        nodes_[node_id].term.kind = WalkTerminator::Kind::Branch;
-        nodes_[node_id].term.target = tid;
-        add_unique_u32(nodes_[node_id].outgoing, tid);
-      } else {
-        handle_control_transfer(node_id, site_pc, stop.insn_next_va, WalkIndirectXferKind::Jmp,
-                                graph_.constant(stop.fallthrough_va, env_.ptr_bits()), false, std::nullopt, st, meta,
-                                entry_known, entry_constraints, std::nullopt, /*bypass_defer=*/false);
-      }
+      emit_fallthrough_or_transfer(stop.fallthrough_va);
       break;
     }
 
@@ -981,9 +987,13 @@ void EvalWalk::evaluate_node(uint32_t node_id) {
     case BlockEvalStop::Kind::CondBranch: {
       if (stop.true_va == stop.false_va) {
         meta.branch_tag = 0;
-        handle_control_transfer(node_id, site_pc, stop.insn_next_va, WalkIndirectXferKind::Jmp,
-                                graph_.constant(stop.true_va, env_.ptr_bits()), false, std::nullopt, st, meta,
-                                entry_known, entry_constraints, std::nullopt, /*bypass_defer=*/false);
+        if (stop.true_va == stop.insn_next_va) {
+          emit_fallthrough_or_transfer(stop.true_va);
+        } else {
+          handle_control_transfer(node_id, site_pc, stop.insn_next_va, WalkIndirectXferKind::Jmp,
+                                  graph_.constant(stop.true_va, env_.ptr_bits()), false, std::nullopt, st, meta,
+                                  entry_known, entry_constraints, std::nullopt, /*bypass_defer=*/false);
+        }
         break;
       }
 
@@ -999,9 +1009,13 @@ void EvalWalk::evaluate_node(uint32_t node_id) {
         if (any_zero != any_nz) {
           const VA taken_va = any_nz ? stop.true_va : stop.false_va;
           meta.branch_tag = 0;
-          handle_control_transfer(node_id, site_pc, stop.insn_next_va, WalkIndirectXferKind::Jmp,
-                                  graph_.constant(taken_va, env_.ptr_bits()), false, std::nullopt, st, meta,
-                                  entry_known, entry_constraints, std::nullopt, /*bypass_defer=*/false);
+          if (!any_nz && taken_va == stop.insn_next_va) {
+            emit_fallthrough_or_transfer(taken_va);
+          } else {
+            handle_control_transfer(node_id, site_pc, stop.insn_next_va, WalkIndirectXferKind::Jmp,
+                                    graph_.constant(taken_va, env_.ptr_bits()), false, std::nullopt, st, meta,
+                                    entry_known, entry_constraints, std::nullopt, /*bypass_defer=*/false);
+          }
           break;
         }
       }
@@ -1022,9 +1036,12 @@ void EvalWalk::evaluate_node(uint32_t node_id) {
         }
         concretize_state_under_known(arm_st, arm_meta, arm_known, arm_cons);
 
+        const bool is_ft = !cond_true && (arm_va == stop.insn_next_va);
         CallEffect dummy;
-        const WalkTargetKind k = env_.classify_transfer(arm_st, arm_meta, true, arm_va, /*is_call_or_jmp_out=*/true,
-                                                        dummy, site_pc, /*record_auto_bound=*/false);
+        const WalkTargetKind k =
+            env_.classify_transfer(arm_st, arm_meta, true, arm_va, /*is_call_or_jmp_out=*/!is_ft, dummy, site_pc,
+                                   /*record_auto_bound=*/false, /*bypass_defer=*/false, std::nullopt,
+                                   /*is_fallthrough=*/is_ft);
         if (k == WalkTargetKind::InternalCode) {
           return route_to_target(node_id, edge_tag, arm_va, arm_st, arm_meta, arm_known, arm_cons);
         }
@@ -1062,7 +1079,8 @@ void EvalWalk::evaluate_node(uint32_t node_id) {
           CallEffect dummy;
           const WalkTargetKind k =
               env_.classify_transfer(arm_st, arm_meta, true, stop.insn_next_va, /*is_call_or_jmp_out=*/false, dummy,
-                                     site_pc, /*record_auto_bound=*/false);
+                                     site_pc, /*record_auto_bound=*/false, /*bypass_defer=*/false, std::nullopt,
+                                     /*is_fallthrough=*/true);
           if (k == WalkTargetKind::InternalCode) {
             return route_to_target(node_id, edge_tag, stop.insn_next_va, arm_st, arm_meta, arm_known, arm_cons);
           }

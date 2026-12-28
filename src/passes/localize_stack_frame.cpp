@@ -1184,6 +1184,32 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
   auto* i8_ty = llvm::Type::getInt8Ty(ctx);
   auto* ptr0_ty = llvm::PointerType::get(ctx, ir::kLocalAS);
 
+  const auto image_bounds = ir::read_image_bounds(mod);
+  auto target_call_arg_begin = [&](const llvm::CallBase* cb) -> std::optional<unsigned> {
+    if (!cb || cb->isInlineAsm() || llvm::isa<llvm::IntrinsicInst>(cb)) return std::nullopt;
+    if (const llvm::Function* cf = cb->getCalledFunction()) {
+      if (cf->isIntrinsic()) return std::nullopt;
+      const llvm::StringRef nm = cf->getName();
+      if (nm == intrinsics::kCallIndirect) return 1u;
+      if (nm.starts_with(intrinsics::kKaryoPrefix) || nm == intrinsics::kSymKeepArena ||
+          nm == intrinsics::kSymKeepCloneArena || nm.starts_with(intrinsics::kSymOpenSitePrefix) ||
+          nm.starts_with(intrinsics::kSymUnexploredPrefix)) {
+        return std::nullopt;
+      }
+    }
+    return 0u;
+  };
+  auto is_concrete_stack_call_arg_va = [&](llvm::Value* v, VA stack_base, VA stack_top, VA& out_va) -> bool {
+    if (stack_base < 0x10000ULL || stack_base >= stack_top) return false;
+    auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v);
+    if (!ci || ci->getType() != iptr_ty) return false;
+    const VA va = ci->getZExtValue();
+    if (va < stack_base || va >= stack_top) return false;
+    if (image_bounds && va >= image_bounds->first && va < image_bounds->second) return false;
+    out_va = va;
+    return true;
+  };
+
   const llvm::DataLayout& dl = mod.getDataLayout();
   uint32_t changes = 0;
 
@@ -1249,6 +1275,18 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
                   len = std::max<uint64_t>(1, clen->getZExtValue());
                 }
                 record_va_access(*v, len);
+              }
+            }
+
+            if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+              if (auto arg_begin = target_call_arg_begin(cb)) {
+                for (unsigned ai = *arg_begin; ai < cb->arg_size(); ++ai) {
+                  VA arg_va = 0;
+                  if (is_concrete_stack_call_arg_va(cb->getArgOperand(ai), stack_base, stack_top, arg_va)) {
+                    const uint64_t avail = std::min<uint64_t>(arch_ptr_size(arch), stack_top - arg_va);
+                    record_va_access(arg_va, std::max<uint64_t>(1, avail));
+                  }
+                }
               }
             }
 
@@ -1547,6 +1585,19 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
                     to_erase.push_back(&I);
                     ++changes;
                     continue;
+                  }
+                }
+              }
+
+              if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+                if (auto arg_begin = target_call_arg_begin(cb)) {
+                  for (unsigned ai = *arg_begin; ai < cb->arg_size(); ++ai) {
+                    VA arg_va = 0;
+                    if (is_concrete_stack_call_arg_va(cb->getArgOperand(ai), stack_base, stack_top, arg_va) &&
+                        live_stack_vas.contains(arg_va)) {
+                      cb->setArgOperand(ai, get_stk_int(arg_va));
+                      ++changes;
+                    }
                   }
                 }
               }

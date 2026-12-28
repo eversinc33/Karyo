@@ -78,7 +78,7 @@ void run_fast_clone_opt(llvm::Module& m, Arch arch, const OverlayMap& overlay, b
   passes::fold_overlay_constants(m, arch, overlay);
 
   constexpr const char* kFastClonePasses =
-      "function(simplifycfg,sroa,early-cse,instcombine<max-iterations=4>,adce,sroa,sccp,gvn,"
+      "function(simplifycfg,sroa,early-cse,instcombine<max-iterations=8;no-verify-fixpoint>,adce,sroa,sccp,gvn,"
       "correlated-propagation,simplifycfg)";
   if (!run_llvm_pipeline(m, kFastClonePasses)) {
     llvm::PassBuilder pb;
@@ -95,7 +95,8 @@ void run_fast_clone_opt(llvm::Module& m, Arch arch, const OverlayMap& overlay, b
   }
 
   if (passes::fold_overlay_constants(m, arch, overlay) > 0) {
-    constexpr const char* kPostFoldPasses = "function(sccp,instcombine<max-iterations=4>,simplifycfg)";
+    constexpr const char* kPostFoldPasses =
+        "function(sccp,instcombine<max-iterations=8;no-verify-fixpoint>,simplifycfg)";
     run_llvm_pipeline(m, kPostFoldPasses);
   }
 }
@@ -251,7 +252,7 @@ void run_lut_clone_opt(llvm::Module& m, llvm::Function& cfn, Arch arch, const Ov
   }
 
   run_llvm_pipeline(m,
-                    "function(early-cse,dse,adce,instcombine<max-iterations=4>,sccp,gvn,"
+                    "function(early-cse,dse,adce,instcombine<max-iterations=8;no-verify-fixpoint>,sccp,gvn,"
                     "correlated-propagation,simplifycfg)");
   passes::simplify_mba(m);
   passes::propagate_branch_conditions(m);
@@ -262,7 +263,9 @@ void run_lut_clone_opt(llvm::Module& m, llvm::Function& cfn, Arch arch, const Ov
     const uint32_t folded = run_scoped_fold_luts();
     const uint32_t folded_ov = passes::fold_overlay_constants(m, arch, overlay);
     if (folded == 0 && folded_ov == 0) break;
-    run_llvm_pipeline(m, "function(early-cse,dse,adce,instcombine<max-iterations=4>,sccp,gvn,simplifycfg)");
+    run_llvm_pipeline(m,
+                      "function(early-cse,dse,adce,instcombine<max-iterations=8;no-verify-fixpoint>,sccp,gvn,"
+                      "simplifycfg)");
   }
 }
 

@@ -67,8 +67,8 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
   llvm::ModulePassManager cleanup_mpm;
-  if (auto err =
-          PB.parsePassPipeline(cleanup_mpm, "function(mem2reg,simplifycfg,instcombine<max-iterations=4>,adce)")) {
+  if (auto err = PB.parsePassPipeline(
+          cleanup_mpm, "function(mem2reg,simplifycfg,instcombine<max-iterations=8;no-verify-fixpoint>,adce)")) {
     llvm::consumeError(std::move(err));
   }
 

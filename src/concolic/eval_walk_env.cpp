@@ -1015,7 +1015,7 @@ void EvalWalkEnv::apply_func_summary(VA target, CallEffect& eff) {
 WalkTargetKind EvalWalkEnv::classify_transfer(const EvalState& state, const WalkPathMeta& meta, bool has_target,
                                               VA target, bool is_call_or_jmp_out, CallEffect& out_eff, VA site_pc,
                                               bool record_auto_bound, bool bypass_defer,
-                                              std::optional<bool> record_unknown_api) {
+                                              std::optional<bool> record_unknown_api, bool is_fallthrough) {
   out_eff = CallEffect{};
   out_eff.arity = (arch_ == Arch::X86_64) ? 4 : 2;
 
@@ -1070,7 +1070,7 @@ WalkTargetKind EvalWalkEnv::classify_transfer(const EvalState& state, const Walk
     if (record_auto_bound) record_auto_bound_symbol(eff, target);
   };
 
-  if (site_pc != 0) {
+  if (!is_fallthrough && site_pc != 0) {
     if (auto sit = opts_.call_boundary.site_effects.find(site_pc); sit != opts_.call_boundary.site_effects.end()) {
       out_eff = sit->second;
       finalize_explicit_effect(out_eff);
@@ -1092,7 +1092,7 @@ WalkTargetKind EvalWalkEnv::classify_transfer(const EvalState& state, const Walk
     return WalkTargetKind::NoopHelper;
   }
 
-  if (opts_.call_boundary.custom_call_effect_fn) {
+  if (!is_fallthrough && opts_.call_boundary.custom_call_effect_fn) {
     EvalStateView view(state, meta, overlay_, layout_, opts_, arenas_, site_pc, nullptr, {}, site_pc);
     if (auto ce = opts_.call_boundary.custom_call_effect_fn(view, target)) {
       out_eff = std::move(*ce);

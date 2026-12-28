@@ -42,7 +42,7 @@ Karyo bridges static disassemblers and compiler/SMT toolchains for automated Win
 - **Acyclic CMake DAG:** Validates transitive link allowlists and cycle freedom in `CMakeLists.txt`.
 - **Layering & Read-Only:** Forbids `src/passes/` includes from lower layers, upward includes in `karyo_ir_analysis`, and non-`const` `llvm::Module&` in `SmtEngine`.
 - **Single-Owner Evaluators:** Restricts IR op evaluator switches (`SDiv`/`UDiv`/`SRem`/`URem`/`Shl`/`LShr`/`AShr`) to `ir_semantics.{hpp,cpp}` and `smt_ir_eval.cpp`.
-- **Metadata & Hygiene:** Bans `bb_`/`sub_` name scraping (use `!karyo.va`), silent `UndefValue::get` in CFG/PHI rewriters, bare `instcombine`, and `no-verify-fixpoint`; requires `instcombine<max-iterations=4>`, `intrinsics.hpp` constants, and `DataLayout::getIndexSizeInBits`.
+- **Metadata & Hygiene:** Bans `bb_`/`sub_` name scraping (use `!karyo.va`), silent `UndefValue::get` in CFG/PHI rewriters, bare `instcombine`, unbounded `instcombine<no-verify-fixpoint>`, and fatal `instcombine<max-iterations=N>` without `no-verify-fixpoint`; requires `instcombine<max-iterations=8;no-verify-fixpoint>`, `intrinsics.hpp` constants, and `DataLayout::getIndexSizeInBits`.
 - **Ratchets & Commits:** Enforces per-file `KARYO-ALLOW:` ceilings (`KARYO_ALLOW_BASELINE`) and LOC ceilings (`FILE_LOC_BASELINE`, default 2000 `.cpp` / 600 `.hpp`). Commit guard requires `[CONFIRMING: DOCS UPDATED OR NO CHANGES NEEDED]` and `Root cause:` on `fix:` commits.
 
 ---
@@ -114,7 +114,7 @@ Single semantic source of truth: **SLEIGH P-Code → Pre-LLVM Normalization → 
 
 ### 4.4 LLVM Deobfuscation Passes & Helpers
 `include/karyo/llvm_passes.hpp` registers **27 NewPM module passes** (`<key=val;...>` params) plus LLVM 19 pass plugins (`load_pass_plugin` / `loaded_pass_plugins` → `PassPluginInfo`, registered before `register*Analyses`).
-- `LiftedModule::run_passes` disables SLP/loop vectorization and interleaving unless explicitly named, and normalizes bare `instcombine` to `instcombine<max-iterations=4>`.
+- `LiftedModule::run_passes` disables SLP/loop vectorization and interleaving unless explicitly named, and normalizes bare `instcombine` to `instcombine<max-iterations=8;no-verify-fixpoint>`.
 - Removed legacy names: `cobra-simplify` (use `cobra_mba`), `promote_vm_context` (use `promote_memory_arena`).
 
 #### Registered NewPM Module Passes (27)

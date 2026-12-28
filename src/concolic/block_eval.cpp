@@ -1475,7 +1475,7 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
               break;
             }
             const VA target = op.inputs[0].offset;
-            if (target == insn_next_va && (has_more_insns || op_idx + 1 < ops.size())) {
+            if (target == insn_next_va) {
               op_idx = ops.size();
               break;
             }

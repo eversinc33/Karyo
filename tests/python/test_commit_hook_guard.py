@@ -87,6 +87,7 @@ def test_fix_commit_requires_root_cause_line(tmp_path: Path) -> None:
 
 def test_no_verify_fixpoint_is_rejected_and_annotated_allowed(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
+    # 1. Unbounded `instcombine<no-verify-fixpoint>` (missing max-iterations) is rejected.
     _stage(
         repo,
         "src/llvm_passes.cpp",
@@ -94,9 +95,39 @@ def test_no_verify_fixpoint_is_rejected_and_annotated_allowed(tmp_path: Path) ->
     )
     result = _check(repo, "diff")
     assert result.returncode == 1
-    assert "instcombine<no-verify-fixpoint> banned; use max-iterations=4" in result.stderr
-    assert "instcombine<max-iterations=4>" in result.stderr
+    assert "without max-iterations=" in result.stderr
+    assert "instcombine<max-iterations=8;no-verify-fixpoint>" in result.stderr
 
+    # 2. Bounded `instcombine<max-iterations=4>` without `no-verify-fixpoint` (fatal abort in LLVM 19) is rejected.
+    _stage(
+        repo,
+        "src/llvm_passes.cpp",
+        '  const char* pipe = "instcombine<max-iterations=4>";\n',
+    )
+    result2 = _check(repo, "diff")
+    assert result2.returncode == 1
+    assert "without no-verify-fixpoint" in result2.stderr
+
+    # 3. Malformed / zero `max-iterations` values are rejected.
+    for bad in (
+        "instcombine<max-iterations=0;no-verify-fixpoint>",
+        "instcombine<max-iterations=;no-verify-fixpoint>",
+        "instcombine<max-iterations=abc;no-verify-fixpoint>",
+    ):
+        _stage(repo, "src/llvm_passes.cpp", f'  const char* pipe = "{bad}";\n')
+        bad_res = _check(repo, "diff")
+        assert bad_res.returncode == 1, bad
+        assert "without max-iterations=" in bad_res.stderr
+
+    # 4. Bounded + non-fatal `instcombine` (in either option order) is accepted without KARYO-ALLOW.
+    for good in (
+        "instcombine<max-iterations=8;no-verify-fixpoint>",
+        "instcombine<no-verify-fixpoint;max-iterations=8>",
+    ):
+        _stage(repo, "src/llvm_passes.cpp", f'  const char* pipe = "{good}";\n')
+        assert _check(repo, "diff").returncode == 0, good
+
+    # 5. KARYO-ALLOW still permits explicit exceptions.
     _stage(
         repo,
         "src/llvm_passes.cpp",
@@ -320,7 +351,7 @@ def test_parse_pass_pipeline_bare_instcombine_rejected(tmp_path: Path) -> None:
     _stage(
         repo2,
         "src/concolic/eval_lift.cpp",
-        '  if (auto err = PB.parsePassPipeline(MPM, "sroa,instcombine<max-iterations=4>,dce")) {}\n',
+        '  if (auto err = PB.parsePassPipeline(MPM, "sroa,instcombine<max-iterations=8;no-verify-fixpoint>,dce")) {}\n',
     )
     assert _check(repo2, "diff").returncode == 0
 
@@ -406,7 +437,7 @@ def test_parse_pass_pipeline_error_string_not_false_positive(tmp_path: Path) -> 
     _stage(
         repo,
         "src/concolic/eval_lift.cpp",
-        '  if (auto err = PB.parsePassPipeline(MPM, "instcombine<max-iterations=4>")) {\n'
+        '  if (auto err = PB.parsePassPipeline(MPM, "instcombine<max-iterations=8;no-verify-fixpoint>")) {\n'
         '    throw std::runtime_error("failed to run instcombine");\n'
         "  }\n",
     )

@@ -18896,6 +18896,116 @@ entry:
   }
 }
 
+TEST(Phase2PassesTest, LocalizeStackFrameRewritesConcreteStackCallArgsAndRespectsGuards) {
+  // 1. Win64: concrete `i64` out-param in `[stack_base, stack_top)` (`0x5000000FFEC8 = 87960931270344`)
+  //    passed to `@__karyo_iat_WriteFile` (and callee args of `@karyo.call_indirect`) is rewritten onto
+  //    a local stack alloca even with zero direct loads/stores, while in-image `.rdata` VA (`0x140002000`),
+  //    `@karyo.call_indirect` fn-ptr arg 0, `@karyo.jump_indirect`, and internal `__karyo_*` helpers stay literal.
+  {
+    const std::string ir = R"(
+declare i64 @__karyo_iat_WriteFile(i64, i64, i64, i64, i64)
+declare i64 @karyo.call_indirect(i64, i64)
+declare void @karyo.jump_indirect(i64, i64, i64)
+declare i64 @__karyo_open_site_1_140001010(i64)
+declare void @__karyo_unexplored_1(i64)
+declare void @__karyo_keep_arena(i64)
+define i64 @call_arg_escape(i64 %h, i32 %mode) {
+entry:
+  %r = call i64 @__karyo_iat_WriteFile(i64 %h, i64 5368717312, i64 13, i64 87960931270344, i64 0)
+  %ci = call i64 @karyo.call_indirect(i64 87960931270344, i64 87960931270352)
+  call void @__karyo_keep_arena(i64 87960931270344)
+  switch i32 %mode, label %done [
+    i32 1, label %ind
+    i32 2, label %osite
+    i32 3, label %unexp
+  ]
+ind:
+  call void @karyo.jump_indirect(i64 %r, i64 87960931270344, i64 0)
+  unreachable
+osite:
+  %o = call i64 @__karyo_open_site_1_140001010(i64 87960931270344)
+  ret i64 %o
+unexp:
+  call void @__karyo_unexplored_1(i64 87960931270344)
+  unreachable
+done:
+  %sum = add i64 %r, %ci
+  ret i64 %sum
+}
+!karyo.local_frame = !{!0}
+!karyo.image_bounds = !{!1}
+!0 = !{i64 87960931266560, i64 87960931270656, i64 0, i64 0}
+!1 = !{i64 5368709120, i64 5368774656}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GT(karyo::passes::localize_stack_frame(lm->module(), karyo::Arch::X86_64), 0u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("alloca"), std::string::npos) << out;
+    // WriteFile arg 3 and call_indirect arg 1 rewritten; fn-ptr arg 0, in-image arg 1, and internal helpers stay
+    // literal.
+    EXPECT_NE(out.find("call i64 @__karyo_iat_WriteFile(i64 %h, i64 5368717312, i64 13, i64 %"), std::string::npos)
+        << out;
+    EXPECT_NE(out.find("call i64 @karyo.call_indirect(i64 87960931270344, i64 %"), std::string::npos) << out;
+    EXPECT_EQ(out.find("87960931270352"), std::string::npos) << out;
+    EXPECT_NE(out.find("call void @__karyo_keep_arena(i64 87960931270344)"), std::string::npos) << out;
+    EXPECT_NE(out.find("call void @karyo.jump_indirect(i64 %r, i64 87960931270344, i64 0)"), std::string::npos) << out;
+    EXPECT_NE(out.find("call i64 @__karyo_open_site_1_140001010(i64 87960931270344)"), std::string::npos) << out;
+    EXPECT_NE(out.find("call void @__karyo_unexplored_1(i64 87960931270344)"), std::string::npos) << out;
+  }
+
+  // 2. x86-32: `i32` call arg in `[0x500FF000, 0x50100000)` (`1343225544`) is rewritten cleanly,
+  //    while an in-image `i32` arg inside `!karyo.image_bounds` stays untouched.
+  {
+    const std::string ir32 = R"(
+declare i32 @__karyo_iat_WriteFile(i32, i32, i32, i32, i32)
+define i32 @call_arg_escape_x86(i32 %h) {
+entry:
+  %r = call i32 @__karyo_iat_WriteFile(i32 %h, i32 4202496, i32 13, i32 1343225544, i32 0)
+  ret i32 %r
+}
+!karyo.local_frame = !{!0}
+!karyo.image_bounds = !{!1}
+!0 = !{i64 1343221760, i64 1343225856, i64 0, i64 0}
+!1 = !{i64 4194304, i64 4259840}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir32, karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GT(karyo::passes::localize_stack_frame(lm->module(), karyo::Arch::X86), 0u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("1343225544"), std::string::npos) << out;
+    EXPECT_NE(out.find("4202496"), std::string::npos) << out;
+  }
+
+  // 3. Bare `instcombine` normalizes to `instcombine<max-iterations=8;no-verify-fixpoint>` and
+  //    completes non-fatally even on deep cascading expression chains.
+  {
+    const std::string deep_ir = R"(
+define i64 @deep_chain(i64 %x) {
+entry:
+  %a0 = add i64 %x, 1
+  %a1 = xor i64 %a0, -1
+  %a2 = sub i64 0, %a1
+  %a3 = add i64 %a2, -1
+  %a4 = xor i64 %a3, -1
+  %a5 = sub i64 0, %a4
+  %a6 = add i64 %a5, -1
+  ret i64 %a6
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(deep_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    lm->run_passes("function(instcombine)");
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_NE(lm->to_ir_string().find("ret i64"), std::string::npos);
+  }
+}
+
 TEST(Phase2PassTest, OverlayFoldMixedConstNonConstSelectLoweringAndGuards) {
   karyo::OverlayMap ov;
   // 0x140002000 -> 0x11223344 (i32 = 287454020)

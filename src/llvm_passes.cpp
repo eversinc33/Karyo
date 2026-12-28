@@ -56,7 +56,7 @@ std::string normalize_instcombine_tokens(const std::string& pipeline) {
       }
       const std::string_view tok(pipeline.data() + i, j - i);
       if (tok == "instcombine") {
-        out.append("instcombine<max-iterations=4>");
+        out.append("instcombine<max-iterations=8;no-verify-fixpoint>");
       } else {
         out.append(tok);
       }

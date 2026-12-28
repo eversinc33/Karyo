@@ -17,6 +17,8 @@
 #include <llvm/IR/IntrinsicInst.h>
 
 #include <algorithm>
+#include <cctype>
+#include <limits>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -181,9 +183,10 @@ PostOptResult ConcolicPostOptimizer::run_minimal() {
   remap_ext_stack_helpers_and_frame();
 
   // 4. Run custom pipeline or lightweight single-pass cleanup (skipping full MBA/GVN/O3 rounds).
-  const std::string pipe = ctx_.opts.post_opt.pipeline.empty()
-                               ? "cleanup_split_phis,function(early-cse,instcombine<max-iterations=4>,adce,simplifycfg)"
-                               : ctx_.opts.post_opt.pipeline;
+  const std::string pipe =
+      ctx_.opts.post_opt.pipeline.empty()
+          ? "cleanup_split_phis,function(early-cse,instcombine<max-iterations=8;no-verify-fixpoint>,adce,simplifycfg)"
+          : ctx_.opts.post_opt.pipeline;
   ctx_.lm.run_passes(pipe, &ctx_.overlay);
 
   // 5. Resolve folded constant indirect calls, strip site bundles if requested, and sync metadata.
@@ -447,16 +450,53 @@ void ConcolicPostOptimizer::remap_ext_stack_helpers_and_frame() {
     }
   }
 
-  // 1. Record `!karyo.local_frame` metadata so typed `inttoptr` stack VAs `[stack_base, stack_top)`
-  // can be localized onto a real `addrspace(0)` frame alloca both here and after any later passes.
-  if (ctx_.opts.fresh_stack && ctx_.opts.stack_base < ctx_.opts.stack_top &&
-      !mod_->getNamedMetadata(intrinsics::kMdLocalFrame)) {
+  // 1. Record `!karyo.local_frame` metadata so typed `inttoptr` stack VAs and escaped concrete
+  // stack-arena call arguments in `[stack_base, stack_top)` can be localized onto a real `addrspace(0)`
+  // frame alloca both here and after any later passes.
+  auto arena_end_va = [](const MemoryArenaSpec& ar) -> VA {
+    return (std::numeric_limits<VA>::max() - ar.base_va < ar.size) ? std::numeric_limits<VA>::max()
+                                                                   : (ar.base_va + ar.size);
+  };
+  auto arena_overlaps_stack = [&](const MemoryArenaSpec& ar) -> bool {
+    if (ar.size == 0) return false;
+    const VA ar_hi = arena_end_va(ar);
+    return ar.base_va < ctx_.opts.stack_top && ar_hi > ctx_.opts.stack_base;
+  };
+  const bool has_concrete_stack_frame = [&]() {
+    if (ctx_.opts.stack_base >= ctx_.opts.stack_top) return false;
+    if (ctx_.opts.fresh_stack) return true;
+    for (size_t i = 0; i < ctx_.arenas.size(); ++i) {
+      if (arena_overlaps_stack(ctx_.arenas[i])) return true;
+    }
+    const std::string sp_nm = (ctx_.arch == Arch::X86_64) ? "RSP" : "ESP";
+    for (const auto& [k, v] : ctx_.opts.initial_regs) {
+      std::string ku = k;
+      for (char& ch : ku)
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+      if (ku == sp_nm && v >= ctx_.opts.stack_base && v <= ctx_.opts.stack_top) {
+        return true;
+      }
+    }
+    return false;
+  }();
+  if (has_concrete_stack_frame && !mod_->getNamedMetadata(intrinsics::kMdLocalFrame)) {
     ir::LocalFrameMeta meta;
     meta.stack_base = ctx_.opts.stack_base;
     meta.stack_top = ctx_.opts.stack_top;
     if (ctx_.stack_alloca_idx >= 0 && live_arena_alloca(static_cast<size_t>(ctx_.stack_alloca_idx))) {
       meta.frame_lo = ctx_.arenas[ctx_.stack_alloca_idx].base_va;
-      meta.frame_hi = meta.frame_lo + ctx_.arenas[ctx_.stack_alloca_idx].size;
+      meta.frame_hi = arena_end_va(ctx_.arenas[ctx_.stack_alloca_idx]);
+    } else if (!ctx_.opts.fresh_stack) {
+      for (size_t i = 0; i < ctx_.arenas.size(); ++i) {
+        const auto& ar = ctx_.arenas[i];
+        if (!arena_overlaps_stack(ar)) continue;
+        if (auto* ai = live_arena_alloca(i)) {
+          meta.frame_lo = ar.base_va;
+          meta.frame_hi = arena_end_va(ar);
+          meta.alloca_name = ai->getName().str();
+          break;
+        }
+      }
     }
     auto* nmd = mod_->getOrInsertNamedMetadata(intrinsics::kMdLocalFrame);
     nmd->addOperand(ir::build_local_frame_md(*lctx_, meta));

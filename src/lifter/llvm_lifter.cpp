@@ -1602,7 +1602,8 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
 
   if (opts.promote_registers && !opts.opt_pipeline.empty()) {
     std::string pipe =
-        "mem2reg,partial_reg_cleanup,instcombine<max-iterations=4>,stack_promote,sroa,instcombine<max-iterations=4>";
+        "mem2reg,partial_reg_cleanup,instcombine<max-iterations=8;no-verify-fixpoint>,stack_promote,sroa,"
+        "instcombine<max-iterations=8;no-verify-fixpoint>";
     if (opts.fold_overlay_constants) {
       pipe += ",overlay_fold";
     }
