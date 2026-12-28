@@ -1,6 +1,6 @@
 # Android 文件静态分析
 
-在电脑上读取 ELF 共享库、DEX 或 APK，不要求手机、ADB、Docker 或 Karyo 原生扩展。入口是独立的 `karyo_android` 包。只读文件，不加载执行库，不向磁盘解压 APK，不修改原文件。原 `karyo` 的 PE 工作区和 LLVM 提升流程不处理 Android 输入。
+在电脑上读取 ELF 共享库、DEX 或 APK，默认不要求手机、ADB、Docker 或 Karyo 原生扩展。入口是独立的 `karyo_android` 包。只读文件，不加载执行库，不向磁盘解压 APK，不修改原文件。原 `karyo` 的 PE 工作区和 LLVM 提升流程不处理 Android 输入。
 
 ## 运行
 
@@ -45,7 +45,7 @@ print(report["il2cpp"], report["warnings"])
 - **指令**：一次指定 `--symbol` 或 `--va`，按顺序最多读取 `--count` 条（默认 16，最多 4096）。多库 APK 必须用 `--member` 指定目标，其余库仍输出索引。VA 是链接时虚拟地址，不是文件偏移或运行时地址。`file_offset` 从所属 ELF 开头计算。仅接受有文件数据的可执行映射。ARM32 函数符号按地址低位区分模式，直接指定偶数 VA 时需 `--mode arm` 或 `--mode thumb`。无符号或符号重名时选 VA。线性列表不是 CFG 或源码。
 - **IL2CPP**：每个 `libil2cpp.so` 与同一 APK 内唯一的 `global-metadata.dat` 建立来源关联。单独 SO 用 `--metadata` 显式配对，不自动搜寻磁盘。只核对公共头魔数、版本和首个表的基本范围，不证明同一构建，不恢复 C# 方法地址。状态有 `missing`、`ambiguous`、`invalid_header`、`unknown_version`、`header_recognized`。已识别版本为 16、19 到 24、27、29、31。
 
-## 可选：将 ARM 整数返回值提升为 LLVM IR
+## 可选：ARM 整数返回值的 LLVM IR 与伪代码
 
 `arm-llvm` 已包含 `android` 的依赖。用 `--symbol` 或 `--va` 选择入口，多库 APK 还要指定 `--member`。`--llvm` 让标准输出只包含经 LLVM 验证的 `.ll` 文本，不含 JSON。
 
@@ -66,7 +66,40 @@ print(report["libraries"][0]["llvm_ir"])
 
 IR 函数固定用前两个通用寄存器作形参：ARM/Thumb 为两个 `i32`（R0、R1），返回 R0；AArch64 为两个 `i64`（X0、X1），返回 X0。IR 只描述整数返回值，不恢复 C 签名或完整机器状态，不执行目标代码，也不使用 JIT 或 Windows PE 后端。
 
-`--count` 覆盖的指令范围内，所有可达路径都必须无环、恢复栈指针并返回到原始链接地址。只支持入口栈指针下方 64 KiB 内偏移固定的私有栈。整数按小端字节读写：可以从已保存的 64 位整数里读一个字节，也可以用两次 32 位写入拼出 64 位结果。读取的每个字节必须在所有到达路径上都有定义。栈地址、返回地址和未知寄存器的保存值只能按原位置和宽度完整恢复。遇到调用、除法、全局或堆内存访问、未知的结果或分支条件、缺失的目标或截断路径时会报错，不输出部分 IR。`!karyo.va` 标注块终结指令对应的链接时地址。
+`--count` 覆盖的指令范围内，默认要求所有可达路径无环。返回前必须恢复栈指针并返回到原始链接地址。只支持入口栈指针下方 64 KiB 内偏移固定的私有栈。整数按小端字节读写：可以从已保存的 64 位整数里读一个字节，也可以用两次 32 位写入拼出 64 位结果。读取的每个字节必须在所有到达路径上都有定义。栈地址、返回地址和未知寄存器的保存值只能按原位置和宽度完整恢复。默认遇到调用、除法、全局或堆内存访问、未知的结果或分支条件、缺失的目标或截断路径时会报错，不输出部分 IR；AArch64 的已知本地直接调用可通过 `inline_depth` 显式内联，详见下文。原生清理前，`!karyo.va` 标注块终结指令对应的链接时地址。
+
+### 展开、原生分析与输出选择
+
+安装 `.[arm-llvm]` 即可提升、静态展开、内联已知本地直接调用和生成定宽整数伪代码。以下选项都会隐式启用提升，无需另设 `lift=True`：
+
+- `unroll=N` / `--unroll N`：默认 0，禁用循环展开。取 1 到 64 时，N 限制每个基本块的访问次数，不是指令数或回边数。无环图仍按原方式处理。含环图必须能静态确定沿途每次条件分支的去向，在固定私有栈、指令范围和展开预算内沿唯一轨迹返回。条件依赖未知输入或超限时直接报错，不猜测路径。
+- `inline_depth=N` / `--inline-depth N`：默认 0，禁用调用内联。AArch64 在 1 到 8 时，只内联所选字节范围内可解析的本地直接 `BL` 调用：调用目标、调用后的续点和被调用函数的返回路径都必须在 `--count` 选中的指令中；保存的链接寄存器必须按调用点恢复，栈指针必须回到调用前状态。每个调用点使用独立的上下文，因此同一个辅助函数被多处调用不会串边。深度超限、间接调用、外部调用、ARM32/Thumb 调用和未知返回地址仍报错，不输出部分 IR。
+- `native=True` / `--native`：将提升后的 IR 交给 Karyo C++ 后端分析和简化。选中库的 `llvm_ir` 改为清理后的 IR，`native` 包含清理前后统计（`before`、`after`）、输入块（`input_blocks`）和调度器候选（`dispatcher_candidates`）。
+- `decompile=True` / `--decompile`：从最终的 `llvm_ir` 生成 `pseudocode`。Python 保留报告及这些字段。命令行的 `--decompile` 和 `--llvm` 互斥，分别只打印伪代码或 IR。省略两者则输出 JSON，可用 `--native` 查看统计。
+
+只有 `native=True` / `--native` 要求从当前源码新构建的 `_karyo_native` 提供 `analyze_android_ir`，缺失或版本不匹配时报错。将构建目录下的 `python` 和源码目录 `python` 加入 `PYTHONPATH`。例如，构建目录为 `build` 时，Windows CMD 用 `set "PYTHONPATH=build\python;python"`，Linux 用 `export PYTHONPATH=build/python:python`。
+
+### 示例：静态展开自编的 tiny_vm
+
+[tiny_vm.S](../examples/android/tiny_vm.S) 将四个操作码放在寄存器中，使用一个固定的私有栈槽。调度块访问五次，最后一次读到结束标记。按上文配置原生扩展后，在仓库根目录运行：
+
+```console
+clang --target=aarch64-linux-android24 -c examples/android/tiny_vm.S -o tiny_vm.o
+ld.lld -shared tiny_vm.o -o tiny_vm.so
+python -m karyo_android tiny_vm.so --symbol tiny_vm --count 19 --unroll 5 --native --decompile
+```
+
+```python
+from karyo_android import analyze
+
+report = analyze("tiny_vm.so", symbol="tiny_vm", count=19, unroll=5,
+                 native=True, decompile=True)
+lib = report["libraries"][0]
+print(lib["pseudocode"])
+print(lib["native"]["before"], lib["native"]["after"])
+```
+
+伪代码的返回表达式为 `(x0 + x1) ^ x1`。本例的 17 → 1 指静态展开后的 LLVM IR 有 17 个基本块，原生清理后剩 1 个，不是原始机器码的块数变化。调度器候选中的状态 PHI 只是线索，不能证明存在 VM。这是整数返回值投影，不是通用 VM 或 Java 反编译器。
 
 ## 回归测试
 
@@ -78,4 +111,4 @@ set "PYTHONPATH=python"
 python -m pytest tests/android -q
 ```
 
-独立的 `android-static` CI 任务在 Windows 和 Linux 上分别安装 `.[android]` 与 `.[arm-llvm]`，不依赖 C++ 后端。只装 `.[android]` 时，依赖未安装的可选测试模块会跳过。ARM 测试用 LLVM 常量传播核对结果，不执行样本或生成的 IR。样例由测试在内存或临时目录生成。Unity 样例只覆盖元数据头与配对状态。原生 C++ 与 Windows Python 套件需要另行构建上游依赖。
+独立的 `android-static` CI 任务在 Windows 和 Linux 上分别安装 `.[android]` 与 `.[arm-llvm]`，不依赖 C++ 后端，也不验证 `--native`。只装 `.[android]` 时，依赖未安装的可选测试模块会跳过。ARM 测试用 LLVM 常量传播核对结果，不执行样本或生成的 IR。样例由测试在内存或临时目录生成。Unity 样例只覆盖元数据头与配对状态。原生 C++ 与 Windows Python 套件需要另行构建上游依赖。

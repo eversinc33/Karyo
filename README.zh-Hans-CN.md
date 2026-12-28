@@ -19,7 +19,9 @@
 
 Windows 运行 `karyo-android.cmd app.apk`，默认输出 JSON。支持 APK、多 DEX、四种 ABI 的 ELF 共享库、指定函数反汇编及 IL2CPP 元数据文件关联。[安装、使用及限制](docs/android.md)。
 
-如需 ARM LLVM IR，先运行 `python -m pip install ".[arm-llvm]"`，再运行 `python -m karyo_android libdemo.so --symbol sum_two --llvm > sum.ll`。分析 APK 时将 `libdemo.so` 换成 `app.apk --member lib/arm64-v8a/libdemo.so`。验证后的 IR 固定接收两个形参（`i32` R0/R1 或 `i64` X0/X1），不推断 C 签名。只分析有限指令范围内无环路径的整数返回值，不执行目标代码，不使用 JIT 或 Windows PE 后端。
+如需 ARM LLVM IR，先运行 `python -m pip install ".[arm-llvm]"`，再运行 `python -m karyo_android libdemo.so --symbol sum_two --llvm > sum.ll`。分析 APK 时将 `libdemo.so` 换成 `app.apk --member lib/arm64-v8a/libdemo.so`。验证后的 IR 固定接收两个形参（`i32` R0/R1 或 `i64` X0/X1），不推断 C 签名。只分析有限指令范围内的整数返回值，默认要求路径无环，不执行目标代码，不使用 JIT 或 Windows PE 后端。
+
+将 `--llvm` 换成 `--decompile` 可输出定宽整数伪代码。`--unroll N` 只接受每次分支均可静态确定、使用固定栈且访问次数不超限的循环。`--inline-depth N`（1..8）可内联选中字节范围内已知的 AArch64 本地直接调用；间接、外部及 ARM32/Thumb 调用仍不支持。仅 `--native` 需要在 `PYTHONPATH` 中加入新构建的 `_karyo_native` 所在目录，用于分析和简化 IR。参见 [tiny_vm 示例](docs/android.md#示例静态展开自编的-tiny_vm)。
 
 ### 特性与架构
 
