@@ -10,6 +10,7 @@
 #include <nanobind/stl/unordered_set.h>
 #include <nanobind/stl/vector.h>
 
+#include <karyo/android_ir.hpp>
 #include <karyo/cobra_mba.hpp>
 #include <karyo/concolic_explorer.hpp>
 #include <karyo/intrinsics.hpp>
@@ -969,6 +970,16 @@ struct NativeTraceLiftResult {
 
 NB_MODULE(_karyo_native, m) {
   m.doc() = "Karyo C++20 native reverse engineering & deobfuscation core";
+
+  nb::class_<karyo::android::ProjectionReport>(m, "AndroidProjectionReport")
+      .def_ro("triple", &karyo::android::ProjectionReport::triple)
+      .def_ro("before", &karyo::android::ProjectionReport::before)
+      .def_ro("after", &karyo::android::ProjectionReport::after)
+      .def_ro("blocks", &karyo::android::ProjectionReport::blocks)
+      .def_ro("dispatcher_candidates", &karyo::android::ProjectionReport::dispatcher_candidates)
+      .def_ro("llvm_ir", &karyo::android::ProjectionReport::llvm_ir);
+  m.def("analyze_android_ir", &karyo::android::analyze_projection, nb::arg("llvm_ir"),
+        nb::call_guard<nb::gil_scoped_release>());
 
   nb::register_exception_translator([](const std::exception_ptr& p, void*) {
     try {

@@ -147,6 +147,7 @@ endforeach()
 karyo_configure_lib(karyo_smt)
 
 add_library(karyo_passes STATIC
+  src/android_ir.cpp
   src/lifter/lifted_module.cpp
   src/lifter/coff_codegen.cpp
   src/lifter/llvm_lifter.cpp
@@ -353,6 +354,7 @@ if(KARYO_BUILD_TESTS)
   target_link_options(karyo_test_pass_plugin PRIVATE ${KARYO_SANITIZER_LINK_FLAGS})
 
   add_executable(karyo_tests
+    tests/cpp/test_android_ir.cpp
     tests/cpp/test_pe_and_overlay.cpp
     tests/cpp/test_disasm_and_cfg.cpp
     tests/cpp/test_sleigh_and_llvm.cpp

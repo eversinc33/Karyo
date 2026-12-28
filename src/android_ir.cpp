@@ -1,0 +1,139 @@
+#include <karyo/android_ir.hpp>
+#include <karyo/llvm_passes.hpp>
+
+#include "ir_inspection.hpp"
+
+#include <llvm/ADT/SCCIterator.h>
+#include <llvm/AsmParser/Parser.h>
+#include <llvm/IR/CFG.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/Support/SourceMgr.h>
+#include <llvm/Support/raw_ostream.h>
+#include <llvm/Transforms/Scalar/DCE.h>
+#include <llvm/Transforms/Scalar/SCCP.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
+
+#include <stdexcept>
+
+namespace karyo::android {
+namespace {
+
+bool pure_scalar(const llvm::Instruction& inst) {
+  if (llvm::isa<llvm::BranchInst, llvm::ReturnInst>(inst)) return true;
+  if (!inst.getType()->isIntegerTy()) return false;
+  if (const auto* call = llvm::dyn_cast<llvm::IntrinsicInst>(&inst)) {
+    using namespace llvm::Intrinsic;
+    const auto id = call->getIntrinsicID();
+    return !call->hasOperandBundles() &&
+           (id == smin || id == smax || id == umin || id == umax || id == fshl || id == fshr || id == bswap ||
+            id == bitreverse || id == ctpop || id == ctlz || id == cttz || id == llvm::Intrinsic::abs);
+  }
+  return (inst.isBinaryOp() && !inst.isIntDivRem()) ||
+         llvm::isa<llvm::PHINode, llvm::SelectInst, llvm::ICmpInst, llvm::ZExtInst, llvm::SExtInst, llvm::TruncInst>(
+             inst);
+}
+
+const llvm::Function& validate(const llvm::Module& mod) {
+  std::string error;
+  llvm::raw_string_ostream diagnostics(error);
+  if (llvm::verifyModule(mod, &diagnostics)) throw std::invalid_argument("Invalid Android IR: " + diagnostics.str());
+  const auto& triple = mod.getTargetTriple();
+  unsigned bits = 0;
+  if (triple == "aarch64-linux-android") {
+    bits = 64;
+  } else if (triple == "armv7-linux-androideabi" || triple == "thumbv7-linux-androideabi") {
+    bits = 32;
+  } else {
+    throw std::invalid_argument("Expected an Android ARM projection triple");
+  }
+  if (!mod.global_empty() || !mod.alias_empty() || !mod.ifunc_empty() || !mod.getModuleInlineAsm().empty()) {
+    throw std::invalid_argument("Unexpected global state in Android projection");
+  }
+  const llvm::Function* fn = nullptr;
+  for (const auto& function : mod) {
+    if (function.isDeclaration() && function.isIntrinsic()) continue;
+    if (fn || function.isDeclaration() || function.isVarArg() || function.arg_size() != 2 ||
+        !function.getReturnType()->isIntegerTy(bits) || !function.getArg(0)->getType()->isIntegerTy(bits) ||
+        !function.getArg(1)->getType()->isIntegerTy(bits)) {
+      throw std::invalid_argument("Expected a single two-register Android integer projection");
+    }
+    fn = &function;
+  }
+  if (!fn || fn->size() > 1024 || fn->getInstructionCount() > 100000) {
+    throw std::invalid_argument("Missing or oversized Android projection");
+  }
+  size_t reachable = 0;
+  for (auto it = llvm::scc_begin(fn); !it.isAtEnd(); ++it) {
+    if (it.hasCycle()) throw std::invalid_argument("Android projection must be acyclic");
+    reachable += it->size();
+  }
+  if (reachable != fn->size()) throw std::invalid_argument("Unreachable Android projection block");
+  for (const auto& block : *fn) {
+    for (const auto& inst : block) {
+      if (!pure_scalar(inst)) throw std::invalid_argument("Unsupported Android projection instruction");
+      for (const auto& operand : inst.operands()) {
+        const auto* v = operand.get();
+        if (llvm::isa<llvm::BasicBlock>(v) || (llvm::isa<llvm::IntrinsicInst>(inst) && llvm::isa<llvm::Function>(v))) {
+          continue;
+        }
+        if (!v->getType()->isIntegerTy() || v->getType()->getIntegerBitWidth() > 256 ||
+            !llvm::isa<llvm::ConstantInt, llvm::Argument, llvm::Instruction>(v)) {
+          throw std::invalid_argument("Expected defined integer operands in Android projection");
+        }
+      }
+    }
+  }
+  return *fn;
+}
+
+void simplify(llvm::Module& mod) {
+  // Only use target-independent transforms. No PE data layout, x86 flags or host code generation.
+  passes::propagate_branch_conditions(mod);
+  passes::simplify_mba(mod);
+  llvm::LoopAnalysisManager loops;
+  llvm::FunctionAnalysisManager functions;
+  llvm::CGSCCAnalysisManager components;
+  llvm::ModuleAnalysisManager modules;
+  llvm::PassBuilder builder;
+  builder.registerModuleAnalyses(modules);
+  builder.registerCGSCCAnalyses(components);
+  builder.registerFunctionAnalyses(functions);
+  builder.registerLoopAnalyses(loops);
+  builder.crossRegisterProxies(loops, functions, components, modules);
+  llvm::FunctionPassManager pipeline;
+  pipeline.addPass(llvm::SCCPPass());
+  pipeline.addPass(llvm::SimplifyCFGPass());
+  pipeline.addPass(llvm::DCEPass());
+  for (auto& fn : mod) {
+    if (!fn.isDeclaration()) pipeline.run(fn, functions);
+  }
+}
+
+}  // namespace
+
+ProjectionReport analyze_projection(const std::string& llvm_ir) {
+  if (llvm_ir.size() > 16 * 1024 * 1024 || llvm_ir.find('\0') != std::string::npos) {
+    throw std::invalid_argument("Invalid Android projection text or size");
+  }
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic diagnostic;
+  auto mod = llvm::parseAssemblyString(llvm_ir, diagnostic, context);
+  if (!mod) throw std::invalid_argument("Cannot parse Android IR: " + diagnostic.getMessage().str());
+  const auto& fn = validate(*mod);
+  ProjectionReport report;
+  report.triple = mod->getTargetTriple();
+  report.before = ir::module_metrics(*mod);
+  report.blocks = ir::inspect_function(fn);
+  report.dispatcher_candidates = passes::find_dispatchers(*mod);
+  simplify(*mod);
+  validate(*mod);
+  report.after = ir::module_metrics(*mod);
+  llvm::raw_string_ostream output(report.llvm_ir);
+  mod->print(output, nullptr);
+  return report;
+}
+
+}  // namespace karyo::android

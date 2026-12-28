@@ -5,6 +5,7 @@
 #include <karyo/llvm_passes.hpp>
 #include <karyo/win32_abi_db.hpp>
 
+#include "ir_inspection.hpp"
 #include "passes/cfg_rewrite.hpp"
 
 #include <llvm/ADT/DenseSet.h>
@@ -180,14 +181,18 @@ bool apply_redirect_branch(llvm::Function* fn, llvm::Instruction* I, const std::
 }  // namespace
 
 std::vector<IRBasicBlockInfo> LiftedModule::inspect_blocks() const {
-  std::vector<IRBasicBlockInfo> out;
   const llvm::Function* fn = primary_defined_function(*mod_, func_name_);
-  if (!fn) return out;
+  if (!fn) return {};
+  return ir::inspect_function(*fn);
+}
 
-  llvm::ModuleSlotTracker mst(mod_.get());
+std::vector<IRBasicBlockInfo> ir::inspect_function(const llvm::Function& function) {
+  std::vector<IRBasicBlockInfo> out;
+  const llvm::Function* fn = &function;
+  llvm::ModuleSlotTracker mst(fn->getParent());
   mst.incorporateFunction(*fn);
 
-  const unsigned karyo_va_kind = ctx_->getMDKindID(intrinsics::kMdVa);
+  const unsigned karyo_va_kind = fn->getContext().getMDKindID(intrinsics::kMdVa);
 
   // Map Instruction* -> (bb_index, inst_index) for operand def references
   std::unordered_map<const llvm::Instruction*, std::pair<uint32_t, uint32_t>> inst_pos;
@@ -237,7 +242,7 @@ std::vector<IRBasicBlockInfo> LiftedModule::inspect_blocks() const {
         if (md->getNumOperands() >= 1) {
           if (const auto* cam = llvm::dyn_cast<llvm::ConstantAsMetadata>(md->getOperand(0))) {
             if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cam->getValue())) {
-              iinfo.va = ci->getZExtValue();
+              if (ci->getBitWidth() <= 64) iinfo.va = ci->getZExtValue();
             }
           }
         }

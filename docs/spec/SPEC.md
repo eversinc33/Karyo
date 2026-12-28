@@ -23,6 +23,11 @@
 - Only fixed private stack offsets in `[entry SP - 65536, entry SP)` are modeled. Integer stores replace exactly their little-endian bytes. A narrower, wider or overlapping integer load requires every requested byte to be defined on every incoming path. Merge differing known bytes in SSA. Spilled symbolic addresses and unavailable registers can only be restored as intact values of the original width at the original offset, never read as integers or reconstructed from fragments.
 - Internal `arm_ops.lower(builder, opcode: str, args: list, bits: int)` emits a single scalar P-Code value via llvmlite.ir. Inputs are LLVM integers in operand order. The output is an integer of exactly the requested bit width. Reject unsupported operations with ValueError. Control flow, memory, registers and the public API are owned by the lifter, not by the integer operators.
 
+### Native ARM projection analysis
+
+- The optional C++ entry point `karyo::android::analyze_projection` (nanobind: `_karyo_native.analyze_android_ir`) consumes verified textual ARM projections. It never routes Android through a PE `Project`, stamps a Windows data layout or invents an x86 `Arch`. The caller supplies one defined two-argument integer function with the exact ARM/Thumb/AArch64 Android triple and matching word width. Only scalar integer operations, selected pure LLVM integer intrinsics, branches and returns are accepted. Globals, indirect calls, memory, explicit undef/poison operands, unreachable blocks and cycles are rejected.
+- The input report retains the structured CFG/SSA, terminator VA metadata, input and output metrics, and integer-PHI dispatcher candidates. Candidates are hints, not VM identification. Karyo branch propagation and MBA simplification precede target-independent SCCP, CFG simplification and DCE. Verify again before returning simplified LLVM text. The projection envelope is 16 MiB of text, 1,024 blocks and 100,000 instructions. No code generation or execution.
+
 ## 1. Vision & Goals
 
 Karyo bridges static disassemblers and compiler/SMT toolchains for automated Windows x86/x86-64 deobfuscation.

@@ -1,0 +1,137 @@
+#include <gtest/gtest.h>
+
+#include <karyo/android_ir.hpp>
+
+#include <algorithm>
+#include <stdexcept>
+#include <string>
+
+namespace {
+using karyo::android::analyze_projection;
+
+constexpr char kArm[] = "armv7-linux-androideabi";
+constexpr char kThumb[] = "thumbv7-linux-androideabi";
+constexpr char kA64[] = "aarch64-linux-android";
+constexpr char kAdd32[] = R"(
+define i32 @sum(i32 %a, i32 %b) {
+  %r = add i32 %a, %b
+  ret i32 %r
+})";
+constexpr char kAdd64[] = R"(
+define i64 @sum(i64 %a, i64 %b) {
+  %r = add i64 %a, %b
+  ret i64 %r
+})";
+
+std::string module_ir(const std::string& triple, const std::string& definitions) {
+  return "target triple = \"" + triple + "\"\n" + definitions;
+}
+
+TEST(AndroidProjectionTest, AcceptsRegisterWidthForEachTriple) {
+  for (const auto* triple : {kArm, kThumb, kA64}) {
+    SCOPED_TRACE(triple);
+    const auto report = analyze_projection(module_ir(triple, std::string(triple) == kA64 ? kAdd64 : kAdd32));
+    EXPECT_EQ(report.triple, triple);
+    EXPECT_EQ(report.before.block_count, 1u);
+    EXPECT_EQ(report.before.insn_count, 2u);
+    const auto reread = analyze_projection(report.llvm_ir);
+    EXPECT_EQ(reread.triple, triple);
+    EXPECT_EQ(reread.before.block_count, report.after.block_count);
+    EXPECT_EQ(reread.before.insn_count, report.after.insn_count);
+  }
+}
+
+TEST(AndroidProjectionTest, PreservesInputCfgAndVaAcrossSimplification) {
+  const auto report = analyze_projection(module_ir(kA64, R"(
+define i64 @choose(i64 %a, i64 %b) {
+entry:
+  %dead = xor i64 %a, %b
+  br i1 true, label %left, label %right, !karyo.va !0
+left:
+  ret i64 %a, !karyo.va !1
+right:
+  ret i64 %b, !karyo.va !2
+}
+!0 = !{i64 4294967296}
+!1 = !{i64 4294967300}
+!2 = !{i64 4294967304}
+)"));
+  EXPECT_EQ(report.before.block_count, 3u);
+  EXPECT_EQ(report.before.insn_count, 4u);
+  ASSERT_EQ(report.blocks.size(), 3u);
+  const auto& entry = report.blocks.front();
+  EXPECT_EQ(entry.va, 0x100000000ULL);
+  EXPECT_TRUE(entry.preds.empty());
+  EXPECT_EQ(entry.succs.size(), 2u);
+  for (unsigned i : {1u, 2u}) {
+    const auto& exit = report.blocks[i];
+    EXPECT_EQ(exit.va, 0x100000000ULL + 4 * i);
+    EXPECT_EQ(std::count(entry.succs.begin(), entry.succs.end(), exit.name), 1);
+    ASSERT_EQ(exit.preds.size(), 1u);
+    EXPECT_EQ(exit.preds.front(), entry.name);
+    EXPECT_TRUE(exit.succs.empty());
+  }
+  EXPECT_GT(report.after.block_count, 0u);
+  EXPECT_LT(report.after.block_count, report.before.block_count);
+  EXPECT_GT(report.after.insn_count, 0u);
+  EXPECT_LT(report.after.insn_count, report.before.insn_count);
+}
+
+TEST(AndroidProjectionTest, RejectsWrongTripleOrSignature) {
+  EXPECT_THROW(analyze_projection(module_ir("x86_64-linux-android", kAdd64)), std::invalid_argument);
+  EXPECT_THROW(analyze_projection(module_ir(kArm, kAdd64)), std::invalid_argument);
+  EXPECT_THROW(analyze_projection(module_ir(kThumb, kAdd64)), std::invalid_argument);
+  EXPECT_THROW(analyze_projection(module_ir(kA64, kAdd32)), std::invalid_argument);
+  for (const auto* fn :
+       {"define i32 @f(i32 %a) { ret i32 %a }", "define i32 @f(i32 %a, i32 %b, i32 %c) { ret i32 %a }",
+        "define i32 @f(i32 %a, i32 %b, ...) { ret i32 %a }", "define i32 @f(i64 %a, i32 %b) { ret i32 %b }",
+        "define i32 @f(i32 %a, i64 %b) { ret i32 %a }", "define i64 @f(i32 %a, i32 %b) { ret i64 0 }"}) {
+    SCOPED_TRACE(fn);
+    EXPECT_THROW(analyze_projection(module_ir(kArm, fn)), std::invalid_argument);
+  }
+}
+
+TEST(AndroidProjectionTest, RejectsInvalidModules) {
+  EXPECT_THROW(analyze_projection(module_ir(kArm, "define i32 @broken(")), std::invalid_argument);
+  EXPECT_THROW(analyze_projection(module_ir(kArm, "")), std::invalid_argument);
+  EXPECT_THROW(
+      analyze_projection(module_ir(kArm, std::string(kAdd32) + "\ndefine i32 @other(i32 %a, i32 %b) { ret i32 %a }")),
+      std::invalid_argument);
+  // Parses, but the PHI omits one incoming edge.
+  const auto bad_phi = module_ir(kArm, R"(
+  define i32 @f(i32 %a, i32 %b) {
+  entry:
+    %c = icmp eq i32 %a, %b
+    br i1 %c, label %join, label %other
+  other:
+    br label %join
+  join:
+    %v = phi i32 [ %a, %entry ]
+    ret i32 %v
+  })");
+  EXPECT_THROW(analyze_projection(bad_phi), std::invalid_argument);
+}
+
+TEST(AndroidProjectionTest, RejectsCyclesAndUnreachableBlocks) {
+  const auto loop = module_ir(kArm, R"(
+  define i32 @f(i32 %a, i32 %b) {
+    br label %loop
+  loop:
+    %c = icmp eq i32 %a, %b
+    br i1 %c, label %loop, label %done
+  done:
+    ret i32 %a
+  })");
+  EXPECT_THROW(analyze_projection(loop), std::invalid_argument);
+  EXPECT_THROW(analyze_projection(module_ir(kArm, "define i32 @f(i32 %a, i32 %b) { ret i32 %a extra: ret i32 %b }")),
+               std::invalid_argument);
+}
+
+TEST(AndroidProjectionTest, RejectsMemoryAndUndefinedValues) {
+  for (const auto* body : {"%slot = alloca i32\n ret i32 %a", "ret i32 undef", "ret i32 poison"}) {
+    SCOPED_TRACE(body);
+    const auto ir = module_ir(kArm, std::string("define i32 @f(i32 %a, i32 %b) {\n") + body + "\n}");
+    EXPECT_THROW(analyze_projection(ir), std::invalid_argument);
+  }
+}
+}  // namespace

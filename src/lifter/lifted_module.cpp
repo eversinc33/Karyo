@@ -1,5 +1,7 @@
 #include "lifter_internal.hpp"
 
+#include "../ir_inspection.hpp"
+
 #include <karyo/intrinsics.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
@@ -806,8 +808,12 @@ bool LiftedModule::is_trace_slice() const {
 }
 
 IRMetrics LiftedModule::metrics() const {
+  return ir::module_metrics(*mod_);
+}
+
+IRMetrics ir::module_metrics(const llvm::Module& module) {
   IRMetrics m;
-  for (const auto& F : *mod_) {
+  for (const auto& F : module) {
     if (F.isDeclaration()) continue;
     for (const auto& BB : F) {
       ++m.block_count;
