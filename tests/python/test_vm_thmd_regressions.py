@@ -226,8 +226,8 @@ def test_locked_vmctx_scratch_arena_vpc_dispatcher(tmp_path: Path) -> None:
         num_args=2,
         memory=karyo.ConcolicMemorySpec(
             arenas=[
-                karyo.MemoryArena("vmctx", vmctx_va, vmctx_size, thread_private=True),
-                karyo.MemoryArena("vm_scratch", scratch_va, 8, thread_private=True),
+                karyo.MemoryArena("vmctx", vmctx_va, vmctx_size, thread_private=True, assume_isolated=True),
+                karyo.MemoryArena("vm_scratch", scratch_va, 8, thread_private=True, assume_isolated=True),
             ],
         ),
         node_key=karyo.NodeKeySpec(

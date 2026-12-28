@@ -77,6 +77,7 @@ inline constexpr llvm::StringLiteral kStackAllocaPrefix("karyo_stack");
 inline constexpr llvm::StringLiteral kBundleSiteRet("karyo.ret");
 inline constexpr llvm::StringLiteral kBundleSiteRsp("karyo.rsp");
 inline constexpr llvm::StringLiteral kBundleSiteRegs("karyo.regs");
+inline constexpr llvm::StringLiteral kBundleSiteMem("karyo.mem");
 
 inline constexpr llvm::StringLiteral kMdLocalFrame("karyo.local_frame");
 inline constexpr llvm::StringLiteral kMdImageBounds("karyo.image_bounds");

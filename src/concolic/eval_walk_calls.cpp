@@ -1,4 +1,5 @@
 #include "eval_walk.hpp"
+#include "site_mem_bundle.hpp"
 
 #include <karyo/win32_abi_db.hpp>
 #include <karyo/x86_reg_layout.hpp>
@@ -1471,7 +1472,13 @@ bool EvalWalk::recover_site_mem(uint64_t site_id, VA va, const std::vector<uint8
   WalkNode* node = find_site_node(site_id);
   if (!node || !node->term.open_site || bytes.empty()) return false;
   if (bytes.size() - 1 > UINT64_MAX - va) return false;
-  if (!env_.is_local_stack_va(va) || !env_.is_local_stack_va(va + bytes.size() - 1)) return false;
+  if (bytes.size() > std::numeric_limits<uint32_t>::max()) return false;
+  if (!env_.is_local_stack_va(va) || !env_.is_local_stack_va(va + bytes.size() - 1)) {
+    const int aidx = env_.find_arena_index(va, static_cast<uint32_t>(bytes.size()));
+    const bool in_non_stack_arena = (aidx >= 0 && aidx != env_.stack_alloca_idx());
+    const bool in_fixed_key = is_fixed_mem_key_range(env_, va, bytes.size());
+    if (!in_non_stack_arena && !in_fixed_key) return false;
+  }
 
   WalkOpenIndirect& site = *node->term.open_site;
   bool wrote_any = false;

@@ -677,6 +677,26 @@ llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, const llvm::D
           }
           return acc;
         }
+        // Constant-operand form of `(x ^ C) + 2*(x & C) -> x + C`:
+        // `(x ^ C) + ((2*x) & (2*C)) -> x + C`, guarded against `undef` duplication.
+        const llvm::APInt *c_xor = nullptr, *c_and = nullptr;
+        if (match(terms[i], m_c_Xor(m_Value(x), m_APInt(c_xor))) &&
+            match(terms[j], m_c_And(m_Value(inner), m_APInt(c_and))) && *c_and == c_xor->shl(1) && match_2x(inner, a) &&
+            a == x) {
+          auto* xi = llvm::dyn_cast<llvm::Instruction>(terms[i]);
+          auto* ai = llvm::dyn_cast<llvm::Instruction>(terms[j]);
+          auto* ii = llvm::dyn_cast<llvm::Instruction>(inner);
+          const bool safe = llvm::isGuaranteedNotToBeUndef(x, nullptr, I, &DT) ||
+                            (xi && xi->hasOneUse() && ai && ai->hasOneUse() && ii && ii->hasOneUse());
+          if (safe) {
+            llvm::Value* acc = B.CreateAdd(x, llvm::ConstantInt::get(I->getType(), *c_xor));
+            for (size_t k = 0; k < terms.size(); ++k) {
+              if (k == i || k == j) continue;
+              acc = B.CreateAdd(acc, terms[k]);
+            }
+            return acc;
+          }
+        }
       }
     }
   }
@@ -773,6 +793,45 @@ llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, const llvm::D
         if (auto* r = try_sub_or(na, b0, nb, a1)) return r;
         if (auto* r = try_sub_or(b0, na, a1, nb)) return r;
         if (auto* r = try_sub_or(b0, na, nb, a1)) return r;
+      }
+    }
+    // Exact bitwise difference identity: `(x & ~y) - (~x & y) -> x - y` (including `x - 1 == ~(-x)`),
+    // guarded against `undef` duplication when intermediates escape.
+    if (auto* a0 = llvm::dyn_cast<llvm::BinaryOperator>(lhs); a0 && a0->getOpcode() == llvm::Instruction::And) {
+      if (auto* a1 = llvm::dyn_cast<llvm::BinaryOperator>(rhs); a1 && a1->getOpcode() == llvm::Instruction::And) {
+        const bool ands_excl = a0->hasOneUse() && a1->hasOneUse();
+        auto try_bit_diff = [&](llvm::Value* cx, llvm::Value* cny, llvm::Value* cnx, llvm::Value* cy) -> llvm::Value* {
+          if (!is_not_of(cny, cy) || !is_not_of(cnx, cx)) return nullptr;
+          const bool noundef = llvm::isGuaranteedNotToBeUndef(cx, nullptr, I, &DT) &&
+                               llvm::isGuaranteedNotToBeUndef(cy, nullptr, I, &DT);
+          const bool cone_excl = ands_excl && is_not_undef_or_one_use(cx, cnx) && is_not_undef_or_one_use(cy, cny);
+          return (noundef || cone_excl) ? B.CreateSub(cx, cy) : nullptr;
+        };
+        llvm::Value *l0 = a0->getOperand(0), *l1 = a0->getOperand(1), *r0 = a1->getOperand(0), *r1 = a1->getOperand(1);
+        if (auto* r = try_bit_diff(l0, l1, r0, r1)) return r;
+        if (auto* r = try_bit_diff(l0, l1, r1, r0)) return r;
+        if (auto* r = try_bit_diff(l1, l0, r0, r1)) return r;
+        if (auto* r = try_bit_diff(l1, l0, r1, r0)) return r;
+      }
+    }
+    // Constant-operand form of `(x ^ C) - 2*(~x & C) -> x - C`:
+    // `(x ^ C) - (((2*x) & (2*C)) ^ (2*C)) -> x - C`, guarded against `undef` duplication.
+    {
+      const llvm::APInt *c_xor = nullptr, *c_r1 = nullptr, *c_r2 = nullptr;
+      llvm::Value *and_v = nullptr, *shl_v = nullptr;
+      if (match(lhs, m_c_Xor(m_Value(x), m_APInt(c_xor))) && match(rhs, m_c_Xor(m_Value(and_v), m_APInt(c_r1))) &&
+          *c_r1 == c_xor->shl(1) && match(and_v, m_c_And(m_Value(shl_v), m_APInt(c_r2))) && *c_r2 == *c_r1 &&
+          match_2x(shl_v, a) && a == x) {
+        auto* li = llvm::dyn_cast<llvm::Instruction>(lhs);
+        auto* ri = llvm::dyn_cast<llvm::Instruction>(rhs);
+        auto* ai = llvm::dyn_cast<llvm::Instruction>(and_v);
+        auto* si = llvm::dyn_cast<llvm::Instruction>(shl_v);
+        const bool safe =
+            llvm::isGuaranteedNotToBeUndef(x, nullptr, I, &DT) ||
+            (li && li->hasOneUse() && ri && ri->hasOneUse() && ai && ai->hasOneUse() && si && si->hasOneUse());
+        if (safe) {
+          return B.CreateSub(x, llvm::ConstantInt::get(I->getType(), *c_xor));
+        }
       }
     }
     // Reassociated constant-XOR form of `(X ^ b) - 2*(~X & b) == X - b` where `X = a ^ C`:

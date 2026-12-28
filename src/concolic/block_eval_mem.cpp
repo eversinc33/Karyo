@@ -1593,6 +1593,166 @@ void BlockEvaluator::invalidate_symbolic_store_mem(const EvalVal& addr, uint32_t
     }
   }
 
+  // Invalidate cached bytes in any user memory arena that `addr` may alias (never leaving stale
+  // arena reads across symbolic-offset stores such as `vmctx + %sym_off`).
+  const int stk_idx = opts.fresh_stack ? ctx_.env.stack_alloca_idx() : -1;
+  const auto& arenas = ctx_.env.arenas();
+  const unsigned pbits = ctx_.env.ptr_bits();
+  const uint64_t pmask = (pbits >= 64) ? ~uint64_t{0} : ((uint64_t{1} << pbits) - 1);
+  auto collect_arena_overlaps = [&](VA raw_va, uint32_t acc_sz, VA ar_lo, VA ar_hi,
+                                    std::vector<std::pair<VA, VA>>& out) {
+    if (acc_sz == 0 || ar_lo >= ar_hi) return;
+    const VA va = raw_va & pmask;
+    const auto add_win = [&](VA wlo, VA whi) {
+      if (wlo < ar_hi && whi > ar_lo) {
+        out.emplace_back(std::max(wlo, ar_lo), std::min(whi, ar_hi));
+      }
+    };
+    if (va <= pmask - static_cast<uint64_t>(acc_sz)) {
+      add_win(va, va + acc_sz);
+    } else {
+      // Address range wraps past `pmask` (e.g. x86-32 wrap or u64 wrap).
+      const uint64_t tail = (pmask - va) + 1;
+      add_win(va, (pbits >= 64) ? UINT64_MAX : (pmask + 1));
+      if (acc_sz > tail) add_win(0, static_cast<uint64_t>(acc_sz) - tail);
+    }
+  };
+  const ValueFacts::Constraints* arena_path_ptr = nullptr;
+  ValueId arena_exp_addr = 0;
+  ValueId arena_exp_no_sb = 0;
+  std::optional<std::vector<uint64_t>> arena_exact_addrs;
+  bool arena_exact_computed = false;
+  auto ensure_arena_exact = [&]() {
+    if (arena_exact_computed) return;
+    arena_exact_computed = true;
+    arena_exp_addr = expand_addr_with_align16_sb(addr.id, arena_path_ptr, &arena_exp_no_sb);
+    if (auto vals = ctx_.facts.values(arena_exp_addr, 16, arena_path_ptr); vals && !vals->empty()) {
+      arena_exact_addrs = std::move(*vals);
+    }
+  };
+  auto may_alias_arena = [&](size_t ar_idx, VA ar_lo, VA ar_hi, bool assume_isolated) -> bool {
+    if (auto c = ctx_.graph.constant_of(addr.id)) {
+      std::vector<std::pair<VA, VA>> ov;
+      collect_arena_overlaps(*c, sz, ar_lo, ar_hi, ov);
+      return !ov.empty();
+    }
+    // Check if `[addr, addr + sz)` is mathematically proven to lie strictly inside another disjoint
+    // arena without straddling past `o_hi` (restricting start addresses to `< o_hi - (sz - 1)`).
+    if (sz > 0) {
+      for (size_t j = 0; j < arenas.size(); ++j) {
+        if (j == ar_idx || static_cast<int>(j) == stk_idx) continue;
+        const auto& o = arenas[j];
+        if (o.size < sz || o.base_va > UINT64_MAX - o.size) continue;
+        const VA o_lo = o.base_va;
+        const VA o_hi = o.base_va + o.size;
+        if (o_hi <= ar_lo || o_lo >= ar_hi) {
+          std::vector<std::pair<VA, VA>> tmp;
+          if (try_bound_stack_store_ranges(ctx_.graph, addr.id, sz, 0, o_lo, o_hi - (sz - 1), pbits, tmp)) {
+            return false;
+          }
+        }
+      }
+      if (opts.fresh_stack && (ar_hi <= stk_lo || ar_lo >= stk_guard_hi) && stk_guard_hi - stk_lo >= sz) {
+        std::vector<std::pair<VA, VA>> tmp;
+        if (try_bound_stack_store_ranges(ctx_.graph, addr.id, sz, ctx_.stack_base_val, stk_lo, stk_guard_hi - (sz - 1),
+                                         pbits, tmp)) {
+          return false;
+        }
+      }
+    }
+    if (!assume_isolated || ar_lo < 0x10000ULL) return true;
+    // For `assume_isolated` arenas, only skip invalidation when `addr` is a strictly affine
+    // `ADD`/`SUB` offset from a single non-arena entry root (`StackBase`/`CallerStackBase`/
+    // `EntryArg`/`EntryReg`) with small constant displacements (`|disp| < 0x10000`), failing
+    // closed on any shift/mul/cast/bitwise/select/phi/load/call or multi-root expression.
+    size_t num_base_roots = 0;
+    std::vector<std::pair<ValueId, unsigned>> wl{{addr.id, 0u}};
+    while (!wl.empty()) {
+      const auto [cur, depth] = wl.back();
+      wl.pop_back();
+      if (depth > 16u || cur == 0 || cur >= ctx_.graph.size()) return true;
+      const ValueGraph::Node& n = ctx_.graph.node(cur);
+      if (n.kind == ValueGraph::Kind::Constant) {
+        const uint64_t u = n.imm & pmask;
+        const uint64_t neg = (~u + 1) & pmask;
+        if (u >= 0x10000ULL && neg >= 0x10000ULL) return true;
+        continue;
+      }
+      if (n.kind == ValueGraph::Kind::Unknown) {
+        auto oit = ctx_.unknown_origins.find(cur);
+        if (oit == ctx_.unknown_origins.end()) return true;
+        switch (oit->second.kind) {
+          case UnknownOrigin::Kind::StackBase:
+          case UnknownOrigin::Kind::CallerStackBase:
+          case UnknownOrigin::Kind::EntryArg:
+          case UnknownOrigin::Kind::EntryReg:
+            if (++num_base_roots > 1) return true;
+            continue;
+          default:
+            return true;
+        }
+      }
+      const auto opc = static_cast<ghidra::OpCode>(n.opcode);
+      if (n.kind == ValueGraph::Kind::Op && n.bits == pbits &&
+          (opc == ghidra::CPUI_INT_ADD || opc == ghidra::CPUI_INT_SUB) && n.a != 0 && n.b != 0) {
+        wl.emplace_back(n.a, depth + 1u);
+        wl.emplace_back(n.b, depth + 1u);
+        continue;
+      }
+      return true;
+    }
+    return num_base_roots != 1;
+  };
+  auto invalidate_arena_win = [&](VA lo, VA hi, bool caller_written) {
+    if (lo >= hi) return;
+    materialize_partial_mem_stack_ptrs(state_, meta_, ctx_.graph, ctx_.stack_derived_values, ctx_.stack_base_val,
+                                       ctx_.caller_stack_base_val, ctx_.env, lo, hi - lo);
+    state_.mark_mem_opaque(lo, hi, /*mark_unset=*/true, /*log=*/nullptr, caller_written);
+    bool overlapped = false;
+    erase_va_range(meta_.mem_stack_ptr, lo, hi - lo, &overlapped);
+    if (overlapped && opts.fresh_stack) meta_.sym_stack_ptr_spilled = true;
+  };
+
+  for (size_t i = 0; i < arenas.size(); ++i) {
+    if (static_cast<int>(i) == stk_idx) continue;
+    const auto& ar = arenas[i];
+    if (ar.size == 0 || ar.base_va > UINT64_MAX - ar.size) continue;
+    const VA ar_lo = ar.base_va;
+    const VA ar_hi = ar.base_va + ar.size;
+    if (!may_alias_arena(i, ar_lo, ar_hi, ar.assume_isolated)) continue;
+
+    ensure_arena_exact();
+    bool narrowed = false;
+    if (arena_exact_addrs) {
+      narrowed = true;
+      const bool caller_written = (arena_exact_addrs->size() <= 4 && sz <= 16);
+      std::vector<std::pair<VA, VA>> ovs;
+      for (VA sva : *arena_exact_addrs) {
+        collect_arena_overlaps(sva, sz, ar_lo, ar_hi, ovs);
+      }
+      for (const auto& [lo, hi] : ovs) {
+        invalidate_arena_win(lo, hi, caller_written);
+      }
+    }
+    if (!narrowed) {
+      std::vector<std::pair<VA, VA>> ranges;
+      if (try_bound_stack_store_ranges(ctx_.graph, addr.id, sz, /*stack_base_val=*/0, ar_lo, ar_hi, pbits, ranges) ||
+          (arena_exp_no_sb != addr.id &&
+           try_bound_stack_store_ranges(ctx_.graph, arena_exp_no_sb, sz, /*stack_base_val=*/0, ar_lo, ar_hi, pbits,
+                                        ranges))) {
+        narrowed = true;
+        const bool caller_written = (sz <= 16 && ranges.size() == 1 && ranges[0].second > ranges[0].first &&
+                                     (ranges[0].second - ranges[0].first) <= 16ULL);
+        for (const auto& [rlo, rhi] : ranges) {
+          invalidate_arena_win(rlo, rhi, caller_written);
+        }
+      }
+    }
+    if (!narrowed) {
+      invalidate_arena_win(ar_lo, ar_hi, /*caller_written=*/false);
+    }
+  }
+
   if (opts.memory.symbolic_store_invalidates_writable) {
     meta_.writable_image_invalidated = true;
   }

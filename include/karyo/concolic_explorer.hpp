@@ -367,9 +367,9 @@ struct ConcolicIndirectSpec {
   uint32_t max_refine_blocks = 16384;
   /// Probe pending indirect sites with unknown `RSP` via a fast cloned optimization pass during `resume()`.
   bool recover_rsp_on_resume = true;
-  /// Opt-in: recover proven constant symbolic GPRs (via `"karyo.regs"` operand bundles) alongside
-  /// `RSP` during indirect refinement and `resume()` (filtered by key-aware ancestor compatibility
-  /// on cycle-closing sites).
+  /// Opt-in: recover proven constant symbolic GPRs (via `"karyo.regs"`) and non-stack
+  /// `MemoryArena` slots (via `"karyo.mem"`) alongside `RSP` during indirect refinement and
+  /// `resume()` (filtered by key-aware ancestor compatibility on cycle-closing sites).
   bool recover_regs = false;
   /// Opt-in: when true, indirect refinement and resume state recovery run pre-GVN + post-GVN
   /// `passes::fold_luts` on a fresh coalesced clone from `raw_mod` when fast clone optimization
@@ -399,10 +399,10 @@ struct ConcolicPostOptSpec {
   /// Anchor arena allocas across Round-1 SROA and re-home dynamic arena-derived `addrspace(1)`
   /// accesses (e.g. `rep stosb` or indexed stack buffers) onto their arena allocas.
   bool attach_dynamic_arena_accesses = true;
-  /// When true, retain internal `"karyo.ret"` / `"karyo.rsp"` / `"karyo.regs"` operand bundles on
-  /// open indirect transfer sites in the returned IR so caller-side optimization passes can simplify
-  /// predicates before passing the module back to `resume(resume_ir=...)`. Strip them before final
-  /// emission with `passes::strip_site_bundles` (`"strip_site_bundles"`).
+  /// When true, retain internal `"karyo.ret"` / `"karyo.rsp"` / `"karyo.regs"` / `"karyo.mem"`
+  /// operand bundles on open indirect transfer sites in the returned IR so caller-side optimization
+  /// passes can simplify predicates before passing the module back to `resume(resume_ir=...)`.
+  /// Strip them before final emission with `passes::strip_site_bundles` (`"strip_site_bundles"`).
   bool keep_site_bundles = false;
 };
 

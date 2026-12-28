@@ -154,6 +154,10 @@ bool collect_open_site_demand_loads(const llvm::Function& cfn, llvm::DenseSet<co
         for (size_t i = 1; i < regs_b->Inputs.size(); i += 2)
           push_val(regs_b->Inputs[i].get());
       }
+      if (auto mem_b = call->getOperandBundle(intrinsics::kBundleSiteMem)) {
+        for (size_t i = 2; i < mem_b->Inputs.size(); i += 3)
+          push_val(mem_b->Inputs[i].get());
+      }
     }
   }
   if (!found_site) return true;
@@ -813,8 +817,9 @@ class ExplorerSession {
       }
     }
 
-    // Recover constant RSP (and opt-in constant GPRs via `recover_regs` / shadow-stack slots)
-    // from `"karyo.rsp"` / `"karyo.regs"` operand bundles and reaching stack stores: first from
+    // Recover constant RSP (and opt-in constant GPRs / arena/key memory via `recover_regs` /
+    // `"karyo.mem"` / shadow-stack slots) from `"karyo.rsp"` / `"karyo.regs"` / `"karyo.mem"`
+    // operand bundles and reaching stack stores: first from
     // caller-supplied `resume_module` (if it retains internal site bundles), then via a fast
     // coalesced clone pass on `last_raw_lift_`. Skipped when `probe_resume_ir_state` is false.
     if (resume_opts.probe_resume_ir_state) {
@@ -877,7 +882,8 @@ class ExplorerSession {
           const WalkOpenIndirect& site = *sn->term.open_site;
           const bool had_rsp_bundle = resume_stats.sites_with_all_rsp_bundles.contains(sid);
           const bool had_regs_bundle = resume_stats.sites_with_all_regs_bundles.contains(sid);
-          if (!had_rsp_bundle && !had_regs_bundle) {
+          const bool had_mem_bundle = resume_stats.sites_with_all_mem_bundles.contains(sid);
+          if (!had_rsp_bundle && !had_regs_bundle && !had_mem_bundle) {
             fallback_sids.insert(sid);
             if (gpr_probe_sids.contains(sid)) fallback_gpr_sids.insert(sid);
             continue;

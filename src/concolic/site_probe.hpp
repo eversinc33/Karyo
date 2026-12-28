@@ -59,6 +59,7 @@ bool collect_exec_finite_targets(llvm::Value* target_expr, const llvm::DataLayou
 struct SiteProbeStats {
   std::unordered_set<uint64_t> sites_with_all_rsp_bundles;
   std::unordered_set<uint64_t> sites_with_all_regs_bundles;
+  std::unordered_set<uint64_t> sites_with_all_mem_bundles;
   std::unordered_set<uint64_t> rsp_blocked_by_compat;
   std::unordered_set<uint64_t> unrecovered_gpr_may_fold_in_raw;
 };

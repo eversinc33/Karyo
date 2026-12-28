@@ -681,7 +681,7 @@ class LiftedIR:
         return count
 
     def strip_site_bundles(self) -> int:
-        """Strip internal `"karyo.ret"`, `"karyo.rsp"`, and `"karyo.regs"` operand bundles from call instructions."""
+        """Strip internal `"karyo.ret"`, `"karyo.rsp"`, `"karyo.regs"`, and `"karyo.mem"` operand bundles from call instructions."""
         count = int(self._handle.strip_site_bundles())
         if count > 0:
             self._sync_workspace()

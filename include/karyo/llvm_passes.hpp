@@ -189,8 +189,8 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
 /// Live timing/CPUID calls are preserved intact so LLVM GVN never CSEs distinct timestamps.
 uint32_t strip_dead_timing(llvm::Module& mod);
 
-/// Strips internal `"karyo.ret"`, `"karyo.rsp"`, and `"karyo.regs"` operand bundles from all call
-/// instructions in `mod`. Returns the number of call instructions rewritten.
+/// Strips internal `"karyo.ret"`, `"karyo.rsp"`, `"karyo.regs"`, and `"karyo.mem"` operand bundles
+/// from all call instructions in `mod`. Returns the number of call instructions rewritten.
 uint32_t strip_site_bundles(llvm::Module& mod);
 
 /// Replaces live `@karyo.jump_indirect` and `@karyo.intrinsic.unexplored` calls (and optionally

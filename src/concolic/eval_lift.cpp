@@ -1,4 +1,5 @@
 #include "eval_lift.hpp"
+#include "site_mem_bundle.hpp"
 
 #include <karyo/intrinsics.hpp>
 #include <karyo/pcode_lowering.hpp>
@@ -155,6 +156,7 @@ class DirectSsaLifter {
     }
     rpo_.assign(post_order.rbegin(), post_order.rend());
     reachable_.insert(rpo_.begin(), rpo_.end());
+    if (attach_site_bundles_) mem_bundle_plan_ = collect_site_mem_bundle_slots(env_, walk_, rpo_);
   }
 
   void compute_dominators() {
@@ -1196,6 +1198,7 @@ class DirectSsaLifter {
         }
         bundles.emplace_back(std::string(intrinsics::kBundleSiteRegs), reg_bundle_args);
       }
+      append_site_mem_bundle(env_, site, mem_bundle_plan_, arena_allocas_, ir, bundles);
       call = ir.CreateCall(jfn, args, bundles);
     } else {
       call = ir.CreateCall(jfn, args);
@@ -1537,6 +1540,7 @@ class DirectSsaLifter {
           }
           bundles.emplace_back(std::string(intrinsics::kBundleSiteRegs), reg_bundle_args);
         }
+        append_site_mem_bundle(env_, os, mem_bundle_plan_, arena_allocas_, ir, bundles);
         ci = ir.CreateCall(fty, fn_ptr, args, bundles);
       } else {
         ci = ir.CreateCall(fty, fn_ptr, args);
@@ -1960,6 +1964,7 @@ class DirectSsaLifter {
   llvm::IntegerType* i8_ty_ = nullptr;
 
   std::vector<llvm::AllocaInst*> arena_allocas_;
+  SiteMemBundlePlan mem_bundle_plan_;
   llvm::Value* stack_base_int_ = nullptr;
   llvm::Value* aora_base_ = nullptr;
   llvm::Value* caller_stack_base_int_ = nullptr;

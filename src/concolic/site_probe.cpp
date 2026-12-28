@@ -1,3 +1,4 @@
+#include "site_mem_bundle.hpp"
 #include "site_probe.hpp"
 #include "state.hpp"
 
@@ -1083,6 +1084,9 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
 
   std::unordered_map<uint64_t, uint32_t> rsp_bundle_instance_count;
   std::unordered_map<uint64_t, uint32_t> regs_bundle_instance_count;
+  std::unordered_map<uint64_t, uint32_t> mem_bundle_instance_count;
+  ProbedMemBundleMap probed_bundle_mem;
+  const bool probe_mem_bundles = has_mem_key_exprs(env.opts()) || (gpr_probe_sids && !gpr_probe_sids->empty());
   std::optional<llvm::DominatorTree> cfn_dt;
   for (const llvm::BasicBlock& cbb : cfn) {
     for (const llvm::Instruction& I : cbb) {
@@ -1105,6 +1109,10 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
             record_probed(entry, eval_bundle_reg(rsp_bundle->Inputs[0].get(), nullptr));
           }
         }
+      }
+
+      if (probe_mem_bundles && probe_site_mem_bundle_call(call, sid, cdl, probed_bundle_mem)) {
+        ++mem_bundle_instance_count[sid];
       }
 
       const auto regs_bundle = call->getOperandBundle(intrinsics::kBundleSiteRegs);
@@ -1194,6 +1202,10 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
           it != regs_bundle_instance_count.end() && it->second == total_insts) {
         stats->sites_with_all_regs_bundles.insert(sid);
       }
+      if (auto it = mem_bundle_instance_count.find(sid);
+          it != mem_bundle_instance_count.end() && it->second == total_insts) {
+        stats->sites_with_all_mem_bundles.insert(sid);
+      }
     }
     for (const auto& [key, pv] : probed_regs) {
       const uint64_t sid = key.first;
@@ -1255,7 +1267,7 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
                   if (cal && cal->getName() == intrinsics::kJumpIndirect && cb->isBundleOperand(&use)) {
                     const llvm::StringRef tag = cb->getOperandBundleForOperand(use.getOperandNo()).getTagName();
                     if (tag == intrinsics::kBundleSiteRet || tag == intrinsics::kBundleSiteRsp ||
-                        tag == intrinsics::kBundleSiteRegs) {
+                        tag == intrinsics::kBundleSiteRegs || tag == intrinsics::kBundleSiteMem) {
                       continue;
                     }
                   }
@@ -1700,6 +1712,7 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
       }
     }
   }
+  finalize_probed_mem_bundle(walk, probed_bundle_mem, site_instance_count, valid_site_mem);
 
   std::unordered_map<uint64_t, std::unordered_set<uint32_t>> ancestors_cache;
   auto get_ancestors = [&](uint64_t sid, uint32_t nid) -> const std::unordered_set<uint32_t>& {
@@ -1927,35 +1940,8 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
       }
     }
     if (eff_mem) {
-      VA run_va = 0;
-      std::vector<uint8_t> run_bytes;
-      auto flush_run = [&]() {
-        if (!run_bytes.empty()) {
-          walk.recover_site_mem(sid, run_va, run_bytes);
-          run_bytes.clear();
-        }
-      };
-      for (const auto& [va, byte_val] : *eff_mem) {
-        if (any_target_compat && !matches_compat_anc_invariant_mem_byte(all_compat_ancs, va, byte_val)) {
-          flush_run();
-          continue;
-        }
-        if (sn->term.open_site->state_snapshot.read_known_mem(va, 1).has_value()) {
-          flush_run();
-          continue;
-        }
-        if (run_bytes.empty()) {
-          run_va = va;
-          run_bytes.push_back(byte_val);
-        } else if (va == run_va + run_bytes.size()) {
-          run_bytes.push_back(byte_val);
-        } else {
-          flush_run();
-          run_va = va;
-          run_bytes.push_back(byte_val);
-        }
-      }
-      flush_run();
+      recover_probed_site_mem_bytes(env, walk, sid, *eff_mem, any_target_compat, all_compat_ancs,
+                                    matches_compat_anc_invariant_mem_byte);
     }
   }
 

@@ -404,7 +404,8 @@ uint32_t strip_site_bundles(llvm::Module& mod) {
         if (!ci || !ci->hasOperandBundles()) continue;
         if (ci->getOperandBundle(intrinsics::kBundleSiteRet).has_value() ||
             ci->getOperandBundle(intrinsics::kBundleSiteRsp).has_value() ||
-            ci->getOperandBundle(intrinsics::kBundleSiteRegs).has_value()) {
+            ci->getOperandBundle(intrinsics::kBundleSiteRegs).has_value() ||
+            ci->getOperandBundle(intrinsics::kBundleSiteMem).has_value()) {
           to_strip.push_back(ci);
         }
       }
@@ -419,7 +420,7 @@ uint32_t strip_site_bundles(llvm::Module& mod) {
       auto bu = old_ci->getOperandBundleAt(bi);
       llvm::StringRef tag = bu.getTagName();
       if (tag == intrinsics::kBundleSiteRet || tag == intrinsics::kBundleSiteRsp ||
-          tag == intrinsics::kBundleSiteRegs) {
+          tag == intrinsics::kBundleSiteRegs || tag == intrinsics::kBundleSiteMem) {
         continue;
       }
       kept_bundles.emplace_back(bu);

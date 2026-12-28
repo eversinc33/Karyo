@@ -2968,3 +2968,263 @@ TEST(Phase4VMDevirtTest, CompatAncestorAllowsNodeKeyRegRecoveryAndBlocksOutOfRan
     EXPECT_EQ(r2.jump_indirect_sites.size(), 1u);
   }
 }
+
+TEST(Phase4VMDevirtTest, UserArenaSymbolicStoreInvalidationAndMemBundleRecovery) {
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
+
+  // 1. Narrowed user-arena invalidation + disjoint-slot preservation:
+  //    `vmctx` at 0x140002000 (0x1000 bytes, assume_isolated=true):
+  //    - Writes 0x1111 to [vmctx + 0x10] and 0x2222 to [vmctx + 0x200].
+  //    - Stores 0x3333 to [vmctx + zext(cl)] (bounded to [0, 255 + 8)): must invalidate [vmctx + 0x10]
+  //      while preserving concrete 0x2222 at disjoint [vmctx + 0x200].
+  {
+    std::vector<uint8_t> code;
+    auto emit = [&](std::initializer_list<uint8_t> b) { code.insert(code.end(), b); };
+    auto emit_u64 = [&](uint64_t v) {
+      for (int i = 0; i < 8; ++i)
+        code.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    emit({0x48, 0xBB});  // movabs rbx, 0x140002000 (vmctx)
+    emit_u64(0x140002000ULL);
+    emit({0x48, 0xC7, 0x43, 0x10, 0x11, 0x11, 0x00, 0x00});              // mov qword [rbx+0x10], 0x1111
+    emit({0x48, 0xC7, 0x83, 0x00, 0x02, 0x00, 0x00, 0x22, 0x22, 0, 0});  // mov qword [rbx+0x200], 0x2222
+    emit({0x0F, 0xB6, 0xC1});                                            // movzx eax, cl
+    emit({0x48, 0xC7, 0x04, 0x03, 0x33, 0x33, 0x00, 0x00});              // mov qword [rbx+rax], 0x3333
+    emit({0x48, 0x8B, 0x43, 0x10});                                      // mov rax, [rbx+0x10]
+    emit({0x48, 0x03, 0x83, 0x00, 0x02, 0x00, 0x00});                    // add rax, [rbx+0x200]
+    emit({0xC3});                                                        // ret
+
+    auto pe = build_vm_pe64(code, std::vector<uint8_t>(0x1000, 0));
+    auto img = karyo::PEImage::load_bytes(pe, "arena_sym_inv_narrow.exe");
+    ASSERT_NE(img, nullptr);
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "arena_narrow";
+    opts.num_args = 1;
+    opts.memory.arenas.push_back(karyo::MemoryArenaSpec{"vmctx", 0x140002000ULL, 0x1000, false, true});
+    opts.post_opt.level = karyo::ConcolicOptLevel::None;
+    auto res = ex.explore(ov, opts);
+    ASSERT_NE(res.module, nullptr);
+    const std::string raw_ir = res.module->to_ir_string();
+    EXPECT_NE(raw_ir.find("8738"), std::string::npos) << raw_ir;
+    EXPECT_EQ(raw_ir.find("ret i64 13107"), std::string::npos) << raw_ir;
+    EXPECT_NE(raw_ir.find("load i64"), std::string::npos) << raw_ir;
+  }
+
+  // 2. Adversarial arena-aliasing soundness checks (must NEVER serve stale 0x4444 = 17476):
+  //    (a) Unconstrained `[rbx + rcx]`,
+  //    (b) `is_stack_derived` taint `[rbx + (rsp & 0xFF)]` with `fresh_stack=true`,
+  //    (c) Low-4GiB 32-bit zero-extended pointer `lea eax, [ecx + 0x10000000]; mov [rax], 0x5555`,
+  //    (d) Adjacent user arenas `[0x140002000, 0x140003000)` and `[0x140003000, 0x140004000)` with
+  //        straddling 8-byte store to `0x140002FF8 + (cl & 4)`,
+  //    plus positive isolation: strictly affine `[rdx + 8]` (EntryArg) preserves `assume_isolated` arena.
+  {
+    auto run_stale_check = [&](const std::vector<uint8_t>& code, const std::vector<karyo::MemoryArenaSpec>& arenas,
+                               uint32_t num_args, bool expect_preserved, const char* tag) {
+      auto pe = build_vm_pe64(code, std::vector<uint8_t>(0x2000, 0));
+      auto img = karyo::PEImage::load_bytes(pe, tag);
+      ASSERT_NE(img, nullptr) << tag;
+      karyo::OverlayMap ov = img->base_overlay();
+      karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+      karyo::ConcolicOptions opts;
+      opts.entry_va = 0x140001000ULL;
+      opts.func_name = tag;
+      opts.num_args = num_args;
+      opts.memory.arenas = arenas;
+      opts.post_opt.level = karyo::ConcolicOptLevel::None;
+      auto res = ex.explore(ov, opts);
+      ASSERT_NE(res.module, nullptr) << tag;
+      const std::string raw_ir = res.module->to_ir_string();
+      if (expect_preserved) {
+        EXPECT_NE(raw_ir.find("ret i64 17476"), std::string::npos) << tag << "\n" << raw_ir;
+      } else {
+        EXPECT_EQ(raw_ir.find("ret i64 17476"), std::string::npos) << tag << "\n" << raw_ir;
+        EXPECT_NE(raw_ir.find("load i64"), std::string::npos) << tag << "\n" << raw_ir;
+      }
+    };
+    auto emit_u64 = [](std::vector<uint8_t>& c, uint64_t v) {
+      for (int i = 0; i < 8; ++i)
+        c.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+
+    {
+      std::vector<uint8_t> c;
+      auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+      emit({0x48, 0xBB});
+      emit_u64(c, 0x140002000ULL);
+      emit({0x48, 0xC7, 0x83, 0x00, 0x02, 0x00, 0x00, 0x44, 0x44, 0, 0});
+      emit({0x48, 0xC7, 0x04, 0x0B, 0x55, 0x55, 0x00, 0x00});
+      emit({0x48, 0x8B, 0x83, 0x00, 0x02, 0x00, 0x00, 0xC3});
+      run_stale_check(c, {karyo::MemoryArenaSpec{"vmctx", 0x140002000ULL, 0x1000, false, true}}, 1, false,
+                      "arena_full");
+    }
+    {
+      std::vector<uint8_t> c;
+      auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+      emit({0x48, 0xBB});
+      emit_u64(c, 0x140002000ULL);
+      emit({0x48, 0xC7, 0x43, 0x10, 0x44, 0x44, 0, 0});
+      emit({0x48, 0x89, 0xE0});
+      emit({0x48, 0x25, 0xFF, 0x00, 0x00, 0x00});
+      emit({0x48, 0xC7, 0x04, 0x03, 0x55, 0x55, 0x00, 0x00});
+      emit({0x48, 0x8B, 0x43, 0x10, 0xC3});
+      run_stale_check(c, {karyo::MemoryArenaSpec{"vmctx", 0x140002000ULL, 0x1000, false, true}}, 1, false,
+                      "arena_stk_taint");
+    }
+    {
+      std::vector<uint8_t> c;
+      auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+      emit({0xBB, 0x00, 0x00, 0x00, 0x10});
+      emit({0x48, 0xC7, 0x43, 0x10, 0x44, 0x44, 0, 0});
+      emit({0x8D, 0x81, 0x00, 0x00, 0x00, 0x10});
+      emit({0x48, 0xC7, 0x00, 0x55, 0x55, 0x00, 0x00});
+      emit({0x48, 0x8B, 0x43, 0x10, 0xC3});
+      run_stale_check(c, {karyo::MemoryArenaSpec{"vmctx", 0x10000000ULL, 0x1000, false, true}}, 1, false,
+                      "arena_zext32");
+    }
+    {
+      std::vector<uint8_t> c;
+      auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+      emit({0x48, 0xBB});
+      emit_u64(c, 0x140003000ULL);
+      emit({0x48, 0xC7, 0x03, 0x44, 0x44, 0, 0});
+      emit({0x48, 0xBA});
+      emit_u64(c, 0x140002FF8ULL);
+      emit({0x0F, 0xB6, 0xC1, 0x83, 0xE0, 0x04});
+      emit({0x48, 0xC7, 0x04, 0x02, 0x55, 0x55, 0x00, 0x00});
+      emit({0x48, 0x8B, 0x03, 0xC3});
+      run_stale_check(c,
+                      {karyo::MemoryArenaSpec{"ar0", 0x140002000ULL, 0x1000, false, false},
+                       karyo::MemoryArenaSpec{"ar1", 0x140003000ULL, 0x1000, false, false}},
+                      1, false, "arena_straddle");
+    }
+    {
+      std::vector<uint8_t> c;
+      auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+      emit({0x48, 0xBB});
+      emit_u64(c, 0x140002000ULL);
+      emit({0x48, 0xC7, 0x83, 0x00, 0x02, 0x00, 0x00, 0x44, 0x44, 0, 0});
+      emit({0x48, 0xC7, 0x42, 0x08, 0x55, 0x55, 0x00, 0x00});
+      emit({0x48, 0x8B, 0x83, 0x00, 0x02, 0x00, 0x00, 0xC3});
+      run_stale_check(c, {karyo::MemoryArenaSpec{"vmctx", 0x140002000ULL, 0x1000, false, true}}, 2, true,
+                      "arena_iso_affine");
+    }
+  }
+
+  // 3. `"karyo.mem"` operand bundle emission, genuine MBA-dependent resume recovery of narrow 4-byte
+  //    `vpc_expr` inside a user arena (verifying non-overlapping key+arena slot selection), clean
+  //    `strip_site_bundles`, and adversarial negative rejection of `nuw`/non-constant/out-of-range
+  //    `"karyo.mem"` operands.
+  {
+    std::vector<uint8_t> text(0x140, 0xCC);
+    {
+      std::vector<uint8_t> entry;
+      auto emit = [&](std::initializer_list<uint8_t> b) { entry.insert(entry.end(), b); };
+      auto emit_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i)
+          entry.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+      };
+      emit({0x48, 0xBB});  // movabs rbx, 0x140002000
+      emit_u64(0x140002000ULL);
+      // Always-false 32-bit quadratic non-residue predicate: (ecx * ecx == 0xDEADBEEF).
+      // Exceeds ValueFacts finite domain so `rax = MergePhi(0, r8)` stays opaque in EvalWalk,
+      // producing exactly 1 open site with opaque `[vmctx + 0x200]`, then folds after SMT opaque-pred!
+      emit({0x89, 0xC8});                    // mov eax, ecx
+      emit({0x0F, 0xAF, 0xC1});              // imul eax, ecx
+      emit({0x3D, 0xEF, 0xBE, 0xAD, 0xDE});  // cmp eax, 0xDEADBEEF
+      emit({0xB8, 0x00, 0x00, 0x00, 0x00});  // mov eax, 0 (preserves ZF!)
+      emit({0x75, 0x05});                    // jne +5 (skip `mov rax, r8; jmp +0`)
+      emit({0x4C, 0x89, 0xC0});              // mov rax, r8
+      emit({0xEB, 0x00});                    // jmp join (force separate merge block)
+      emit(
+          {0xC7, 0x84, 0x03, 0x00, 0x02, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12});  // mov dword [rbx+rax+0x200], 0x12345678
+      emit({0xFF, 0xE2});                                                       // jmp rdx
+      std::copy(entry.begin(), entry.end(), text.begin());
+    }
+    {
+      std::vector<uint8_t> h;
+      auto emit = [&](std::initializer_list<uint8_t> b) { h.insert(h.end(), b); };
+      emit({0x8B, 0x83, 0x00, 0x02, 0x00, 0x00});  // mov eax, [rbx+0x200]
+      emit({0xC3});                                // ret
+      std::copy(h.begin(), h.end(), text.begin() + 0x80);
+    }
+
+    auto pe = build_vm_pe64(text, std::vector<uint8_t>(0x1000, 0));
+    auto img = karyo::PEImage::load_bytes(pe, "karyo_mem_bundle.exe");
+    ASSERT_NE(img, nullptr);
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "mem_bundle_fn";
+    opts.num_args = 3;
+    opts.budgets.max_node_splits = 0;
+    opts.memory.arenas.push_back(karyo::MemoryArenaSpec{"vmctx", 0x140002000ULL, 0x1000, false, true});
+    opts.node_key.vpc_expr = karyo::StateExpr::make_mem(karyo::StateExpr::make_const(0x140002200ULL), 4);
+    opts.indirect.max_rounds = 0;
+    opts.indirect.recover_regs = true;
+    opts.indirect.recover_rsp_on_resume = true;
+    opts.post_opt.level = karyo::ConcolicOptLevel::None;
+    opts.post_opt.keep_site_bundles = true;
+
+    auto r1 = ex.explore(ov, opts);
+    ASSERT_NE(r1.module, nullptr);
+    ASSERT_EQ(r1.jump_indirect_sites.size(), 1u);
+    const std::string pre_ir = r1.module->to_ir_string();
+    EXPECT_NE(pre_ir.find("\"karyo.mem\""), std::string::npos) << pre_ir;
+    EXPECT_EQ(pre_ir.find("\"karyo.mem\"(i64 5368717824, i32 4, i32 305419896)"), std::string::npos) << pre_ir;
+
+    {
+      auto r_neg = ex.explore(ov, opts);
+      ASSERT_NE(r_neg.module, nullptr);
+      ASSERT_EQ(r_neg.jump_indirect_sites.size(), 1u);
+      std::string neg_ir = r_neg.module->to_ir_string();
+      const size_t pos = neg_ir.find("call void @karyo.jump_indirect");
+      ASSERT_NE(pos, std::string::npos);
+      neg_ir.insert(pos, "  %tr = trunc i64 %rcx to i32\n  %nuw_zero = sub nuw i32 0, %tr\n");
+      const size_t mb_pos = neg_ir.find("\"karyo.mem\"(");
+      ASSERT_NE(mb_pos, std::string::npos);
+      const size_t mb_end = neg_ir.find(')', mb_pos);
+      ASSERT_NE(mb_end, std::string::npos);
+      const std::string bad_bundle =
+          "\"karyo.mem\"(i64 5368717824, i32 4, i32 %nuw_zero, i64 87960931270656, i32 8, i64 999)";
+      neg_ir.replace(mb_pos, mb_end - mb_pos + 1, bad_bundle);
+      auto neg_mod = karyo::LiftedModule::from_ir(neg_ir, karyo::Arch::X86_64, 0x140001000ULL);
+      ASSERT_NE(neg_mod, nullptr);
+      karyo::ConcolicResumeOptions ro_neg;
+      ro_neg.resume_module = std::move(neg_mod);
+      ro_neg.updated_options = opts;
+      ro_neg.updated_options->post_opt.level = karyo::ConcolicOptLevel::None;
+      ro_neg.site_targets[r_neg.jump_indirect_sites[0].site_id] = {0x140001080ULL};
+      auto r_neg2 = ex.resume(ov, r_neg.session, ro_neg);
+      ASSERT_NE(r_neg2.module, nullptr);
+      EXPECT_EQ(r_neg2.module->to_ir_string().find("ret i64 0"), std::string::npos) << r_neg2.module->to_ir_string();
+    }
+
+    ASSERT_GT(karyo::passes::fold_opaque_predicates(r1.module->module(), karyo::Arch::X86_64, &ov), 0u);
+    r1.module->run_passes("function(simplifycfg,instcombine<max-iterations=4>)");
+    karyo::passes::promote_memory_arena(r1.module->module(), karyo::Arch::X86_64, 0x140002000ULL, 0x1000, "vmctx",
+                                        false, true);
+    r1.module->run_passes("default<O3>");
+    EXPECT_NE(r1.module->to_ir_string().find("\"karyo.mem\"(i64 5368717824, i32 4, i32 305419896)"), std::string::npos)
+        << r1.module->to_ir_string();
+
+    auto stripped = karyo::LiftedModule::from_ir(r1.module->to_ir_string(), karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(stripped, nullptr);
+    EXPECT_GE(karyo::passes::strip_site_bundles(stripped->module()), 1u);
+    EXPECT_EQ(stripped->to_ir_string().find("\"karyo.mem\""), std::string::npos);
+
+    karyo::ConcolicResumeOptions ro;
+    ro.resume_module = std::move(r1.module);
+    ro.updated_options = opts;
+    ro.updated_options->post_opt.level = karyo::ConcolicOptLevel::None;
+    ro.site_targets[r1.jump_indirect_sites[0].site_id] = {0x140001080ULL};
+    auto r2 = ex.resume(ov, r1.session, ro);
+    ASSERT_NE(r2.module, nullptr);
+    EXPECT_TRUE(r2.jump_indirect_sites.empty());
+    EXPECT_NE(r2.module->to_ir_string().find("ret i64 305419896"), std::string::npos) << r2.module->to_ir_string();
+  }
+}

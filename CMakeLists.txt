@@ -239,6 +239,7 @@ add_library(karyo_concolic STATIC
   src/concolic/eval_lift.cpp
   src/concolic/state.cpp
   src/concolic/post_opt.cpp
+  src/concolic/site_mem_bundle.cpp
   src/concolic/site_probe.cpp
   src/concolic/explorer.cpp
 )

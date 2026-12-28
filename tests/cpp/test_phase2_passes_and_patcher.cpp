@@ -21766,4 +21766,104 @@ entry:
     ASSERT_NE(mod, nullptr);
     EXPECT_EQ(karyo::passes::simplify_mba(mod->module()), 0u) << mod->to_ir_string();
   }
+
+  // 6. Bitwise difference `(x & ~y) - (~x & y) -> x - y` (including `x - 1 == ~(-x)`) and
+  //    shifted-mask constant-operand identities `(x ^ C) - (((2*x) & (2*C)) ^ (2*C)) -> x - C`
+  //    and `(x ^ C) + ((2*x) & (2*C)) -> x + C`, with `undef`-duplication negative guards.
+  {
+    const std::vector<std::string> pos_irs = {
+        R"(
+define i64 @bit_diff_sub(i64 noundef %x, i64 noundef %y) {
+entry:
+  %nx = xor i64 %x, -1
+  %ny = xor i64 %y, -1
+  %a0 = and i64 %x, %ny
+  %a1 = and i64 %nx, %y
+  %r = sub i64 %a0, %a1
+  ret i64 %r
+}
+)",
+        R"(
+define i64 @bit_diff_minus1_neg(i64 noundef %x, i64 noundef %y) {
+entry:
+  %negx = sub i64 0, %x
+  %xm1 = add i64 %x, -1
+  %ny = xor i64 %y, -1
+  %a0 = and i64 %negx, %ny
+  %a1 = and i64 %xm1, %y
+  %r = sub i64 %a0, %a1
+  ret i64 %r
+}
+)",
+        R"(
+define i64 @const_xor_sub_2x(i64 noundef %x) {
+entry:
+  %x1 = xor i64 %x, 5
+  %sh = shl i64 %x, 1
+  %an = and i64 %sh, 10
+  %x2 = xor i64 %an, 10
+  %r = sub i64 %x1, %x2
+  ret i64 %r
+}
+)",
+        R"(
+define i64 @const_xor_add_2x(i64 noundef %x) {
+entry:
+  %x1 = xor i64 %x, 13
+  %sh = shl i64 %x, 1
+  %an = and i64 %sh, 26
+  %r = add i64 %x1, %an
+  ret i64 %r
+}
+)",
+    };
+    for (const auto& ir_pos : pos_irs) {
+      auto orig = karyo::LiftedModule::from_ir(ir_pos, karyo::Arch::X86_64, 0x140001000ULL);
+      auto opt = karyo::LiftedModule::from_ir(ir_pos, karyo::Arch::X86_64, 0x140001000ULL);
+      ASSERT_NE(orig, nullptr);
+      ASSERT_NE(opt, nullptr);
+      EXPECT_GE(karyo::passes::simplify_mba(opt->module()), 1u) << opt->to_ir_string();
+      std::string verr;
+      EXPECT_TRUE(opt->verify(&verr)) << verr << "\n" << opt->to_ir_string();
+      auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt);
+      EXPECT_TRUE(eq.equivalent) << eq.reason << "\n" << opt->to_ir_string();
+    }
+
+    const std::string ir_neg = R"(
+define i64 @bit_diff_escape_undef(i64 noundef %y) {
+entry:
+  %nx = xor i64 undef, -1
+  %ny = xor i64 %y, -1
+  %a0 = and i64 undef, %ny
+  %a1 = and i64 %nx, %y
+  %r = sub i64 %a0, %a1
+  %z = xor i64 %r, %nx
+  ret i64 %z
+}
+
+define i64 @const_xor_sub_escape_undef() {
+entry:
+  %x1 = xor i64 undef, 5
+  %sh = shl i64 undef, 1
+  %an = and i64 %sh, 10
+  %x2 = xor i64 %an, 10
+  %r = sub i64 %x1, %x2
+  %z = xor i64 %r, %x1
+  ret i64 %z
+}
+
+define i64 @const_xor_add_escape_undef() {
+entry:
+  %x1 = xor i64 undef, 13
+  %sh = shl i64 undef, 1
+  %an = and i64 %sh, 26
+  %r = add i64 %x1, %an
+  %z = xor i64 %r, %an
+  ret i64 %z
+}
+)";
+    auto neg = karyo::LiftedModule::from_ir(ir_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(neg, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(neg->module()), 0u) << neg->to_ir_string();
+  }
 }

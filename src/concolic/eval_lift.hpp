@@ -32,8 +32,8 @@ struct EvalLiftResult {
 /// Emits zero `%karyo_regs` allocas, materializes `%karyo_cstack` lazily only when stack memory
 /// is read or escaped, lowers every `WalkMerge` directly as an LLVM `PHINode` (with automatic
 /// edge splitting for multi-edge PHIs and guarded `kImageLoad` edges), and optionally attaches
-/// `"karyo.ret"` / `"karyo.rsp"` / `"karyo.regs"` operand bundles on open transfer sites for
-/// post-opt sentinel folding and constant state recovery during refinement / `resume()`.
+/// `"karyo.ret"` / `"karyo.rsp"` / `"karyo.regs"` / `"karyo.mem"` operand bundles on open transfer
+/// sites for post-opt sentinel folding and constant state recovery during refinement / `resume()`.
 EvalLiftResult lift_eval_walk(const EvalWalk& walk, const std::string& func_name, bool attach_site_bundles = true);
 
 }  // namespace karyo::concolic

@@ -147,7 +147,7 @@ Single semantic source of truth: **SLEIGH P-Code → Pre-LLVM Normalization → 
 | `prune_covered_switches` | Prunes unreachable defaults from switches provably covered by static finite-domain analysis. |
 | `canonicalize_constant_calls` | Rewrites `call inttoptr (<VA> to ptr)` into named `@sub_<va>` calls recorded in `!karyo.extern_syms`. |
 | `strip_dead_timing` | Opt-in erasure of unused `rdtsc`, `rdtscp`, and `cpuid` calls (keeps live calls intact against GVN CSE). |
-| `strip_site_bundles` | Strips internal `"karyo.ret"`, `"karyo.rsp"`, and `"karyo.regs"` call operand bundles (also run before COFF emission). |
+| `strip_site_bundles` | Strips internal `"karyo.ret"`, `"karyo.rsp"`, `"karyo.regs"`, and `"karyo.mem"` call operand bundles (also run before COFF emission). |
 | `stub_open_sites_for_preview<zero_clobber_regs=0\|1>` | Opt-in preview pass replacing live `jump_indirect`/`unexplored` with stub calls + `ret` (and optionally zeroing `clobber_reg.*`), tagging `!karyo.preview_stubbed` to block production COFF/patching/emulation. |
 | `prove_loop_invariants<max_loop_blocks=N;max_iters=N>` | Greatest-fixpoint Hoare prover over natural loops: slices bodies via `extract_block_region`, assumes dominating non-undef/poison header PHIs, checks `TargetWriteSummary`, shrinks monotonically until convergence, replaces proven PHIs. |
 
@@ -164,7 +164,7 @@ Single semantic source of truth: **SLEIGH P-Code → Pre-LLVM Normalization → 
 - **`state`:** `ConcolicStateView`/`Proxy` (`pc()`, `from_va()`), shared `CachedBlock` cache, `x86_reg_layout.hpp`, and `StateExpr`/`NodeKey`.
 - **`block_eval` + `block_eval_mem`:** Pure-P-Code block evaluator with `ValueGraph`+`UnknownOrigin` stack aliasing, atomics, x87/SSE/AVX, guarded `div`/`idiv`, and `SpecialInsnKind`s.
 - **`eval_walk` + `eval_walk_{join,calls,env}`:** Min-depth topological worklist with `WayPhi` diamond joins, `Part` write splitting, loop `MergePhi` convergence + replay, `is_pending` frontier, `func_summary`, ABI/IAT boundaries, and live site injection/recovery.
-- **`eval_lift`:** Direct-SSA lifter (no `%karyo_regs`), Win64 arg trim, lazy `%karyo_cstack`, guarded `kImageLoad` trampolines, `karyo.preserves_const_overlay`, and `"karyo.ret"`/`"karyo.rsp"`/`"karyo.regs"` bundles.
+- **`eval_lift`:** Direct-SSA lifter (no `%karyo_regs`), Win64 arg trim, lazy `%karyo_cstack`, guarded `kImageLoad` trampolines, `karyo.preserves_const_overlay`, and `"karyo.ret"`/`"karyo.rsp"`/`"karyo.regs"`/`"karyo.mem"` bundles.
 - **`post_opt` & `site_probe`:** `ConcolicPostOptimizer` delegates compaction to `passes::compact_stack_frame_in_func` (`Full`/`Minimal`/`RegsOnly`/`None`), returning `PostOptResult` with `!karyo.local_frame` sync.
 - **`explorer`:** Facade for `explore_concolic`, `resume`/`ConcolicSession`, and `explore_concolic_batch` with zero-copy raw-lift handoff, lazy re-lift, `dirty_blocks` mapping, and linear-chain coalescing.
 
@@ -192,7 +192,7 @@ Single semantic source of truth: **SLEIGH P-Code → Pre-LLVM Normalization → 
 - **`win32_abi_db`:** Generated `constexpr` table (`src/win32_abi_db_table.inc` from Win32Metadata, WDKMetadata, MinGW-w64) covering ~33k Win32/WDK/NTDLL/CRT exports.
 
 #### Resumable `ConcolicSession` & `ConcolicReport`
-- Single-shot live resume (`ConcolicExplorer::resume` / `res.session.resume(...)`, tracking `session.consumed`) applies `site_targets`, `prune_dead_sites`, `resume_ir` (`!karyo.site`), and `"karyo.rsp"`/`"karyo.regs"` recovery on the live graph without re-exploring prefixes.
+- Single-shot live resume (`ConcolicExplorer::resume` / `res.session.resume(...)`, tracking `session.consumed`) applies `site_targets`, `prune_dead_sites`, `resume_ir` (`!karyo.site`), and `"karyo.rsp"`/`"karyo.regs"`/`"karyo.mem"` recovery on the live graph without re-exploring prefixes.
 - Pre-recovery `site.state_snapshot` cycle-ancestor check protects `compat` from tentative constants; `probe_resume_ir_state` opts out.
 - `ConcolicReport`: `places`, `edges`, `unresolved_sites`, `dirty_blocks`, `vm_exits` reconciled 1:1 with `ret_sites` and `jump_indirect_sites` (`insn_va`, `block_va`, `xfer_kind`: `"jmp"|"call"|"ret"|"tail_call"`), `unknown_apis` (Python `UserWarning`), `resolved_indirect`, `first_vip_lost_va`, `first_rsp_lost_va`, `walk_profile`.
 - Unknown `[RSP]` returns, open `@karyo.jump_indirect`, and closed `.swdef`/`.fswdef` defaults terminate with `@llvm.trap()` + `unreachable`.
