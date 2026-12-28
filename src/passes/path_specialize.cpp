@@ -1,7 +1,12 @@
+#include "overlay_fold_internal.hpp"
 #include <karyo/alloca_analysis.hpp>
+#include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
 
+#include <llvm/Analysis/AssumptionCache.h>
+#include <llvm/Analysis/LoopInfo.h>
+#include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
@@ -16,6 +21,9 @@
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/Local.h>
+#include <llvm/Transforms/Utils/LoopPeel.h>
+#include <llvm/Transforms/Utils/LoopSimplify.h>
+#include <llvm/Transforms/Utils/LoopUtils.h>
 
 #include <algorithm>
 #include <functional>
@@ -70,6 +78,11 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
   llvm::ModulePassManager cleanup_mpm;
   if (auto err = PB.parsePassPipeline(
           cleanup_mpm, "function(mem2reg,simplifycfg,instcombine<max-iterations=8;no-verify-fixpoint>,adce)")) {
+    llvm::consumeError(std::move(err));
+  }
+  llvm::FunctionPassManager peel_cleanup_fpm;
+  if (auto err = PB.parsePassPipeline(
+          peel_cleanup_fpm, "mem2reg,simplifycfg,instcombine<max-iterations=8;no-verify-fixpoint>,simplifycfg,adce")) {
     llvm::consumeError(std::move(err));
   }
 
@@ -551,8 +564,213 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
     return convert(expr);
   };
 
+  auto bb_calls_jump_indirect = [](const llvm::BasicBlock* BB) -> bool {
+    if (!BB) return false;
+    for (const auto& I : *BB) {
+      if (const auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
+        if (const llvm::Function* cf = ci->getCalledFunction(); cf && cf->getName() == intrinsics::kJumpIndirect) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  // Peel 1 iteration of small innermost natural loops that enter with constant header PHI values
+  // and exit to (or contain) `@karyo.jump_indirect` (e.g. cycle-closing `.fswdef` VM dispatch
+  // loops). Peeling via LCSSA + `llvm::peelLoop` is semantics-preserving and exposes constant
+  // iteration 0 to per-function `OverlayFold` / `InstCombine` / `SimplifyCFG` without mutating
+  // unrelated functions in `mod`.
+  auto peel_constant_entry_indirect_loops = [&](llvm::Function& F) -> uint32_t {
+    if (!opts.target_blocks.empty() || !opts.state_phis.empty() || opts.max_iters == 0) return 0;
+    constexpr size_t kMaxLoopBlocks = 16;
+    constexpr size_t kMaxLoopInsts = 512;
+    const uint32_t max_peel_rounds = std::min<uint32_t>(opts.max_iters, overlay ? 8u : 1u);
+    uint32_t peeled_total = 0;
+    std::vector<llvm::WeakVH> exhausted_headers;
+    auto is_exhausted = [&](const llvm::BasicBlock* bb) -> bool {
+      for (const llvm::WeakVH& vh : exhausted_headers) {
+        if (static_cast<llvm::Value*>(vh) == bb) return true;
+      }
+      return false;
+    };
+    auto collect_entry_const_phis = [](const llvm::Loop* L) -> std::vector<llvm::APInt> {
+      std::vector<llvm::APInt> entry_consts;
+      const llvm::BasicBlock* hdr = L->getHeader();
+      if (!hdr) return entry_consts;
+      for (const llvm::PHINode& phi : hdr->phis()) {
+        if (!phi.getType()->isIntegerTy()) continue;
+        const llvm::ConstantInt* common_entry_ci = nullptr;
+        bool entry_ok = true;
+        bool has_entry_edge = false;
+        for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+          if (L->contains(phi.getIncomingBlock(i))) continue;
+          has_entry_edge = true;
+          const auto* eci = llvm::dyn_cast<llvm::ConstantInt>(phi.getIncomingValue(i));
+          if (!eci) {
+            entry_ok = false;
+            break;
+          }
+          if (!common_entry_ci) {
+            common_entry_ci = eci;
+          } else if (common_entry_ci->getValue() != eci->getValue()) {
+            entry_ok = false;
+            break;
+          }
+        }
+        if (!entry_ok || !has_entry_edge || !common_entry_ci) continue;
+        bool has_distinct_backedge = false;
+        for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+          if (!L->contains(phi.getIncomingBlock(i))) continue;
+          const auto* bci = llvm::dyn_cast<llvm::ConstantInt>(phi.getIncomingValue(i));
+          if (!bci || bci->getValue() != common_entry_ci->getValue()) {
+            has_distinct_backedge = true;
+            break;
+          }
+        }
+        if (has_distinct_backedge) {
+          entry_consts.push_back(common_entry_ci->getValue());
+        }
+      }
+      return entry_consts;
+    };
+    auto apint_vecs_equal = [](const std::vector<llvm::APInt>& a, const std::vector<llvm::APInt>& b) -> bool {
+      if (a.size() != b.size()) return false;
+      for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].getBitWidth() != b[i].getBitWidth() || a[i] != b[i]) return false;
+      }
+      return true;
+    };
+    auto is_splittable_term = [](const llvm::Instruction* term) -> bool {
+      return term && (llvm::isa<llvm::BranchInst>(term) || llvm::isa<llvm::SwitchInst>(term));
+    };
+
+    for (uint32_t round = 0; round < max_peel_rounds; ++round) {
+      FAM.clear(F, F.getName());
+      auto& DT = FAM.getResult<llvm::DominatorTreeAnalysis>(F);
+      auto& LI = FAM.getResult<llvm::LoopAnalysis>(F);
+      auto& AC = FAM.getResult<llvm::AssumptionAnalysis>(F);
+      auto& SE = FAM.getResult<llvm::ScalarEvolutionAnalysis>(F);
+
+      llvm::Loop* target_loop = nullptr;
+      std::vector<llvm::APInt> pre_entry_consts;
+      for (llvm::Loop* L : LI.getLoopsInPreorder()) {
+        if (!L || !L->isInnermost()) continue;
+        llvm::BasicBlock* hdr = L->getHeader();
+        if (!hdr || is_exhausted(hdr) || hdr->hasAddressTaken()) continue;
+        if (L->getBlocks().size() > kMaxLoopBlocks || !L->isSafeToClone()) continue;
+
+        bool safe_loop = true;
+        for (llvm::BasicBlock* pred : llvm::predecessors(hdr)) {
+          if (!L->contains(pred) && !is_splittable_term(pred->getTerminator())) {
+            safe_loop = false;
+            break;
+          }
+        }
+        if (!safe_loop) continue;
+
+        size_t inst_count = 0;
+        bool has_ji = false;
+        for (llvm::BasicBlock* BB : L->getBlocks()) {
+          if (BB->hasAddressTaken() || !is_splittable_term(BB->getTerminator())) {
+            safe_loop = false;
+            break;
+          }
+          for (const llvm::Instruction& I : *BB) {
+            if (llvm::isa<llvm::AllocaInst>(&I)) {
+              safe_loop = false;
+              break;
+            }
+          }
+          if (!safe_loop) break;
+          inst_count += BB->sizeWithoutDebug();
+          if (inst_count > kMaxLoopInsts) break;
+          if (!has_ji && bb_calls_jump_indirect(BB)) has_ji = true;
+        }
+        if (!safe_loop || inst_count > kMaxLoopInsts) continue;
+
+        llvm::SmallVector<llvm::BasicBlock*, 8> exits;
+        L->getExitBlocks(exits);
+        for (llvm::BasicBlock* EBB : exits) {
+          if (EBB->isEHPad()) {
+            safe_loop = false;
+            break;
+          }
+          if (!has_ji && bb_calls_jump_indirect(EBB)) has_ji = true;
+        }
+        if (!safe_loop || !has_ji) continue;
+
+        std::vector<llvm::APInt> entry_consts = collect_entry_const_phis(L);
+        if (entry_consts.empty()) continue;
+
+        target_loop = L;
+        pre_entry_consts = std::move(entry_consts);
+        break;
+      }
+      if (!target_loop) break;
+
+      llvm::WeakVH hdr_vh(target_loop->getHeader());
+      if (llvm::simplifyLoop(target_loop, &DT, &LI, &SE, &AC, nullptr, /*PreserveLCSSA=*/false)) {
+        if (cfg_mutated) *cfg_mutated = true;
+      }
+      if (!target_loop->getLoopPreheader() || !llvm::canPeel(target_loop)) {
+        exhausted_headers.push_back(hdr_vh);
+        continue;
+      }
+      llvm::Loop* top_loop = target_loop;
+      while (top_loop->getParentLoop())
+        top_loop = top_loop->getParentLoop();
+      if (llvm::formLCSSARecursively(*top_loop, DT, &LI, &SE)) {
+        if (cfg_mutated) *cfg_mutated = true;
+      }
+
+      cap_local_names(F);
+      llvm::ValueToValueMapTy vmap;
+      if (!llvm::peelLoop(target_loop, /*PeelCount=*/1, &LI, &SE, DT, &AC, /*PreserveLCSSA=*/true, vmap)) {
+        exhausted_headers.push_back(hdr_vh);
+        continue;
+      }
+
+      ++peeled_total;
+      if (cfg_mutated) *cfg_mutated = true;
+      llvm::EliminateUnreachableBlocks(F);
+      FAM.clear(F, F.getName());
+      peel_cleanup_fpm.run(F, FAM);
+      uint32_t folded_in_f = 0;
+      if (overlay) {
+        bool ov_cfg = false;
+        folded_in_f = fold_overlay_constants_in_func(F, arch, *overlay, /*trust_const=*/false, &ov_cfg);
+        if (ov_cfg && cfg_mutated) *cfg_mutated = true;
+        if (folded_in_f > 0) {
+          FAM.clear(F, F.getName());
+          peel_cleanup_fpm.run(F, FAM);
+        }
+      }
+      cap_local_names(F);
+
+      // Only continue peeling a surviving loop past round 0 if overlay folding actually made
+      // concrete progress in `F` AND the loop's non-loop constant entry PHI tuple changed.
+      if (round + 1 < max_peel_rounds) {
+        auto* live_hdr = llvm::dyn_cast_or_null<llvm::BasicBlock>(static_cast<llvm::Value*>(hdr_vh));
+        if (live_hdr && live_hdr->getParent() == &F) {
+          FAM.clear(F, F.getName());
+          auto& post_li = FAM.getResult<llvm::LoopAnalysis>(F);
+          llvm::Loop* post_l = post_li.getLoopFor(live_hdr);
+          if (post_l && post_l->getHeader() == live_hdr) {
+            const std::vector<llvm::APInt> post_consts = collect_entry_const_phis(post_l);
+            if (folded_in_f == 0 || apint_vecs_equal(post_consts, pre_entry_consts)) {
+              exhausted_headers.push_back(hdr_vh);
+            }
+          }
+        }
+      }
+    }
+    return peeled_total;
+  };
+
   for (auto& F : mod) {
     if (F.isDeclaration()) continue;
+    total_bypassed += peel_constant_entry_indirect_loops(F);
 
     auto has_unclonable_external_use = [](llvm::BasicBlock* dbb) -> bool {
       std::unordered_set<llvm::Instruction*> visited;

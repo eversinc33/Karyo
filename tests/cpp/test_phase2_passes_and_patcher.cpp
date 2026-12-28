@@ -21867,3 +21867,421 @@ entry:
     EXPECT_EQ(karyo::passes::simplify_mba(neg->module()), 0u) << neg->to_ir_string();
   }
 }
+
+TEST(Phase2PassesTest, PathSpecializePeelsConstantEntryIndirectLoopsPositiveAndNegative) {
+  // 1. Positive: 2-block constant-entry natural loop reading constant overlay bytes and exiting to
+  //    `@karyo.jump_indirect(i64 %tgt, ...)` WITHOUT pre-existing LCSSA PHIs must peel cleanly
+  //    via LCSSA + `llvm::peelLoop`, preserve SSA validity (never `poison`), and fold `%tgt` to
+  //    the exact constant VA `0x140003000` (5368721408).
+  {
+    karyo::OverlayMap ov;
+    constexpr karyo::VA kTblVa = 0x140020000ULL;  // 5368840192
+    std::vector<uint8_t> tbl(16, 0);
+    const uint64_t v0 = 0x140002000ULL;  // matches latch compare -> takes 2nd block
+    const uint64_t v1 = 0x140003000ULL;  // exits to .fswdef with constant 0x140003000
+    std::memcpy(tbl.data(), &v0, 8);
+    std::memcpy(tbl.data() + 8, &v1, 8);
+    ov.add_region(kTblVa, tbl, karyo::MemoryMutability::Constant, "vm_tbl");
+
+    const std::string ir = R"(
+declare void @karyo.jump_indirect(i64, i64, i64)
+declare void @llvm.trap()
+
+define void @peel_const_indirect_loop() {
+entry:
+  br label %hdr
+
+hdr:
+  %idx = phi i64 [ 0, %entry ], [ %idx.next, %body ]
+  %va0 = add i64 5368840192, %idx
+  %p0 = inttoptr i64 %va0 to ptr addrspace(1)
+  %t0 = load i64, ptr addrspace(1) %p0, align 1
+  %ok0 = icmp eq i64 %t0, 5368717312
+  br i1 %ok0, label %body, label %exit0
+
+body:
+  %va1 = add i64 %va0, 8
+  %p1 = inttoptr i64 %va1 to ptr addrspace(1)
+  %t1 = load i64, ptr addrspace(1) %p1, align 1
+  %idx.next = add i64 %idx, 16
+  %ok1 = icmp eq i64 %t1, 5368717312
+  br i1 %ok1, label %hdr, label %exit1
+
+exit0:
+  call void @karyo.jump_indirect(i64 %t0, i64 5368713216, i64 1)
+  call void @llvm.trap()
+  unreachable
+
+exit1:
+  call void @karyo.jump_indirect(i64 %t1, i64 5368713232, i64 2)
+  call void @llvm.trap()
+  unreachable
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    bool cfg_mutated = false;
+    karyo::PathSpecializeOptions opts;
+    opts.max_hops = 16;
+    opts.max_iters = 16;
+    const uint32_t changes =
+        karyo::passes::specialize_paths(mod->module(), karyo::Arch::X86_64, opts, &ov, &cfg_mutated);
+    EXPECT_GE(changes, 1u);
+    EXPECT_TRUE(cfg_mutated);
+    std::string verr;
+    ASSERT_TRUE(mod->verify(&verr)) << verr << "\n" << mod->to_ir_string();
+    const std::string out = mod->to_ir_string();
+    EXPECT_EQ(out.find("poison"), std::string::npos) << out;
+    EXPECT_NE(out.find("call void @karyo.jump_indirect(i64 5368721408, i64 5368713232, i64 2)"), std::string::npos)
+        << out;
+  }
+
+  // 2. Positive (multi-predecessor entry without preheader): `simplifyLoop` creates a preheader
+  //    and peels cleanly while preserving valid SSA.
+  {
+    const std::string ir = R"(
+declare void @karyo.jump_indirect(i64, i64, i64)
+declare void @llvm.trap()
+
+define void @peel_multi_pred_entry(i1 noundef %c) {
+entry:
+  br i1 %c, label %p0, label %p1
+p0:
+  br label %hdr
+p1:
+  br label %hdr
+hdr:
+  %v = phi i64 [ 5368721408, %p0 ], [ 5368721408, %p1 ], [ %v.next, %hdr ]
+  %v.next = add i64 %v, 4
+  %keep = icmp eq i64 %v, 5368717312
+  br i1 %keep, label %hdr, label %exit
+exit:
+  call void @karyo.jump_indirect(i64 %v, i64 5368713216, i64 9)
+  call void @llvm.trap()
+  unreachable
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    bool cfg_mutated = false;
+    karyo::PathSpecializeOptions opts;
+    EXPECT_GE(karyo::passes::specialize_paths(mod->module(), karyo::Arch::X86_64, opts, nullptr, &cfg_mutated), 1u);
+    EXPECT_TRUE(cfg_mutated);
+    std::string verr;
+    ASSERT_TRUE(mod->verify(&verr)) << verr << "\n" << mod->to_ir_string();
+    const std::string out = mod->to_ir_string();
+    EXPECT_EQ(out.find("poison"), std::string::npos) << out;
+    EXPECT_NE(out.find("call void @karyo.jump_indirect(i64 5368721408, i64 5368713216, i64 9)"), std::string::npos)
+        << out;
+  }
+
+  // 3. Adversarial negative guards:
+  //    (a) Regular loop with NO `@karyo.jump_indirect` exit must NOT be peeled (`cfg_mutated == false`),
+  //    (b) Loop with symbolic (non-constant) entry PHI must NOT be peeled (`cfg_mutated == false`),
+  //    (c) Loop with `target_blocks` specified must NOT trigger automatic loop peeling.
+  {
+    const std::string ir_no_ji = R"(
+define i64 @plain_loop(i64 noundef %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %hdr ]
+  %inext = add i64 %i, 1
+  %cond = icmp ult i64 %inext, %n
+  br i1 %cond, label %hdr, label %exit
+exit:
+  ret i64 %inext
+}
+)";
+    auto m1 = karyo::LiftedModule::from_ir(ir_no_ji, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(m1, nullptr);
+    bool mut1 = false;
+    EXPECT_EQ(karyo::passes::specialize_paths(m1->module(), karyo::Arch::X86_64, {}, nullptr, &mut1), 0u);
+    EXPECT_FALSE(mut1);
+
+    const std::string ir_sym_entry = R"(
+declare void @karyo.jump_indirect(i64, i64, i64)
+declare void @llvm.trap()
+
+define void @sym_entry_ji_loop(i64 noundef %start) {
+entry:
+  br label %hdr
+hdr:
+  %v = phi i64 [ %start, %entry ], [ %vn, %hdr ]
+  %vn = add i64 %v, 1
+  %keep = icmp ult i64 %vn, 100
+  br i1 %keep, label %hdr, label %exit
+exit:
+  call void @karyo.jump_indirect(i64 %v, i64 5368713216, i64 3)
+  call void @llvm.trap()
+  unreachable
+}
+)";
+    auto m2 = karyo::LiftedModule::from_ir(ir_sym_entry, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(m2, nullptr);
+    bool mut2 = false;
+    EXPECT_EQ(karyo::passes::specialize_paths(m2->module(), karyo::Arch::X86_64, {}, nullptr, &mut2), 0u);
+    EXPECT_FALSE(mut2);
+
+    const std::string ir_targeted = R"(
+declare void @karyo.jump_indirect(i64, i64, i64)
+declare void @llvm.trap()
+
+define void @targeted_mode_no_peel() {
+entry:
+  br label %hdr
+hdr:
+  %v = phi i64 [ 5368721408, %entry ], [ %vn, %hdr ]
+  %vn = add i64 %v, 4
+  %keep = icmp eq i64 %v, 5368717312
+  br i1 %keep, label %hdr, label %exit
+exit:
+  call void @karyo.jump_indirect(i64 %v, i64 5368713216, i64 4)
+  call void @llvm.trap()
+  unreachable
+}
+)";
+    auto m3 = karyo::LiftedModule::from_ir(ir_targeted, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(m3, nullptr);
+    bool mut3 = false;
+    karyo::PathSpecializeOptions opts3;
+    opts3.target_blocks = {"nonexistent_disp"};
+    EXPECT_EQ(karyo::passes::specialize_paths(m3->module(), karyo::Arch::X86_64, opts3, nullptr, &mut3), 0u);
+    EXPECT_FALSE(mut3);
+  }
+
+  // 4. Adversarial soundness regressions from review:
+  //    (a) Mismatched `i64` vs `i128` PHI bitwidths must NOT SIGSEGV in `APInt::operator==`,
+  //    (b) `noduplicate` calls and `blockaddress`-taken blocks must NOT be cloned,
+  //    (c) Counter loop with symbolic exit and empty overlay must stop after 1 peel (no 8x blowup),
+  //    (d) `max_iters == 0` must peel 0 rounds even with `overlay == nullptr`,
+  //    (e) `indirectbr` entry must NOT mutate CFG (`cfg_mutated == false`),
+  //    (f) Multi-function module: peeling `@f1` must NOT fold/mutate unrelated `@f2`,
+  //    (g) Preceding aliasing `addrspace(1)` store must prevent unsound overlay fold in peeled iter.
+  {
+    karyo::OverlayMap ov_empty;
+    karyo::OverlayMap ov_const;
+    const uint64_t cval = 0x140003000ULL;
+    std::vector<uint8_t> cbytes(8, 0);
+    std::memcpy(cbytes.data(), &cval, 8);
+    ov_const.add_region(0x140020000ULL, cbytes, karyo::MemoryMutability::Constant, "c");
+
+    // (a) i64 vs i128 PHI bitwidth switch across peel WITH an overlay fold so `folded_in_f > 0`
+    //     actually exercises `apint_vecs_equal(post_consts, pre_entry_consts)` without SIGSEGV.
+    const std::string ir_i128 = R"(
+declare void @use128(i128)
+declare void @use64(i64)
+declare i1 @get_cond()
+declare void @karyo.jump_indirect(i64, i64, i64)
+declare void @llvm.trap()
+
+define void @i64_vs_i128_phi(i64 %sym64, i128 %sym128) {
+entry:
+  br label %hdr
+hdr:
+  %p1 = phi i64 [ 5368840192, %entry ], [ %sym64, %latch ]
+  %p2 = phi i128 [ %sym128, %entry ], [ %p2.next, %latch ]
+  %p = inttoptr i64 %p1 to ptr addrspace(1)
+  %ov = load i64, ptr addrspace(1) %p, align 1
+  call void @use64(i64 %ov)
+  %c = call i1 @get_cond()
+  br i1 %c, label %latch, label %exit
+latch:
+  call void @use128(i128 %p2)
+  %is1 = icmp eq i64 %p1, 5368840192
+  %p2.next = select i1 %is1, i128 -1, i128 %sym128
+  br label %hdr
+exit:
+  call void @karyo.jump_indirect(i64 %p1, i64 5368713216, i64 11)
+  call void @llvm.trap()
+  unreachable
+}
+)";
+    auto m_i128 = karyo::LiftedModule::from_ir(ir_i128, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(m_i128, nullptr);
+    EXPECT_GE(karyo::passes::specialize_paths(m_i128->module(), karyo::Arch::X86_64, {}, &ov_const), 1u);
+    std::string verr;
+    EXPECT_TRUE(m_i128->verify(&verr)) << verr;
+    EXPECT_NE(m_i128->to_ir_string().find("call void @use64(i64 5368721408)"), std::string::npos);
+
+    // (b) `noduplicate` and `blockaddress`-taken loop blocks must not be cloned
+    const std::string ir_nodup = R"(
+declare void @nodup_fn() #0
+declare void @karyo.jump_indirect(i64, i64, i64)
+declare void @llvm.trap()
+
+define void @nodup_loop(i64 %sym) {
+entry:
+  br label %hdr
+hdr:
+  %v = phi i64 [ 5368721408, %entry ], [ %sym, %hdr ]
+  call void @nodup_fn() #0
+  %k = icmp eq i64 %v, 5368717312
+  br i1 %k, label %hdr, label %exit
+exit:
+  call void @karyo.jump_indirect(i64 %v, i64 5368713216, i64 12)
+  call void @llvm.trap()
+  unreachable
+}
+attributes #0 = { noduplicate }
+)";
+    auto m_nodup = karyo::LiftedModule::from_ir(ir_nodup, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(m_nodup, nullptr);
+    bool mut_nd = false;
+    EXPECT_EQ(karyo::passes::specialize_paths(m_nodup->module(), karyo::Arch::X86_64, {}, &ov_empty, &mut_nd), 0u);
+    EXPECT_FALSE(mut_nd);
+
+    const std::string ir_ba = R"(
+@ba_ref = global ptr blockaddress(@blockaddr_loop, %body)
+declare void @use64(i64)
+declare void @karyo.jump_indirect(i64, i64, i64)
+declare void @llvm.trap()
+
+define void @blockaddr_loop(i64 %sym) {
+entry:
+  br label %hdr
+hdr:
+  %v = phi i64 [ 5368721408, %entry ], [ %sym, %body ]
+  call void @use64(i64 %v)
+  %k = icmp eq i64 %v, 5368717312
+  br i1 %k, label %body, label %exit
+body:
+  br label %hdr
+exit:
+  call void @karyo.jump_indirect(i64 %v, i64 5368713216, i64 12)
+  call void @llvm.trap()
+  unreachable
+}
+)";
+    auto m_ba = karyo::LiftedModule::from_ir(ir_ba, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(m_ba, nullptr);
+    bool mut_ba = false;
+    EXPECT_EQ(karyo::passes::specialize_paths(m_ba->module(), karyo::Arch::X86_64, {}, &ov_empty, &mut_ba), 0u);
+    EXPECT_FALSE(mut_ba);
+
+    // (c) Counter loop with empty overlay stops after 1 peel (no 8x blowup)
+    const std::string ir_cnt = R"(
+declare i1 @get_cond()
+declare void @karyo.jump_indirect(i64, i64, i64)
+declare void @llvm.trap()
+
+define void @counter_loop() {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %in, %hdr ]
+  %in = add i64 %i, 1
+  %c = call i1 @get_cond()
+  br i1 %c, label %hdr, label %exit
+exit:
+  call void @karyo.jump_indirect(i64 %i, i64 5368713216, i64 13)
+  call void @llvm.trap()
+  unreachable
+}
+)";
+    auto m_cnt = karyo::LiftedModule::from_ir(ir_cnt, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(m_cnt, nullptr);
+    EXPECT_EQ(karyo::passes::specialize_paths(m_cnt->module(), karyo::Arch::X86_64, {}, &ov_empty), 1u);
+
+    // (d) `max_iters == 0` peels 0 rounds even with `overlay == nullptr`
+    auto m_zero = karyo::LiftedModule::from_ir(ir_cnt, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(m_zero, nullptr);
+    karyo::PathSpecializeOptions opts0;
+    opts0.max_iters = 0;
+    bool mut0 = false;
+    EXPECT_EQ(karyo::passes::specialize_paths(m_zero->module(), karyo::Arch::X86_64, opts0, nullptr, &mut0), 0u);
+    EXPECT_FALSE(mut0);
+
+    // (e) `indirectbr` entry must NOT mutate CFG
+    const std::string ir_indbr = R"(
+declare void @karyo.jump_indirect(i64, i64, i64)
+declare void @llvm.trap()
+
+define void @indbr_loop(ptr %dst) {
+entry:
+  indirectbr ptr %dst, [label %hdr, label %other]
+other:
+  ret void
+hdr:
+  %v = phi i64 [ 5368721408, %entry ], [ %vn, %hdr ]
+  %vn = add i64 %v, 4
+  %k = icmp eq i64 %v, 5368717312
+  br i1 %k, label %hdr, label %exit
+exit:
+  call void @karyo.jump_indirect(i64 %v, i64 5368713216, i64 14)
+  call void @llvm.trap()
+  unreachable
+}
+)";
+    auto m_ib = karyo::LiftedModule::from_ir(ir_indbr, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(m_ib, nullptr);
+    bool mut_ib = false;
+    EXPECT_EQ(karyo::passes::specialize_paths(m_ib->module(), karyo::Arch::X86_64, {}, &ov_empty, &mut_ib), 0u);
+    EXPECT_FALSE(mut_ib);
+
+    // (f) Multi-function isolation: peeling `@f1` must NOT fold overlay load inside unrelated `@f2`
+    const std::string ir_multi = R"(
+declare void @karyo.jump_indirect(i64, i64, i64)
+declare void @llvm.trap()
+
+define void @f1() {
+entry:
+  br label %hdr
+hdr:
+  %v = phi i64 [ 5368840192, %entry ], [ %vn, %hdr ]
+  %p = inttoptr i64 %v to ptr addrspace(1)
+  %t = load i64, ptr addrspace(1) %p, align 1
+  %vn = add i64 %v, 8
+  %k = icmp eq i64 %t, 5368717312
+  br i1 %k, label %hdr, label %exit
+exit:
+  call void @karyo.jump_indirect(i64 %t, i64 5368713216, i64 15)
+  call void @llvm.trap()
+  unreachable
+}
+
+define i64 @f2_unrelated() {
+entry:
+  %v = load i64, ptr addrspace(1) inttoptr (i64 5368840192 to ptr addrspace(1)), align 1
+  ret i64 %v
+}
+)";
+    auto m_mf = karyo::LiftedModule::from_ir(ir_multi, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(m_mf, nullptr);
+    EXPECT_GE(karyo::passes::specialize_paths(m_mf->module(), karyo::Arch::X86_64, {}, &ov_const), 1u);
+    const std::string out_mf = m_mf->to_ir_string();
+    const size_t f2_pos = out_mf.find("define i64 @f2_unrelated()");
+    ASSERT_NE(f2_pos, std::string::npos);
+    EXPECT_NE(out_mf.find("load i64, ptr addrspace(1)", f2_pos), std::string::npos) << out_mf;
+
+    // (g) Preceding aliasing `addrspace(1)` store must prevent unsound overlay fold in peeled iter
+    const std::string ir_alias = R"(
+declare void @karyo.jump_indirect(i64, i64, i64)
+declare void @llvm.trap()
+
+define void @aliased_overlay_peel(i64 %dyn_va, i64 %val) {
+entry:
+  %dp = inttoptr i64 %dyn_va to ptr addrspace(1)
+  store i64 %val, ptr addrspace(1) %dp, align 1
+  br label %hdr
+hdr:
+  %v = phi i64 [ 5368840192, %entry ], [ %vn, %hdr ]
+  %p = inttoptr i64 %v to ptr addrspace(1)
+  %t = load i64, ptr addrspace(1) %p, align 1
+  %vn = add i64 %v, 8
+  %k = icmp eq i64 %t, 5368717312
+  br i1 %k, label %hdr, label %exit
+exit:
+  call void @karyo.jump_indirect(i64 %t, i64 5368713216, i64 16)
+  call void @llvm.trap()
+  unreachable
+}
+)";
+    auto m_al = karyo::LiftedModule::from_ir(ir_alias, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(m_al, nullptr);
+    EXPECT_EQ(karyo::passes::specialize_paths(m_al->module(), karyo::Arch::X86_64, {}, &ov_const), 1u);
+    const std::string out_al = m_al->to_ir_string();
+    EXPECT_EQ(out_al.find("5368721408"), std::string::npos) << out_al;
+    EXPECT_NE(out_al.find("load i64, ptr addrspace(1)"), std::string::npos) << out_al;
+  }
+}

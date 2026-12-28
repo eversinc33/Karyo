@@ -1,3 +1,4 @@
+#include "overlay_fold_internal.hpp"
 #include <karyo/alloca_analysis.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
@@ -181,19 +182,20 @@ bool resolve_const_static_alloca_arm(llvm::Value* arm, const llvm::DataLayout& d
 
 }  // namespace
 
-uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay, bool trust_const,
-                                bool* out_cfg_changed) {
+uint32_t fold_overlay_constants_in_func(llvm::Function& F, Arch arch, const OverlayMap& overlay, bool trust_const,
+                                        bool* out_cfg_changed) {
   if (out_cfg_changed) *out_cfg_changed = false;
-  if (!mod.getDataLayout().isLittleEndian()) return 0;
+  if (F.isDeclaration() || F.empty()) return 0;
+  llvm::Module* mod = F.getParent();
+  if (!mod || !mod->getDataLayout().isLittleEndian()) return 0;
   uint32_t folded = 0;
   bool any_cfg_changed = false;
-  llvm::LLVMContext& ctx = mod.getContext();
-  const llvm::DataLayout& dl = mod.getDataLayout();
+  llvm::LLVMContext& ctx = mod->getContext();
+  const llvm::DataLayout& dl = mod->getDataLayout();
   const unsigned va_md_kind = ctx.getMDKindID(intrinsics::kMdVa);
   constexpr unsigned kMaxDiamondSplitsPerFn = 256;
 
-  for (auto& F : mod) {
-    if (F.isDeclaration() || F.empty()) continue;
+  {
     std::optional<llvm::DominatorTree> DT;
     auto ensure_dt = [&]() -> llvm::DominatorTree& {
       if (!DT) DT.emplace(F);
@@ -411,6 +413,21 @@ uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& 
 
   if (out_cfg_changed) *out_cfg_changed = any_cfg_changed;
   return folded;
+}
+
+uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay, bool trust_const,
+                                bool* out_cfg_changed) {
+  if (out_cfg_changed) *out_cfg_changed = false;
+  if (!mod.getDataLayout().isLittleEndian()) return 0;
+  uint32_t total = 0;
+  bool any_cfg = false;
+  for (auto& F : mod) {
+    bool fn_cfg = false;
+    total += fold_overlay_constants_in_func(F, arch, overlay, trust_const, &fn_cfg);
+    any_cfg |= fn_cfg;
+  }
+  if (out_cfg_changed) *out_cfg_changed = any_cfg;
+  return total;
 }
 
 }  // namespace karyo::passes

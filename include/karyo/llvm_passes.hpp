@@ -115,7 +115,7 @@ uint32_t cleanup_split_phis(llvm::Module& mod, llvm::FunctionAnalysisManager* fa
 /// Discovers control-flow-flattening dispatcher hubs (high fan-in state PHIs + switches).
 std::vector<DispatcherInfo> find_dispatchers(const llvm::Module& mod);
 
-/// Specializes execution paths across flattened dispatchers and restores valid SSA dominance.
+/// Specializes paths across dispatchers, peels constant-entry `@karyo.jump_indirect` loops, and restores SSA.
 uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOptions& opts = {},
                           const OverlayMap* overlay = nullptr, bool* cfg_mutated = nullptr);
 
