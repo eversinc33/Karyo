@@ -114,6 +114,7 @@ add_library(karyo_ir_analysis STATIC
   src/ir_semantics.cpp
   src/alloca_analysis.cpp
   src/finite_domain.cpp
+  src/finite_domain_structural.cpp
   src/iat_binding.cpp
   src/lut_synth.cpp
   src/ir_diag_sites.cpp

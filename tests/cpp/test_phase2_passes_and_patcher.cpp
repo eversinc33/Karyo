@@ -22285,3 +22285,209 @@ exit:
     EXPECT_NE(out_al.find("load i64, ptr addrspace(1)"), std::string::npos) << out_al;
   }
 }
+
+TEST(Phase2Passes, FiniteDomainScalarIntrinsics) {
+  auto find_val = [](llvm::Function& F, const char* name) -> const llvm::Value* {
+    for (auto& BB : F) {
+      for (auto& I : BB) {
+        if (I.getName() == name) return &I;
+      }
+    }
+    return nullptr;
+  };
+
+  // 1. Correlated boolean cone with `llvm.fshl` + `llvm.bswap` (VMP indirect-jump target idiom)
+  {
+    const std::string ir = R"(
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+declare i32 @llvm.bswap.i32(i32)
+
+define i64 @vmp_fshl_bswap(i32 %x) {
+entry:
+  %c = icmp ult i32 %x, 100
+  %sel = select i1 %c, i32 -496738600, i32 -540256039
+  %r1 = call i32 @llvm.fshl.i32(i32 %sel, i32 %sel, i32 29)
+  %inv = xor i32 %r1, -1
+  %bs = call i32 @llvm.bswap.i32(i32 %inv)
+  %neg = sub nsw i32 0, %bs
+  %r2 = call i32 @llvm.fshl.i32(i32 %neg, i32 %neg, i32 2)
+  %ext = zext nneg i32 %r2 to i64
+  %tgt = add nuw nsw i64 %ext, 3521118238
+  ret i64 %tgt
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    auto* F = lm->module().getFunction("vmp_fshl_bswap");
+    ASSERT_NE(F, nullptr);
+    const llvm::Value* tgt = find_val(*F, "tgt");
+    ASSERT_NE(tgt, nullptr);
+
+    auto cone = karyo::eval_boolean_cone(tgt, /*strict_01=*/true, /*max_leaves=*/14, /*max_targets=*/16,
+                                         /*reject_undef_poison_freeze=*/true);
+    ASSERT_TRUE(cone.is_proven());
+    ASSERT_EQ(cone.values.size(), 2u);
+    EXPECT_EQ(cone.values[0].getZExtValue(), 5369573525ULL);
+    EXPECT_EQ(cone.values[1].getZExtValue(), 5369750798ULL);
+
+    karyo::FiniteDomainOptions fopts;
+    fopts.reject_undef_poison_freeze = true;
+    auto ft = karyo::collect_finite_targets(tgt, fopts);
+    ASSERT_TRUE(ft.is_proven());
+    ASSERT_EQ(ft.values.size(), 2u);
+    EXPECT_EQ(ft.values[0].getZExtValue(), 5369573525ULL);
+    EXPECT_EQ(ft.values[1].getZExtValue(), 5369750798ULL);
+  }
+
+  // 2. Structural fallback: non-boolean 4-valued `and %x, 3` rotated via `fshl(v, v, 4)` + `bswap`,
+  //    and 128-bit `bswap.i128` (non-u64 APInt boolean-cone path).
+  {
+    const std::string ir = R"(
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+declare i32 @llvm.bswap.i32(i32)
+declare i128 @llvm.bswap.i128(i128)
+
+define i32 @struct_rot_and_128(i32 %x, i32 %y, i1 %c) {
+entry:
+  %m = and i32 %x, 3
+  %rot = call i32 @llvm.fshl.i32(i32 %m, i32 %m, i32 4)
+  %bs = call i32 @llvm.bswap.i32(i32 %rot)
+  %m2 = and i32 %y, 3
+  %bad_two_multi = call i32 @llvm.fshl.i32(i32 %m, i32 %m2, i32 4)
+  %s128 = select i1 %c, i128 1, i128 2
+  %bs128 = call i128 @llvm.bswap.i128(i128 %s128)
+  ret i32 %bs
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    auto* F = lm->module().getFunction("struct_rot_and_128");
+    ASSERT_NE(F, nullptr);
+
+    auto ft_rot = karyo::collect_finite_targets(find_val(*F, "rot"));
+    ASSERT_TRUE(ft_rot.is_proven());
+    ASSERT_EQ(ft_rot.values.size(), 4u);
+    EXPECT_EQ(ft_rot.values[0].getZExtValue(), 0u);
+    EXPECT_EQ(ft_rot.values[1].getZExtValue(), 0x10u);
+    EXPECT_EQ(ft_rot.values[2].getZExtValue(), 0x20u);
+    EXPECT_EQ(ft_rot.values[3].getZExtValue(), 0x30u);
+
+    auto ft_bs = karyo::collect_finite_targets(find_val(*F, "bs"));
+    ASSERT_TRUE(ft_bs.is_proven());
+    ASSERT_EQ(ft_bs.values.size(), 4u);
+    EXPECT_EQ(ft_bs.values[0].getZExtValue(), 0u);
+    EXPECT_EQ(ft_bs.values[1].getZExtValue(), 0x10000000u);
+    EXPECT_EQ(ft_bs.values[2].getZExtValue(), 0x20000000u);
+    EXPECT_EQ(ft_bs.values[3].getZExtValue(), 0x30000000u);
+
+    // Distinct multi-valued operands in structural fallback must fail closed.
+    EXPECT_FALSE(karyo::collect_finite_targets(find_val(*F, "bad_two_multi")).is_proven());
+
+    // 128-bit boolean cone path (all_u64 == false) evaluates cleanly.
+    auto ft128 = karyo::eval_boolean_cone(find_val(*F, "bs128"));
+    ASSERT_TRUE(ft128.is_proven());
+    ASSERT_EQ(ft128.values.size(), 2u);
+    EXPECT_EQ(ft128.values[0], llvm::APInt(128, 1).byteSwap());
+    EXPECT_EQ(ft128.values[1], llvm::APInt(128, 2).byteSwap());
+  }
+
+  // 3. Adversarial soundness: poison-flag violations (`ctlz(0, true)`, `abs(INT_MIN, true)`)
+  //    and `freeze`/`poison` inside scalar intrinsic args must fail closed.
+  {
+    const std::string ir = R"(
+declare i32 @llvm.ctlz.i32(i32, i1 immarg)
+declare i32 @llvm.abs.i32(i32, i1 immarg)
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+
+define i32 @poison_and_freeze(i1 %c, i32 %x) {
+entry:
+  %z01 = zext i1 %c to i32
+  %bad_ctlz = call i32 @llvm.ctlz.i32(i32 %z01, i1 true)
+  %ok_ctlz = call i32 @llvm.ctlz.i32(i32 %z01, i1 false)
+  %smin = select i1 %c, i32 -2147483648, i32 1
+  %bad_abs = call i32 @llvm.abs.i32(i32 %smin, i1 true)
+  %m = and i32 %x, 1
+  %bad_struct_ctlz = call i32 @llvm.ctlz.i32(i32 %m, i1 true)
+  %frz = freeze i1 %c
+  %sfrz = select i1 %frz, i32 10, i32 20
+  %frz_rot = call i32 @llvm.fshl.i32(i32 %sfrz, i32 %sfrz, i32 3)
+  ret i32 %ok_ctlz
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    auto* F = lm->module().getFunction("poison_and_freeze");
+    ASSERT_NE(F, nullptr);
+
+    EXPECT_FALSE(karyo::eval_boolean_cone(find_val(*F, "bad_ctlz")).is_proven());
+    EXPECT_FALSE(karyo::collect_finite_targets(find_val(*F, "bad_ctlz")).is_proven());
+    EXPECT_FALSE(karyo::eval_boolean_cone(find_val(*F, "bad_abs")).is_proven());
+    EXPECT_FALSE(karyo::collect_finite_targets(find_val(*F, "bad_abs")).is_proven());
+    EXPECT_FALSE(karyo::collect_finite_targets(find_val(*F, "bad_struct_ctlz")).is_proven());
+
+    auto ok_ctlz = karyo::eval_boolean_cone(find_val(*F, "ok_ctlz"));
+    ASSERT_TRUE(ok_ctlz.is_proven());
+    ASSERT_EQ(ok_ctlz.values.size(), 2u);
+    EXPECT_EQ(ok_ctlz.values[0].getZExtValue(), 31u);
+    EXPECT_EQ(ok_ctlz.values[1].getZExtValue(), 32u);
+
+    EXPECT_TRUE(karyo::has_undef_poison_or_freeze(find_val(*F, "frz_rot")));
+    karyo::FiniteDomainOptions strict;
+    strict.reject_undef_poison_freeze = true;
+    EXPECT_FALSE(karyo::collect_finite_targets(find_val(*F, "frz_rot"), strict).is_proven());
+  }
+
+  // 4. Additional edge cases: self-funnel with multi-valued shift, PHI cycle through scalar
+  //    intrinsic (`CycleAssumed`), and `analyze_boolean_cone_implications` / `eval_boolean_cone_on_mask`.
+  {
+    const std::string ir = R"(
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+declare i32 @llvm.bswap.i32(i32)
+
+define i32 @edge_cases(i32 %x, i32 %y, i1 %c) {
+entry:
+  %m1 = and i32 %x, 3
+  %m2 = and i32 %y, 3
+  %bad_rot_dyn_shift = call i32 @llvm.fshl.i32(i32 %m1, i32 %m1, i32 %m2)
+  %sel = select i1 %c, i32 1, i32 2
+  %bs_c = call i32 @llvm.bswap.i32(i32 %sel)
+  %is_one = icmp eq i32 %bs_c, 16777216
+  br label %loop
+
+loop:
+  %p = phi i32 [ 1, %entry ], [ %next, %loop ]
+  %next = call i32 @llvm.bswap.i32(i32 %p)
+  br i1 %c, label %loop, label %done
+
+done:
+  ret i32 %bad_rot_dyn_shift
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    auto* F = lm->module().getFunction("edge_cases");
+    ASSERT_NE(F, nullptr);
+
+    EXPECT_FALSE(karyo::collect_finite_targets(find_val(*F, "bad_rot_dyn_shift")).is_proven());
+
+    auto cyc = karyo::collect_finite_targets(find_val(*F, "p"));
+    EXPECT_EQ(cyc.certainty, karyo::DomainCertainty::CycleAssumed);
+
+    const llvm::Value* is_one = find_val(*F, "is_one");
+    const llvm::Value* bs_c = find_val(*F, "bs_c");
+    auto impl = karyo::analyze_boolean_cone_implications(
+        is_one, 2, [](const llvm::APInt& v) -> int32_t { return v.isOne() ? 1 : 0; });
+    ASSERT_TRUE(impl.is_proven());
+    ASSERT_TRUE(impl.has_truth_table);
+    ASSERT_EQ(impl.buckets.size(), 2u);
+    EXPECT_TRUE(impl.buckets[0].reachable);
+    EXPECT_TRUE(impl.buckets[1].reachable);
+
+    auto ev_true = karyo::eval_boolean_cone_on_mask(bs_c, impl.leaf_keys, impl.buckets[1].active_row_mask);
+    ASSERT_TRUE(ev_true.constant.has_value());
+    EXPECT_EQ(ev_true.constant->getZExtValue(), 0x01000000u);
+    auto ev_false = karyo::eval_boolean_cone_on_mask(bs_c, impl.leaf_keys, impl.buckets[0].active_row_mask);
+    ASSERT_TRUE(ev_false.constant.has_value());
+    EXPECT_EQ(ev_false.constant->getZExtValue(), 0x02000000u);
+  }
+}

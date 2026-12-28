@@ -78,7 +78,7 @@ karyo_base
 
 ### Module & File Layout
 - **`karyo_base`:** `overlay`, `pe_image`, `coff_symbols`, `win32_abi_db` (+ `win32_abi_db_table.inc`), `disasm`, `func_summary`, `sleigh_engine`, `pcode_normalize`, `x86_semantics`, `pcode_lowering`, `intrinsics`.
-- **`karyo_ir_analysis`:** `ir_semantics.{hpp,cpp}`, `alloca_analysis.{hpp,cpp}` (`classify_alloca_ptr_escapes`, canonical `!karyo.local_frame` codec), `finite_domain.{hpp,cpp}`, `iat_binding.{hpp,cpp}`, `lut_synth.{hpp,cpp}`, `ir_diagnostics.hpp` + `ir_diag_{sites,memory,loads}.cpp`.
+- **`karyo_ir_analysis`:** `ir_semantics.{hpp,cpp}`, `alloca_analysis.{hpp,cpp}` (`classify_alloca_ptr_escapes`, canonical `!karyo.local_frame` codec), `finite_domain.hpp` + `finite_domain{,_structural}.cpp`, `iat_binding.{hpp,cpp}`, `lut_synth.{hpp,cpp}`, `ir_diagnostics.hpp` + `ir_diag_{sites,memory,loads}.cpp`.
 - **`karyo_smt`:** `smt_ir_eval.{hpp,cpp}`, `src/smt/`: `smt_internal.hpp`, `cone_slice.cpp`, `concrete_eval.cpp`, `translator.cpp`, `verify_equiv.cpp`, `opaque_predicates.cpp`, `branch_comparisons.cpp`, `indirect_branches.cpp`.
 - **`karyo_passes`:**
   - Lifter & top-level: `src/lifter/{lifted_module,llvm_lifter,coff_codegen}.cpp`, `llvm_passes.cpp`, `ir_verbs.cpp`, `cobra_mba.cpp`.

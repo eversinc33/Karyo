@@ -21,7 +21,7 @@ ALLOW_MARKER = "KARYO-ALLOW:"
 
 CORE_PATH = re.compile(r"(?:src(?:/[^/]+)*|include/karyo)/[^/]+\.(?:cpp|hpp|h|cc)$")
 LIFTER_PATH = re.compile(
-    r"(?:src/(?:concolic|lifter|passes|smt|trace)/[^/]+|(?:llvm_passes|concolic_explorer|smt_ir_eval|pe_patcher|disasm|emulator|project|ir_verbs|pcode_lowering|func_summary|sleigh_engine|cobra_mba|finite_domain|trace_lifter))\.(cpp|hpp)$"
+    r"(?:src/(?:concolic|lifter|passes|smt|trace)/[^/]+|(?:llvm_passes|concolic_explorer|smt_ir_eval|pe_patcher|disasm|emulator|project|ir_verbs|pcode_lowering|func_summary|sleigh_engine|cobra_mba|finite_domain(?:_structural|_internal)?|trace_lifter))\.(cpp|hpp)$"
 )
 DECLARATIVE_PATH = re.compile(
     r"(win32_abi_db|x86_semantics|x86_reg_layout|overlay|pe_runtime_stubs)\.(cpp|hpp)$"
@@ -63,6 +63,8 @@ IR_ANALYSIS_PATHS = frozenset({
     "src/alloca_analysis.cpp",
     "include/karyo/finite_domain.hpp",
     "src/finite_domain.cpp",
+    "src/finite_domain_structural.cpp",
+    "src/finite_domain_internal.hpp",
     "include/karyo/iat_binding.hpp",
     "src/iat_binding.cpp",
     "include/karyo/lut_synth.hpp",
@@ -116,7 +118,6 @@ FILE_LOC_BASELINE: dict[str, int] = {
     "include/karyo/concolic_explorer.hpp": 630,
     "include/karyo/llvm_passes.hpp": 876,
     "src/concolic/eval_walk.hpp": 1108,
-    "src/finite_domain.cpp": 2053,
     "src/ir_semantics.cpp": 2129,
     "src/passes/fold_luts_fusion.cpp": 2019,
     "src/python_module.cpp": 5000,
