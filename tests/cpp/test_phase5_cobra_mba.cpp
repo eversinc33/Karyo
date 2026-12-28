@@ -13,6 +13,7 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <sstream>
@@ -858,4 +859,292 @@ define i32 @f(i32 %x) {
   ret i32 %res
 })",
                   "neg_icmp_ule_C");
+}
+
+TEST(Phase5CobraMba, NestedEmbeddedMbasPeelingBudgetsAndFreezeGuard) {
+  auto count_non_ret_insns = [](const llvm::Function& fn) -> uint32_t {
+    uint32_t n = 0;
+    for (const auto& bb : fn) {
+      for (const auto& inst : bb) {
+        if (!inst.isTerminator()) ++n;
+      }
+    }
+    return n;
+  };
+
+  // 1. Large mixed function: 200 non-MBA ops + 20 embedded 4-op MBAs (300 ops total).
+  //    Must simplify embedded MBAs cleanly without exponential DAG-to-tree blowup or IR bloat.
+  {
+    std::ostringstream ss;
+    ss << "define i64 @big(i64 %a, i64 %b, i64 %c, i64 %d) {\n";
+    std::string prev = "%a";
+    const char* rhs_names[] = {"%b", "%c", "%d"};
+    const char* ops[] = {"add", "xor", "mul", "sub"};
+    for (int i = 0; i < 200; ++i) {
+      ss << "  %n" << i << " = " << ops[i % 4] << " i64 " << prev << ", " << rhs_names[i % 3] << "\n";
+      prev = "%n" + std::to_string(i);
+    }
+    std::string acc = prev;
+    for (int j = 0; j < 20; ++j) {
+      std::string x = "%n" + std::to_string(j * 5);
+      std::string y = "%n" + std::to_string(j * 5 + 1);
+      ss << "  %mx" << j << " = xor i64 " << x << ", " << y << "\n";
+      ss << "  %ma" << j << " = and i64 " << x << ", " << y << "\n";
+      ss << "  %ms" << j << " = shl i64 %ma" << j << ", 1\n";
+      ss << "  %mr" << j << " = add i64 %mx" << j << ", %ms" << j << "\n";
+      ss << "  %acc" << j << " = add i64 " << acc << ", %mr" << j << "\n";
+      acc = "%acc" + std::to_string(j);
+    }
+    ss << "  ret i64 " << acc << "\n}\n";
+
+    auto opt = karyo::LiftedModule::from_ir(ss.str(), karyo::Arch::X86_64);
+    ASSERT_NE(opt, nullptr);
+    auto* f = opt->module().getFunction("big");
+    ASSERT_NE(f, nullptr);
+    const uint32_t before_ops = count_non_ret_insns(*f);
+    ASSERT_EQ(before_ops, 300u);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint32_t simplified = cobra::RunCobraOnFunction(*f, /*max_vars=*/16, /*min_ast_size=*/3, /*verify_smt=*/true);
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+    std::string err;
+    EXPECT_TRUE(opt->verify(&err)) << err;
+    const uint32_t after_ops = count_non_ret_insns(*f);
+    EXPECT_EQ(simplified, 20u);
+    EXPECT_EQ(after_ops, 240u) << opt->to_ir_string();
+    EXPECT_LT(elapsed_ms, 10000) << "Expected fast bounded run, took " << elapsed_ms << "ms";
+  }
+
+  // 2. Internal diamond (`~a & b` used twice inside cone, zero external users) stays intact,
+  //    while Tier-2 unpeeled fallback still simplifies an MBA whose sub-expression is also
+  //    used externally (`%xy` returned via store).
+  {
+    const char* ir_diamond = R"(
+define i64 @diamond(i64 %a, i64 %b) {
+  %na = xor i64 %a, -1
+  %nb = xor i64 %b, -1
+  %t0 = and i64 %na, %b
+  %t1 = and i64 %a, %nb
+  %x = or i64 %t0, %t1
+  %m = shl i64 %t0, 1
+  %r = sub i64 %x, %m
+  ret i64 %r
+})";
+    auto orig = karyo::LiftedModule::from_ir(ir_diamond, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(ir_diamond, karyo::Arch::X86_64);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    auto* f = opt->module().getFunction("diamond");
+    ASSERT_NE(f, nullptr);
+    const uint32_t simplified = cobra::RunCobraOnFunction(*f, /*max_vars=*/16, /*min_ast_size=*/3, /*verify_smt=*/true);
+    EXPECT_EQ(simplified, 1u);
+    EXPECT_EQ(count_non_ret_insns(*f), 1u) << opt->to_ir_string();
+    std::string err;
+    EXPECT_TRUE(opt->verify(&err)) << err;
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt);
+    EXPECT_TRUE(eq.equivalent) << eq.reason;
+  }
+
+  {
+    const char* ir_shared_sub = R"(
+define i64 @shared_sub(i64 %x, i64 %y, ptr %out) {
+  %xy = and i64 %x, %y
+  store i64 %xy, ptr %out
+  %xr = xor i64 %x, %y
+  %sh = shl i64 %xy, 1
+  %r = add i64 %xr, %sh
+  ret i64 %r
+})";
+    auto orig = karyo::LiftedModule::from_ir(ir_shared_sub, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(ir_shared_sub, karyo::Arch::X86_64);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    auto* f = opt->module().getFunction("shared_sub");
+    ASSERT_NE(f, nullptr);
+    const uint32_t simplified = cobra::RunCobraOnFunction(*f, /*max_vars=*/16, /*min_ast_size=*/4, /*verify_smt=*/true);
+    EXPECT_EQ(simplified, 1u);
+    // Original 5 ops (and, store, xor, shl, add) -> 3 ops (and, store, add).
+    EXPECT_EQ(count_non_ret_insns(*f), 3u) << opt->to_ir_string();
+    std::string err;
+    EXPECT_TRUE(opt->verify(&err)) << err;
+  }
+
+  // 3. Undef-duplication freeze guard: duplicating a possibly-undef leaf inserts one `freeze`
+  //    instruction, whereas a `noundef` leaf emits zero `freeze` instructions.
+  {
+    const char* ir_maybe_undef = R"(
+define i64 @f(i64 %x, i64 %y) {
+  %t1 = or i64 %x, %y
+  %t2 = xor i64 %x, %y
+  %nx = xor i64 %x, -1
+  %t3 = and i64 %nx, %y
+  %m1 = mul i64 %t1, 3
+  %m2 = mul i64 %t2, -2
+  %m3 = mul i64 %t3, 2
+  %s1 = add i64 %m1, %m2
+  %s2 = add i64 %s1, %m3
+  %r = sub i64 %s2, %y
+  ret i64 %r
+})";
+    auto orig = karyo::LiftedModule::from_ir(ir_maybe_undef, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(ir_maybe_undef, karyo::Arch::X86_64);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    auto* f = opt->module().getFunction("f");
+    ASSERT_NE(f, nullptr);
+    EXPECT_EQ(cobra::RunCobraOnFunction(*f, /*max_vars=*/16, /*min_ast_size=*/3, /*verify_smt=*/true), 1u);
+    std::string err;
+    EXPECT_TRUE(opt->verify(&err)) << err;
+    const std::string ir_out = opt->to_ir_string();
+    EXPECT_NE(ir_out.find("freeze i64 %y"), std::string::npos) << ir_out;
+    EXPECT_EQ(ir_out.find("freeze i64 %x"), std::string::npos) << ir_out;
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt);
+    EXPECT_TRUE(eq.equivalent) << eq.reason;
+
+    const char* ir_noundef = R"(
+define i64 @f(i64 noundef %x, i64 noundef %y) {
+  %t1 = or i64 %x, %y
+  %t2 = xor i64 %x, %y
+  %nx = xor i64 %x, -1
+  %t3 = and i64 %nx, %y
+  %m1 = mul i64 %t1, 3
+  %m2 = mul i64 %t2, -2
+  %m3 = mul i64 %t3, 2
+  %s1 = add i64 %m1, %m2
+  %s2 = add i64 %s1, %m3
+  %r = sub i64 %s2, %y
+  ret i64 %r
+})";
+    auto opt_nu = karyo::LiftedModule::from_ir(ir_noundef, karyo::Arch::X86_64);
+    ASSERT_NE(opt_nu, nullptr);
+    auto* f_nu = opt_nu->module().getFunction("f");
+    ASSERT_NE(f_nu, nullptr);
+    EXPECT_EQ(cobra::RunCobraOnFunction(*f_nu, /*max_vars=*/16, /*min_ast_size=*/3, /*verify_smt=*/true), 1u);
+    EXPECT_EQ(opt_nu->to_ir_string().find("freeze"), std::string::npos) << opt_nu->to_ir_string();
+  }
+
+  // 4. `max_vars` and `max_exprs` enforcement.
+  {
+    const char* ir_3var = R"(
+define i64 @f(i64 %x, i64 %y, i64 %z) {
+  %a = xor i64 %x, %y
+  %b = and i64 %x, %y
+  %c = shl i64 %b, 1
+  %xy = add i64 %a, %c
+  %d = or i64 %xy, %z
+  %e = and i64 %xy, %z
+  %r = add i64 %d, %e
+  ret i64 %r
+})";
+    auto opt2 = karyo::LiftedModule::from_ir(ir_3var, karyo::Arch::X86_64);
+    ASSERT_NE(opt2, nullptr);
+    auto* f2 = opt2->module().getFunction("f");
+    ASSERT_NE(f2, nullptr);
+    // With max_vars=2, outer 3-var root cannot collapse all 3 vars in one step, while
+    // inner 2-var MBA (`%xy`) still simplifies cleanly.
+    const uint32_t s2 = cobra::RunCobraOnFunction(*f2, /*max_vars=*/2, /*min_ast_size=*/3, /*verify_smt=*/true);
+    EXPECT_GE(s2, 1u);
+    EXPECT_LT(count_non_ret_insns(*f2), 7u) << opt2->to_ir_string();
+
+    // max_vars=0 must do zero work.
+    auto opt0 = karyo::LiftedModule::from_ir(ir_3var, karyo::Arch::X86_64);
+    ASSERT_NE(opt0, nullptr);
+    EXPECT_EQ(cobra::RunCobraOnFunction(*opt0->module().getFunction("f"), /*max_vars=*/0, /*min_ast_size=*/3,
+                                        /*verify_smt=*/true),
+              0u);
+
+    // max_exprs=1 caps simplification to at most one processed root.
+    const char* ir_two_mbas = R"(
+define i64 @two(i64 %x, i64 %y, i64 %z, i64 %w) {
+  %a1 = xor i64 %x, %y
+  %b1 = and i64 %x, %y
+  %c1 = shl i64 %b1, 1
+  %m1 = add i64 %a1, %c1
+  %a2 = xor i64 %z, %w
+  %b2 = and i64 %z, %w
+  %c2 = shl i64 %b2, 1
+  %m2 = add i64 %a2, %c2
+  %r = mul i64 %m1, %m2
+  ret i64 %r
+})";
+    auto opt_cap1 = karyo::LiftedModule::from_ir(ir_two_mbas, karyo::Arch::X86_64);
+    ASSERT_NE(opt_cap1, nullptr);
+    EXPECT_LE(cobra::RunCobraOnFunction(*opt_cap1->module().getFunction("two"), /*max_vars=*/16, /*min_ast_size=*/3,
+                                        /*verify_smt=*/true, /*total_timeout_ms=*/0, /*max_exprs=*/1),
+              1u);
+  }
+
+  // 5. Positive transparent diamond-PHI MBA: redirected PHI must be included in dead-tree
+  //    cost accounting so `%out` simplifies and dead arm instructions are not re-visited.
+  {
+    const char* ir_phi_mba = R"(
+define i64 @phi_mba(i64 %x, i64 %y, i1 %c) {
+entry:
+  br i1 %c, label %arm0, label %arm1
+arm0:
+  %a0 = xor i64 %x, %y
+  %b0 = and i64 %x, %y
+  %c0 = shl i64 %b0, 1
+  %r0 = add i64 %a0, %c0
+  br label %join
+arm1:
+  %a1 = or i64 %x, %y
+  %b1 = and i64 %x, %y
+  %r1 = add i64 %a1, %b1
+  br label %join
+join:
+  %p = phi i64 [ %r0, %arm0 ], [ %r1, %arm1 ]
+  %out = add i64 %p, %x
+  ret i64 %out
+})";
+    auto orig = karyo::LiftedModule::from_ir(ir_phi_mba, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(ir_phi_mba, karyo::Arch::X86_64);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    auto* f = opt->module().getFunction("phi_mba");
+    ASSERT_NE(f, nullptr);
+    const uint32_t s = cobra::RunCobraOnFunction(*f, /*max_vars=*/16, /*min_ast_size=*/3, /*verify_smt=*/true);
+    EXPECT_EQ(s, 1u);
+    std::string err;
+    EXPECT_TRUE(opt->verify(&err)) << err;
+    EXPECT_EQ(opt->to_ir_string().find("phi i64"), std::string::npos) << opt->to_ir_string();
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt);
+    EXPECT_EQ(eq.status, karyo::EquivStatus::Proven) << eq.reason;
+    EXPECT_TRUE(eq.equivalent);
+  }
+
+  // 6. Narrowed trunc root with a `shl` whose constant shift >= target_bw (`8 >= 8`) must
+  //    treat the shifted-out subtree as constant 0 without arity mismatch or dead-leaf pollution.
+  {
+    const char* ir_narrow_shl = R"(
+define i8 @overshift_arity(i64 %x, i64 %y, i64 %z) {
+  %a = xor i64 %x, %y
+  %b = and i64 %x, %y
+  %c = shl i64 %b, 1
+  %m = add i64 %a, %c
+  %z1 = add i64 %z, 1
+  %z2 = add i64 %z1, 1
+  %s = shl i64 %z2, 8
+  %e = add i64 %m, %s
+  %r = trunc i64 %e to i8
+  ret i8 %r
+})";
+    auto orig = karyo::LiftedModule::from_ir(ir_narrow_shl, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(ir_narrow_shl, karyo::Arch::X86_64);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    auto* f = opt->module().getFunction("overshift_arity");
+    ASSERT_NE(f, nullptr);
+    const uint32_t s = cobra::RunCobraOnFunction(*f, /*max_vars=*/2, /*min_ast_size=*/3, /*verify_smt=*/true);
+    EXPECT_EQ(s, 1u);
+    std::string err;
+    EXPECT_TRUE(opt->verify(&err)) << err;
+    EXPECT_TRUE(f->getArg(2)->use_empty()) << opt->to_ir_string();
+    EXPECT_EQ(opt->to_ir_string().find("shl i64"), std::string::npos) << opt->to_ir_string();
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt);
+    EXPECT_EQ(eq.status, karyo::EquivStatus::Proven) << eq.reason;
+    EXPECT_TRUE(eq.equivalent);
+  }
 }

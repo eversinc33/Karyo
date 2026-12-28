@@ -13,19 +13,18 @@
 
 namespace cobra {
 
-    struct Options
-    {
-        uint32_t bitwidth                 = 64;
-        uint32_t max_vars                 = 16;
-        bool spot_check                   = true;
-        bool enable_bitwise_decomposition = true;
-        StructuralFlag structural_flags   = static_cast< StructuralFlag >(0);
-        Evaluator evaluator;
-    };
+struct Options {
+  uint32_t bitwidth = 64;
+  uint32_t max_vars = 16;
+  bool spot_check = true;
+  bool enable_bitwise_decomposition = true;
+  StructuralFlag structural_flags = static_cast<StructuralFlag>(0);
+  Evaluator evaluator;
+  uint32_t timeout_ms = 0;
+  uint32_t max_expansions = 0;
+};
 
-    Result< SimplifyOutcome > Simplify(
-        const std::vector< uint64_t > &sig, const std::vector< std::string > &vars,
-        const Expr *input_expr, const Options &opts
-    );
+Result<SimplifyOutcome> Simplify(const std::vector<uint64_t> &sig, const std::vector<std::string> &vars,
+                                 const Expr *input_expr, const Options &opts);
 
-} // namespace cobra
+}  // namespace cobra
