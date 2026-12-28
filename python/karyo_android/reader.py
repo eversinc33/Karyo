@@ -150,6 +150,7 @@ def analyze(path: str | Path, *, metadata: str | Path | None = None, member: str
             symbol: str | None = None, va: int | None = None, mode: str | None = None,
             count: int = 16, lift: bool = False, unroll: int = 0, native: bool = False,
             decompile: bool = False, inline_depth: int = 0, arg_count: int = 2, path_split: bool = False,
+            smt: bool = False,
             limits: Limits = Limits()) -> dict:
     """Index one APK, standard DEX or ELF shared library, optionally listing instructions.
 
@@ -160,7 +161,7 @@ def analyze(path: str | Path, *, metadata: str | Path | None = None, member: str
     analysis and integer pseudocode also imply ARM lifting.
     """
     from .projection import wants_projection
-    lift = wants_projection(lift, unroll, native, decompile, inline_depth, arg_count, path_split)
+    lift = wants_projection(lift, unroll, native, decompile, inline_depth, arg_count, path_split, smt)
     if type(count) is not int or not 1 <= count <= 4096:
         raise ValueError('count must be in 1..4096')
     if symbol is not None and (not symbol or va is not None):
@@ -171,7 +172,7 @@ def analyze(path: str | Path, *, metadata: str | Path | None = None, member: str
     if symbol is not None or va is not None:
         selection = dict(symbol=symbol, va=va, mode=mode, count=count, lift=lift,
                          unroll=unroll, native=native, decompile=decompile, inline_depth=inline_depth,
-                         arg_count=arg_count, path_split=path_split)
+                         arg_count=arg_count, path_split=path_split, smt=smt)
     elif lift:
         raise ValueError('LLVM lifting requires a symbol or VA')
     elif mode is not None or member is not None:
