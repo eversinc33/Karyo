@@ -15,6 +15,10 @@
 
 **Karyo** 是一个 **Agent-First（智能体优先）** 的反虚拟化、反混淆与二进制提升（Binary Lifting）框架，集成了 LLVM、SLEIGH、Bitwuzla、CoBRA 和 Unicorn，面向 Windows x86（32 位与 64 位）PE 文件。将机器码提升至中间表示（IR）能让你与所对抗的混淆器站在同一抽象层级上，而 Karyo 的设计目标正是让这一过程尽可能低摩擦、高可控。
 
+### Android 静态分析（本分支）
+
+Windows 运行 `karyo-android.cmd app.apk`。支持 APK、多 DEX、四种 ABI 的 ELF 共享库、指定函数反汇编及 IL2CPP 元数据文件关联。[安装、使用及限制](docs/android.md)。此入口不需要 `_karyo_native`，也不调用 Windows LLVM 后端。
+
 ### 特性与架构
 
 Karyo 将反混淆建模为一条可编程、可迭代的流水线（**x86/x64 -> SLEIGH P-Code -> Direct-SSA LLVM 19 IR -> Windows COFF -> 重构 PE**）。它不是开箱即用的“一键脱壳/反虚拟化”工具，而是一组可组合的 C++/Python 原语，用于编写针对特定目标的探索钩子、结构化 IR 编辑、自定义 Pass 流水线、内存覆盖层以及二进制补丁：

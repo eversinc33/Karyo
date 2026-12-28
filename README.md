@@ -15,6 +15,10 @@
 
 **Karyo** is an **Agent-First** devirtualization, deobfuscation and binary lifting framework, integrating LLVM, SLEIGH, Bitwuzla, CoBRA and Unicorn, targeting Windows x86 (32 and 64bit) PEs. Lifting puts you back on the same level that compile-time obfuscators are working on and Karyo is designed to make this as friction-less as possible.
 
+### Optional Android static reader (this branch)
+
+Use [karyo_android](docs/android.md) for read-only APK, DEX and Android ELF indexing, bounded disassembly and IL2CPP metadata header checks. Install with `python -m pip install ".[android]"`, then run `python -m karyo_android app.apk`. It is independent of the Windows native extension, not an Android LLVM backend.
+
 ### Features & Architecture
 
 Karyo models deobfuscation as a programmable, iterative pipeline (**x86/x64 -> SLEIGH P-Code -> Direct-SSA LLVM 19 IR -> Windows COFF -> Patched PE**). Rather than a one-click out-of-the-box unpacker or devirtualizer, it exposes composable C++/Python primitives for writing target-specific exploration hooks, structured IR edits, custom pass pipelines, overlays, and binary patches:

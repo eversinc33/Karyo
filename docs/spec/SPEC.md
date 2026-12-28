@@ -5,6 +5,16 @@
 
 ---
 
+## Android static frontend (optional Python package)
+
+`karyo_android` is a separate, read-only frontend distributed in this tree. It does not import `_karyo_native`, create PE workspaces, emulate code, or produce LLVM IR. All Windows-only invariants below refer to the original core.
+
+- `analyze(path, *, metadata=None, member=None, symbol=None, va=None, mode=None, count=16, limits=...)` returns a JSON-ready dict with `kind` (`elf`, `dex`, `apk`), `source`, `libraries`, `dex`, `il2cpp` and `warnings`. The container layer attaches `source` to each library and DEX. Sources are input paths or exact APK member names. No archive member is extracted to disk.
+- `elf.read_elf(data: bytes, *, symbol=None, va=None, mode=None, count=16)` returns `abi` (Android ABI spelling), `bits`, `segments`, `needed`, `imports`, `exports`, `instructions`. `has_dynsym` records whether there was a dynamic symbol section. Instructions include `va`, `file_offset`, `size`, `mode`, `mnemonic`, `op_str`. File offsets are relative to the ELF, not to the APK. Symbol or virtual address selects a bounded linear listing. Only file-backed executable bytes are decoded. ARM32 requires evidence of instruction mode or an explicit `arm`/`thumb` choice.
+- `dex.read_dex(data: bytes)` returns `version` (three digits), `classes` (defined descriptor strings), `methods` (defined methods with `class`, `name`, `descriptor`). Do not merge overloads, DEX files or ABIs.
+- IL2CPP matches library and metadata by package membership or explicit user pairing only. Header recognition does not establish build identity or method addresses. Missing, ambiguous and unrecognized metadata must be distinguished.
+- Readers raise `ValueError` for unsupported, malformed or over-limit input. The optional command `python -m karyo_android` emits a single JSON document on success and diagnostics on stderr with exit status 2 on input errors.
+
 ## 1. Vision & Goals
 
 Karyo bridges static disassemblers and compiler/SMT toolchains for automated Windows x86/x86-64 deobfuscation.

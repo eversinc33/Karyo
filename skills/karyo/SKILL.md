@@ -5,6 +5,8 @@ description: Headless Windows PE (x86/x86-64) reverse engineering and deobfuscat
 
 # Karyo Agent Playbook
 
+For Android static inspection only, use `from karyo_android import analyze` and `analyze(path)` per [the Android guide](../../docs/android.md). Keep member paths and ABI labels, inspect `warnings`, and treat IL2CPP matches as header checks only. The rest of this playbook is specific to Windows PE and does not apply to APK, DEX or ELF.
+
 Karyo is a headless, standalone C++20/Python deobfuscation and devirtualization **framework** targeting **Windows PE32 / PE32+ (x86 / x86-64)** binaries. It uses a local transactional SQLite workspace (`target.karyo/`). Agents write concise Python scripts directly against `import karyo`.
 
 > **Important — Framework, Not an Out-of-the-Box (OOTB) Deobfuscator:**
