@@ -14,6 +14,11 @@ _TARGETS = {
     'EM_ARM': ('armeabi-v7a', 32, cs.CS_ARCH_ARM, cs.CS_MODE_ARM),
     'EM_AARCH64': ('arm64-v8a', 64, cs.CS_ARCH_ARM64, cs.CS_MODE_ARM),
 }
+_GOT_TYPES = {
+    21, 22, 23, 160,                    # R_ARM_GLOB_DAT, JUMP_SLOT, RELATIVE, IRELATIVE
+    1025, 1026, 1027, 1030, 1032,       # R_AARCH64_GLOB_DAT, JUMP_SLOT, RELATIVE, TLS_TPREL64, IRELATIVE
+}
+_COPY_TYPES = {20, 1024}                # R_ARM_COPY, R_AARCH64_COPY
 
 
 def _table(elf, layout, start, size, stride, length):
@@ -93,9 +98,12 @@ def _needed(elf, data, loads, dynamic):
     return [_name(data, start, size, index) for index in offsets]
 
 
-def _relocations(elf, data, loads, dynamic):
-    width = 8 if elf.elfclass == 64 else 4
+def _relocations(elf, data, loads, dynamic, symbols):
+    # Dynamic REL/RELA relocations always use the target word width, even for
+    # 64-bit RELR or 32-bit IRELATIVE entries.
+    width = 8 if elf['e_machine'] == 'EM_AARCH64' or elf['e_machine'] == 'EM_X86_64' else 4
     ranges = []
+    entries = []
     packed = False
 
     def table(offset, size, stride, layout):
@@ -104,7 +112,14 @@ def _relocations(elf, data, loads, dynamic):
         if stride != layout.sizeof() or size % stride:
             raise ValueError('invalid ELF relocation table')
         for entry in _table(elf, layout, offset, size, stride, len(data)):
-            ranges.append((int(entry['r_offset']), width))
+            va = int(entry['r_offset'])
+            ranges.append((va, width))
+            kind = int(entry['r_info_type'])
+            symbol = int(entry['r_info_sym'])
+            name = symbols.get(symbol)
+            entries.append({'va': va, 'type': kind, 'symbol': symbol, 'name': name,
+                            'kind': ('got' if kind in _GOT_TYPES else
+                                     'copy' if kind in _COPY_TYPES else 'other')})
 
     if elf['e_shoff']:
         stride = elf['e_shentsize']
@@ -160,11 +175,12 @@ def _relocations(elf, data, loads, dynamic):
             merged[-1] = (start, max(start + previous, va + size) - start)
         else:
             merged.append((va, size))
-    return merged
+    unique = {(entry['va'], entry['type'], entry['symbol']): entry for entry in entries}
+    return merged, [unique[key] for key in sorted(unique)]
 
 
 def _symbols(elf, data, symbol):
-    imports, exports, matches = set(), set(), set()
+    imports, exports, matches, dynamic_names = set(), set(), set(), {}
     has_dynsym = False
     if elf['e_shoff']:
         stride = elf['e_shentsize']
@@ -178,11 +194,14 @@ def _symbols(elf, data, symbol):
             strings = sections[sec.sh_link]
             if strings.sh_type != 'SHT_STRTAB':
                 raise ValueError('invalid symbol string table')
-            for sym in _table(elf, elf.structs.Elf_Sym, sec.sh_offset, sec.sh_size,
-                              sec.sh_entsize, len(data)):
-                if not sym.st_name:
+            syms = list(_table(elf, elf.structs.Elf_Sym, sec.sh_offset, sec.sh_size,
+                               sec.sh_entsize, len(data)))
+            for index, sym in enumerate(syms):
+                name = _name(data, strings.sh_offset, strings.sh_size, sym.st_name) if sym.st_name else ''
+                if dynamic:
+                    dynamic_names[index] = name
+                if not name:
                     continue
-                name = _name(data, strings.sh_offset, strings.sh_size, sym.st_name)
                 defined = sym.st_shndx != 'SHN_UNDEF'
                 if dynamic and sym.st_info.bind in ('STB_GLOBAL', 'STB_WEAK'):
                     if not defined:
@@ -193,7 +212,7 @@ def _symbols(elf, data, symbol):
                     matches.add((sym.st_value, sym.st_size))
     if symbol is not None and len(matches) != 1:
         raise ValueError(f'no unique defined function named {symbol!r}')
-    return sorted(imports), sorted(exports), next(iter(matches), None), has_dynsym
+    return sorted(imports), sorted(exports), next(iter(matches), None), has_dynsym, dynamic_names
 
 
 def _listing(data, loads, arch, decoder_mode, function, va, mode, count, *, extend=False):
@@ -258,18 +277,20 @@ def read_elf(data: bytes, *, symbol=None, va=None, mode=None, count=16, lift=Fal
             raise ValueError(f'LLVM lifting requires ARM, got {abi}')
         loads, dynamic = _segments(elf, len(data))
         needed = _needed(elf, data, loads, dynamic)
-        imports, exports, function, has_dynsym = _symbols(elf, data, symbol)
+        imports, exports, function, has_dynsym, dynamic_names = _symbols(elf, data, symbol)
         instructions = _listing(data, loads, arch, decoder_mode, function, va, mode, count,
                                 extend=bool(inline_depth))
-        relocations = _relocations(elf, data, loads, dynamic) if lift else ()
+        relocation_ranges, relocations = (_relocations(elf, data, loads, dynamic, dynamic_names)
+                                          if lift else ((), ()))
     except (ELFError, cs.CsError, KeyError, IndexError, OverflowError) as exc:
         raise ValueError(f'invalid ELF: {exc}') from exc
 
     lib = dict(abi=abi, bits=bits, segments=loads, needed=needed, imports=imports,
-               exports=exports, has_dynsym=has_dynsym, instructions=instructions)
+               exports=exports, has_dynsym=has_dynsym, instructions=instructions,
+               relocations=relocations)
     if lift:
         from .overlay import Overlay
         lib.update(project_arm(data, abi, instructions, unroll=unroll, native=native, decompile=decompile,
                                inline_depth=inline_depth, arg_count=arg_count, path_split=path_split,
-                               smt=smt, overlay=Overlay.from_segments(data, loads, relocations)))
+                               smt=smt, overlay=Overlay.from_segments(data, loads, relocation_ranges)))
     return lib

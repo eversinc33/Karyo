@@ -104,3 +104,56 @@ def test_non_executable_load():
 def test_invalid_elf(data):
     with pytest.raises(ValueError):
         read_elf(data)
+
+
+def test_dynamic_relocation_entries_and_got_symbols():
+    # AArch64 ET_DYN with one PT_LOAD (RX) and one PT_LOAD (RW), .dynsym,
+    # .dynstr, .rela.dyn and DT_RELA/DT_SYMTAB/DT_STRTAB.
+    ehsize, phentsize, shentsize = 64, 56, 64
+    ident = b'\x7fELF' + bytes([2, 1, 1]) + bytes(9)
+    code = bytes.fromhex('c0035fd6') * 2
+    dynstr = b'\0puts\0counter\0'
+    # dynsym: null, undefined puts, defined counter
+    dynsym = (bytes(24)
+              + struct.pack('<IBBHQQ', 1, 0x12, 0, 0, 0, 0)
+              + struct.pack('<IBBHQQ', 6, 0x12, 0, 0xfff1, 0x3000, 8))
+    rela = struct.pack('<QQq', 0x3000, (1 << 32) | 1026, 0)
+    dyn = struct.pack('<qQ', 5, 0x2000) + struct.pack('<qQ', 6, 0x2020) + struct.pack('<qQ', 7, 0x2038)
+    dyn += struct.pack('<qQ', 8, 0x2080) + struct.pack('<qQ', 9, 24) + struct.pack('<qQ', 11, 24)
+    dyn += struct.pack('<qQ', 10, len(dynstr)) + struct.pack('<qQ', 0, 0)
+    shstr = b'\0.shstrtab\0.dynstr\0.dynsym\0.rela.dyn\0'
+    data = bytearray(0x3100)
+    data[:64] = struct.pack('<16sHHIQQQIHHHHHH', ident, 3, 183, 1, 0, ehsize, 0x2e00, 0,
+                            ehsize, phentsize, 2, shentsize, 4, 1)
+    data[64:64 + 56] = struct.pack('<II6Q', 1, 5, 0x1000, 0x1000, 0, 0x10, 0x10, 0x1000)
+    data[120:120 + 56] = struct.pack('<II6Q', 1, 6, 0x1000, 0x2000, 0, 0x1100, 0x1100, 0x1000)
+    data[0x1000:0x1008] = code
+    data[0x2000:0x2000 + len(dyn)] = dyn
+    data[0x2020:0x2020 + len(dynstr)] = dynstr
+    data[0x2038:0x2038 + len(dynsym)] = dynsym
+    data[0x2080:0x2080 + len(rela)] = rela
+    data[0x3000:0x3000 + len(shstr)] = shstr
+    # Section headers: null, .dynstr (11), .dynsym (11), .rela.dyn (4), .shstrtab (3)
+    # ELF64 Shdr: name, type, flags, addr, offset, size, link, info, addralign, entsize.
+    sh = 0x2e00
+    data[sh + shentsize:sh + 2 * shentsize] = struct.pack('<IIQQQQIIQQ', 11, 3, 2, 0x2000,
+                                                          0x2020, len(dynstr), 0, 0, 1, 0)
+    data[sh + 2 * shentsize:sh + 3 * shentsize] = struct.pack('<IIQQQQIIQQ', 19, 11, 2, 0x2038,
+                                                              0x2038, len(dynsym), 1, 0, 8, 24)
+    data[sh + 3 * shentsize:sh + 4 * shentsize] = struct.pack('<IIQQQQIIQQ', 28, 4, 2, 0x2080,
+                                                              0x2080, len(rela), 2, 0, 8, 24)
+    data[sh + 4 * shentsize:sh + 5 * shentsize] = struct.pack('<IIQQQQIIQQ', 1, 3, 0, 0,
+                                                              0x3000, len(shstr), 0, 0, 1, 0)
+    struct.pack_into('<H', data, 60, 5)
+    struct.pack_into('<H', data, 62, 4)
+    lib = read_elf(bytes(data), va=0x1000, lift=True)
+    assert lib['imports'] == ['puts'] and lib['exports'] == ['counter']
+    assert lib['relocations'] == [{'va': 0x3000, 'type': 1026, 'symbol': 1,
+                                   'name': 'puts', 'kind': 'got'}]
+    # adrp x8, 0x1000; ldr x0, [x8, #8]; ret
+    got_read = bytes.fromhex('08000090 000540f9 c0035fd6')
+    patched = bytearray(data)
+    patched[0x1000:0x1000 + len(got_read)] = got_read
+    struct.pack_into('<Q', patched, 0x2080, 0x1008)
+    with pytest.raises(ValueError, match='relocated'):
+        read_elf(bytes(patched), va=0x1000, lift=True)
