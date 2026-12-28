@@ -173,6 +173,19 @@ def test_direct_call_contexts(body, depth, expected):
         read_elf(data, va=0x1100, lift=True, inline_depth=depth - 1)
 
 
+def test_inline_depth_extends_past_symbol_extent():
+    # Thumb caller is exactly 10 bytes; helper sits after the symbol's declared size.
+    code = bytes.fromhex('80b5 6f46 00f001f8 80bd 0844 7047')
+    data = bytearray(image(40, 32, code, dynamic=True, sections=True))
+    data[0xe8:0xec] = (10).to_bytes(4, 'little')  # demo st_size, caller only
+    assert len(read_elf(bytes(data), symbol='demo', count=16)['instructions']) == 4
+    with pytest.raises(ValueError, match='CALL|outside listing'):
+        read_elf(bytes(data), symbol='demo', lift=True, count=16)
+    lib = read_elf(bytes(data), symbol='demo', inline_depth=1, count=16)
+    assert len(lib['instructions']) == 6
+    assert fold(lib['llvm_ir'], 3, 4, 32) == 7
+
+
 @pytest.mark.parametrize('machine,bits,mode,code,expected', [
     (40, 32, 'arm', ARM_CALL, 7),
     (40, 32, 'thumb', THUMB_CALL, 7),

@@ -125,10 +125,12 @@ def _symbols(elf, data, symbol):
     return sorted(imports), sorted(exports), next(iter(matches), None), has_dynsym
 
 
-def _listing(data, loads, arch, decoder_mode, function, va, mode, count):
+def _listing(data, loads, arch, decoder_mode, function, va, mode, count, *, extend=False):
     extent = 0
     if function is not None:
         va, extent = function
+        if extend:
+            extent = 0
     if mode is not None and (arch != cs.CS_ARCH_ARM or mode not in ('arm', 'thumb') or va is None):
         raise ValueError('mode must select arm or thumb for an ARM32 listing')
     if va is None:
@@ -185,7 +187,8 @@ def read_elf(data: bytes, *, symbol=None, va=None, mode=None, count=16, lift=Fal
         loads, dynamic = _segments(elf, len(data))
         needed = _needed(elf, data, loads, dynamic)
         imports, exports, function, has_dynsym = _symbols(elf, data, symbol)
-        instructions = _listing(data, loads, arch, decoder_mode, function, va, mode, count)
+        instructions = _listing(data, loads, arch, decoder_mode, function, va, mode, count,
+                                extend=bool(inline_depth))
     except (ELFError, cs.CsError, KeyError, IndexError, OverflowError) as exc:
         raise ValueError(f'invalid ELF: {exc}') from exc
 
