@@ -22890,3 +22890,243 @@ entry:
     EXPECT_NE(lm->to_ir_string().find("ret i32 99"), std::string::npos) << lm->to_ir_string();
   }
 }
+
+TEST(Phase2PassesTest, OverlayFoldBooleanConeAndOreansExactMbaIdentities) {
+  // 1. Positive `overlay_fold`: 2-valued boolean-cone address `sub -6, select(c, A, B)` (where
+  //    the select has multiple uses so InstCombine does not sink `sub` into it) folds to `select`
+  //    using a single use of the address value, and preserves exact SMT equivalence.
+  {
+    constexpr karyo::VA kBase = 0x140010000ULL;
+    karyo::OverlayMap ov;
+    std::vector<uint8_t> buf(0x400, 0);
+    // Offset 0x100 -> 0x11223344, Offset 0x200 -> 0x55667788
+    uint32_t v0 = 0x11223344u, v1 = 0x55667788u;
+    std::memcpy(buf.data() + 0x100, &v0, 4);
+    std::memcpy(buf.data() + 0x200, &v1, 4);
+    ov.add_region(kBase, buf, karyo::MemoryMutability::Constant, ".vmp");
+
+    // -6 - (-0x140010106) = 0x140010100 = 5368774912; -6 - (-0x140010206) = 0x140010200 = 5368775168
+    const std::string ir = R"(
+define i32 @vmp_sub_select_load(i1 %cond) {
+entry:
+  %sel = select i1 %cond, i64 -5368774918, i64 -5368775174
+  %addr = sub i64 -6, %sel
+  %key = trunc i64 %sel to i32
+  %ptr = inttoptr i64 %addr to ptr addrspace(1)
+  %ld = load i32, ptr addrspace(1) %ptr, align 2
+  %res = xor i32 %ld, %key
+  ret i32 %res
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(opt->module(), karyo::Arch::X86_64, ov, /*trust_const=*/true), 1u);
+    opt->run_passes("default<O3>");
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err;
+    const std::string out = opt->to_ir_string();
+    EXPECT_EQ(out.find("load i32"), std::string::npos) << out;
+    karyo::EquivOptions eq_opts;
+    eq_opts.overlay = &ov;
+    eq_opts.timeout_ms = 5000;
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\nOPT:\n" << out;
+  }
+
+  // 2. Negative `overlay_fold`: if one of the 2 boolean-cone addresses is Mutable/unmapped, fail closed.
+  {
+    constexpr karyo::VA kBase = 0x140010000ULL;
+    karyo::OverlayMap ov;
+    std::vector<uint8_t> buf(0x180, 0xAA);
+    ov.add_region(kBase, buf, karyo::MemoryMutability::Constant, ".vmp");
+    const std::string ir = R"(
+define i32 @partial_const_fail_closed(i1 %cond) {
+entry:
+  %sel = select i1 %cond, i64 -5368774918, i64 -5368775174
+  %addr = sub i64 -6, %sel
+  %ptr = inttoptr i64 %addr to ptr addrspace(1)
+  %ld = load i32, ptr addrspace(1) %ptr, align 2
+  ret i32 %ld
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), karyo::Arch::X86_64, ov, /*trust_const=*/true), 0u);
+    EXPECT_NE(mod->to_ir_string().find("load i32"), std::string::npos);
+  }
+
+  // 3. Positive `mba_simplify`: Oreans exact identities `(-2*(x&y))-(x^y) == -(x+y)`,
+  //    `~(x^y) - 2*(x&y) == ~(x+y)`, and `(((z+K)&m) + ((~K)-z)) ^ ((~K)-z) == (z+K)&m`,
+  //    all SMT-verified for exact equivalence.
+  {
+    const std::pair<const char*, const char*> cases[] = {
+        {"oreans_mba_neg_sum", R"(
+define i64 @oreans_mba_neg_sum(i64 noundef %a, i64 noundef %b) {
+entry:
+  %and = and i64 %a, %b
+  %mul = mul i64 %and, -2
+  %xor = xor i64 %a, %b
+  %sub = sub i64 %mul, %xor
+  ret i64 %sub
+}
+)"},
+        {"oreans_mba_not_sum", R"(
+define i64 @oreans_mba_not_sum(i64 noundef %a, i64 noundef %b) {
+entry:
+  %xor = xor i64 %a, %b
+  %nx = xor i64 %xor, -1
+  %and = and i64 %a, %b
+  %shl = shl i64 %and, 1
+  %sub = sub i64 %nx, %shl
+  ret i64 %sub
+}
+)"},
+        {"oreans_mba_disjoint_add_xor", R"(
+define i64 @oreans_mba_disjoint_add_xor(i64 %rcx) {
+entry:
+  %0 = add i64 %rcx, 192434495
+  %1 = and i64 %0, 284515867
+  %2 = sub i64 -192434496, %rcx
+  %3 = and i64 %0, -284515868
+  %4 = add i64 %3, %2
+  %5 = xor i64 %4, %2
+  %6 = or i64 %5, %1
+  %7 = add i64 %6, -192434495
+  ret i64 %7
+}
+)"},
+    };
+    for (const auto& [name, ir] : cases) {
+      auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+      auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+      ASSERT_NE(orig, nullptr) << name;
+      ASSERT_NE(opt, nullptr) << name;
+      opt->run_passes("mba_simplify,default<O3>");
+      std::string err;
+      ASSERT_TRUE(opt->verify(&err)) << name << ": " << err;
+      const std::string out = opt->to_ir_string();
+      EXPECT_EQ(out.find("mul i64"), std::string::npos) << name << "\n" << out;
+      EXPECT_EQ(out.find("shl i64"), std::string::npos) << name << "\n" << out;
+      if (std::string(name) == "oreans_mba_disjoint_add_xor") {
+        EXPECT_NE(out.find("ret i64 %rcx"), std::string::npos) << out;
+      }
+      karyo::EquivOptions eq_opts;
+      eq_opts.timeout_ms = 5000;
+      auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+      EXPECT_TRUE(eq.equivalent) << name << ": " << eq.reason << "\nOPT:\n" << out;
+    }
+  }
+
+  // 4. Adversarial negative `mba_simplify`: escaping `y`, escaping `sum`, direct-not escaping `y`,
+  //    and vector `sub <2 x i64>` must all remain sound and crash-free.
+  {
+    const std::string ir = R"(
+define { i64, i64 } @escaping_undef_y_guard(i64 %rcx) {
+entry:
+  %0 = add i64 %rcx, 10
+  %y = sub i64 -11, %rcx
+  %a = and i64 %0, 255
+  %sum = add i64 %a, %y
+  %x = xor i64 %sum, %y
+  %r0 = insertvalue { i64, i64 } poison, i64 %x, 0
+  %r1 = insertvalue { i64, i64 } %r0, i64 %y, 1
+  ret { i64, i64 } %r1
+}
+
+define { i64, i64 } @disjoint_add_escaping_sum(i64 %z) {
+entry:
+  %x = add i64 %z, 10
+  %y = sub i64 -11, %z
+  %a = and i64 %x, 255
+  %sum = add i64 %a, %y
+  %res_sum = xor i64 %sum, %y
+  %r0 = insertvalue { i64, i64 } poison, i64 %res_sum, 0
+  %r1 = insertvalue { i64, i64 } %r0, i64 %sum, 1
+  ret { i64, i64 } %r1
+}
+
+define { i64, i64 } @direct_not_undef_break(i64 %x) {
+entry:
+  %y = xor i64 %x, -1
+  %a = and i64 %x, 255
+  %sum = add i64 %a, %y
+  %res_not = xor i64 %sum, %y
+  %r0 = insertvalue { i64, i64 } poison, i64 %res_not, 0
+  %r1 = insertvalue { i64, i64 } %r0, i64 %y, 1
+  ret { i64, i64 } %r1
+}
+
+define <2 x i64> @vector_sub_no_crash(<2 x i64> %a, <2 x i64> %b) {
+entry:
+  %s = sub <2 x i64> %a, %b
+  ret <2 x i64> %s
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    mod->run_passes("mba_simplify");
+    const std::string out = mod->to_ir_string();
+    EXPECT_NE(out.find("%x = xor i64 %sum, %y"), std::string::npos) << out;
+    EXPECT_NE(out.find("%res_sum = xor i64 %sum, %y"), std::string::npos) << out;
+    EXPECT_NE(out.find("%res_not = xor i64 %sum, %y"), std::string::npos) << out;
+    EXPECT_NE(out.find("sub <2 x i64> %a, %b"), std::string::npos) << out;
+  }
+
+  // 5. Adversarial negative `overlay_fold`: correlated multi-use non-`noundef` boolean leaves
+  //    and shared `inttoptr`/`gep` wrappers over potentially-`undef` `int_va` must fail closed.
+  {
+    constexpr karyo::VA kBase = 0x140010000ULL;
+    karyo::OverlayMap ov;
+    std::vector<uint8_t> buf(0x400, 0x33);
+    ov.add_region(kBase, buf, karyo::MemoryMutability::Constant, ".vmp");
+    const std::string ir = R"(
+define { i32, i64 } @undef_xor_self(i1 %c) {
+entry:
+  %x = xor i1 %c, %c
+  %zx = zext i1 %x to i64
+  %addr = add i64 %zx, 5368774912
+  %ptr = inttoptr i64 %addr to ptr addrspace(1)
+  %ld = load i32, ptr addrspace(1) %ptr, align 1
+  %r0 = insertvalue { i32, i64 } poison, i32 %ld, 0
+  %r1 = insertvalue { i32, i64 } %r0, i64 %addr, 1
+  ret { i32, i64 } %r1
+}
+
+define { i32, i64 } @undef_two_selects(i1 %c) {
+entry:
+  %s1 = select i1 %c, i64 4, i64 0
+  %s2 = select i1 %c, i64 8, i64 0
+  %off = add i64 %s1, %s2
+  %addr = add i64 %off, 5368774912
+  %ptr = inttoptr i64 %addr to ptr addrspace(1)
+  %ld = load i32, ptr addrspace(1) %ptr, align 4
+  %r0 = insertvalue { i32, i64 } poison, i32 %ld, 0
+  %r1 = insertvalue { i32, i64 } %r0, i64 %addr, 1
+  ret { i32, i64 } %r1
+}
+
+define { i32, i32 } @undef_shared_inttoptr_gep(i1 %c) {
+entry:
+  %p0 = inttoptr i1 %c to ptr addrspace(1)
+  %ptr = getelementptr i8, ptr addrspace(1) %p0, i64 5368774912
+  %ld1 = load i32, ptr addrspace(1) %ptr, align 1
+  %ld2 = load i32, ptr addrspace(1) %ptr, align 1
+  %r0 = insertvalue { i32, i32 } poison, i32 %ld1, 0
+  %r1 = insertvalue { i32, i32 } %r0, i32 %ld2, 1
+  ret { i32, i32 } %r1
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    // Make the two values at +0 and +1 distinct so `c0 != c1` on `@undef_shared_inttoptr_gep`.
+    buf[0x100] = 0x11;
+    buf[0x101] = 0x22;
+    karyo::OverlayMap ov_diff;
+    ov_diff.add_region(kBase, buf, karyo::MemoryMutability::Constant, ".vmp");
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), karyo::Arch::X86_64, ov_diff, /*trust_const=*/true),
+              0u)
+        << mod->to_ir_string();
+  }
+}

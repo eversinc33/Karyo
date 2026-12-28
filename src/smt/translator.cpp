@@ -721,6 +721,22 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
                     continue;
                   }
                 }
+                {
+                  int64_t extra_const = 0;
+                  if (const llvm::Value* int_va = ir::unwrap_target_int_offset(
+                          const_cast<llvm::Value*>(li->getPointerOperand()), dl, extra_const)) {
+                    if (int_va->getType()->isIntegerTy() && int_va->getType()->getIntegerBitWidth() <= 64) {
+                      FiniteTargets ft =
+                          eval_boolean_cone(int_va, /*strict_01=*/true, /*max_leaves=*/4, /*max_targets=*/16);
+                      if (ft.is_proven()) {
+                        for (const llvm::APInt& fv : ft.values) {
+                          const VA cand_va = ir::mask_va(fv.getZExtValue() + static_cast<uint64_t>(extra_const), arch_);
+                          seed_const_overlay_range(cand_va, byte_sz);
+                        }
+                      }
+                    }
+                  }
+                }
                 if (auto base_va = find_const_table_base(li->getPointerOperand())) {
                   // Read contiguous constant overlay entries from `base_va` (byte-granular up to
                   // 4096 offsets to handle aligned and misaligned `byte_sz > 1` loads uniformly,

@@ -1,6 +1,7 @@
 #include "finite_domain_internal.hpp"
 
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -1216,8 +1217,57 @@ bool cone_has_unsafe_undef_poison_or_freeze(const BooleanConePlan& plan) {
   return false;
 }
 
+bool cone_has_correlated_undef_leaf(const BooleanConePlan& plan, const llvm::Instruction* ctx_inst,
+                                    const llvm::DominatorTree* dt) {
+  if (!ctx_inst || plan.leaves.empty() || plan.root_idx < 0 ||
+      static_cast<size_t>(plan.root_idx) >= plan.compiled.size()) {
+    return false;
+  }
+  const size_t n = plan.compiled.size();
+  std::vector<uint8_t> paths(n, 0);
+  paths[static_cast<size_t>(plan.root_idx)] = 1;
+  auto add_sat = [](uint8_t& dst, uint8_t inc) {
+    const unsigned sum = static_cast<unsigned>(dst) + static_cast<unsigned>(inc);
+    dst = static_cast<uint8_t>(sum > 2u ? 2u : sum);
+  };
+  std::vector<uint8_t> leaf_paths(plan.leaves.size(), 0);
+  for (size_t rev = n; rev > 0; --rev) {
+    const size_t idx = rev - 1;
+    const uint8_t p = paths[idx];
+    if (p == 0) continue;
+    const CompiledNode& cn = plan.compiled[idx];
+    if (cn.kind == CompiledKind::Leaf) {
+      if (cn.leaf_bit < leaf_paths.size()) {
+        add_sat(leaf_paths[cn.leaf_bit], p);
+      }
+      continue;
+    }
+    if (cn.kind == CompiledKind::Phi) {
+      for (uint32_t j = 0; j < cn.incoming_count; ++j) {
+        const int32_t inc_idx = plan.phi_incoming_indices[cn.incoming_begin + j];
+        if (inc_idx >= 0 && static_cast<size_t>(inc_idx) < n) {
+          add_sat(paths[static_cast<size_t>(inc_idx)], p);
+        }
+      }
+      continue;
+    }
+    for (int32_t op : cn.op_idx) {
+      if (op >= 0 && static_cast<size_t>(op) < n) {
+        add_sat(paths[static_cast<size_t>(op)], p);
+      }
+    }
+  }
+  for (size_t b = 0; b < plan.leaves.size(); ++b) {
+    if (leaf_paths[b] > 1 && !llvm::isGuaranteedNotToBeUndef(plan.leaves[b], /*AC=*/nullptr, ctx_inst, dt)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01, uint32_t max_leaves, uint32_t max_targets,
-                                bool reject_undef_poison_freeze, const llvm::DominatorTree* dt) {
+                                bool reject_undef_poison_freeze, const llvm::DominatorTree* dt,
+                                const llvm::Instruction* undef_ctx_inst) {
   FiniteTargets out;
   BooleanConePlan plan = collect_boolean_cone_plan(root, strict_01, max_leaves, dt);
   if (!plan.is_proven()) {
@@ -1225,7 +1275,8 @@ FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01, uint32_
     out.hit_cap = plan.hit_cap;
     return out;
   }
-  if (reject_undef_poison_freeze && cone_has_unsafe_undef_poison_or_freeze(plan)) {
+  if (reject_undef_poison_freeze &&
+      (cone_has_unsafe_undef_poison_or_freeze(plan) || cone_has_correlated_undef_leaf(plan, undef_ctx_inst, dt))) {
     return out;
   }
 

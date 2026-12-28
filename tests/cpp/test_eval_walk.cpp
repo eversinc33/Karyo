@@ -2504,32 +2504,94 @@ TEST(EvalWalkTest, LutIndirectJumpAndPerCaseRegRecovery) {
   constexpr VA base = 0x140001000ULL;
   constexpr VA rdata_va = 0x140002000ULL;
 
-  // Build `.rdata` LUTs for a 2-way `(ecx & 1)` jump target using `bswap(lut0[idx]) ^ lut1[idx]`:
-  //   idx=0 -> 0x140001080 (T0), idx=1 -> 0x1400010A0 (T1)
-  // Plus correlated per-case LUTs for `r11` and `r8`:
-  //   r11: {rdata_va + 0x30, rdata_va + 0x34}, r8: {0x111, 0x222}
-  //   [r11]: {0x1000, 0x2000} -> T0 returns 0x1111 (4369), T1 returns 0x2222 (8738).
-  const uint32_t lut1_0 = 0x11223344u;
-  const uint32_t lut1_1 = 0x55667788u;
   auto bswap32 = [](uint32_t v) -> uint32_t {
     return ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | ((v >> 24) & 0xFFu);
   };
+
+  // 1. Multi-entry (>2) `(ecx & 3)` LUT: 2-value `overlay_fold` does not fold 4 distinct addresses,
+  //    so `refine_fold_luts = false` leaves the site unresolved while `refine_fold_luts = true` resolves it.
+  {
+    const uint32_t k0 = 0x11223344u, k1 = 0x55667788u, k2 = 0x99AABBCCu, k3 = 0xDDEEFF00u;
+    std::vector<uint8_t> rdata4;
+    append_u32(rdata4, bswap32(0x1080u ^ k0));
+    append_u32(rdata4, bswap32(0x10A0u ^ k1));
+    append_u32(rdata4, bswap32(0x1080u ^ k2));
+    append_u32(rdata4, bswap32(0x10A0u ^ k3));
+    append_u32(rdata4, k0);
+    append_u32(rdata4, k1);
+    append_u32(rdata4, k2);
+    append_u32(rdata4, k3);
+
+    std::vector<uint8_t> text4(0x100, 0xCC);
+    size_t p = 0;
+    auto emit = [&](const std::vector<uint8_t>& b) {
+      std::memcpy(text4.data() + p, b.data(), b.size());
+      p += b.size();
+    };
+    auto emit_movabs = [&](uint8_t rex, uint8_t op, uint64_t imm) {
+      text4[p++] = rex;
+      text4[p++] = op;
+      std::memcpy(text4.data() + p, &imm, 8);
+      p += 8;
+    };
+    emit({0x89, 0xC8, 0x83, 0xE0, 0x03, 0x41, 0x89, 0xC2});  // mov eax,ecx; and eax,3; mov r10d,eax
+    emit_movabs(0x48, 0xBB, rdata_va);
+    emit({0x42, 0x8B, 0x04, 0x93, 0x0F, 0xC8, 0x42, 0x33, 0x44, 0x93, 0x10});
+    emit_movabs(0x48, 0xBA, 0x140000000ULL);
+    emit({0x48, 0x01, 0xD0, 0xFF, 0xE0});
+    text4[0x80] = 0xC3;
+    text4[0xA0] = 0xC3;
+
+    WalkHarness h4(build_pe64(text4, rdata4));
+    h4.ov.add_region(rdata_va, rdata4, MemoryMutability::Constant, "rdata");
+    {
+      ConcolicExplorer explorer(h4.img, h4.disasm, h4.sleigh);
+      ConcolicOptions opts;
+      opts.entry_va = base;
+      opts.num_args = 1;
+      opts.indirect.finite_domain = true;
+      opts.indirect.image_loads_in_walk = false;
+      opts.indirect.refine_fold_luts = false;
+      opts.post_opt.level = ConcolicOptLevel::RegsOnly;
+      ConcolicReport rep = explorer.explore(h4.ov, opts);
+      EXPECT_EQ(rep.vm_exits, 0u);
+      EXPECT_FALSE(rep.unresolved_sites.empty());
+    }
+    {
+      ConcolicExplorer explorer(h4.img, h4.disasm, h4.sleigh);
+      ConcolicOptions opts;
+      opts.entry_va = base;
+      opts.num_args = 1;
+      opts.indirect.finite_domain = true;
+      opts.indirect.image_loads_in_walk = false;
+      opts.indirect.refine_fold_luts = true;
+      opts.post_opt.level = ConcolicOptLevel::RegsOnly;
+      ConcolicReport rep = explorer.explore(h4.ov, opts);
+      EXPECT_EQ(rep.vm_exits, 2u);
+      EXPECT_TRUE(rep.unresolved_sites.empty());
+      EXPECT_TRUE(rep.jump_indirect_sites.empty());
+    }
+  }
+
+  // 2. Correlated 2-way `(ecx & 1)` LUT jump target + per-case `(r11, r8)` recovery:
+  //    idx=0 -> 0x140001080 (T0), idx=1 -> 0x1400010A0 (T1)
+  //    r11: {rdata_va + 0x30, rdata_va + 0x34}, r8: {0x111, 0x222}
+  //    [r11]: {0x1000, 0x2000} -> T0 returns 0x1111 (4369), T1 returns 0x2222 (8738).
+  const uint32_t lut1_0 = 0x11223344u;
+  const uint32_t lut1_1 = 0x55667788u;
   std::vector<uint8_t> rdata;
   append_u32(rdata, bswap32(0x1080u ^ lut1_0));  // +0x00: lut0[0]
   append_u32(rdata, bswap32(0x10A0u ^ lut1_1));  // +0x04: lut0[1]
   append_u32(rdata, lut1_0);                     // +0x08: lut1[0]
   append_u32(rdata, lut1_1);                     // +0x0C: lut1[1]
   append_u64(rdata, rdata_va + 0x30);            // +0x10: lut_r11[0]
-  append_u64(rdata, rdata_va + 0x38);            // +0x18: lut_r11[1] (actually +0x34 below, align nicely)
-  // Fix +0x18 to rdata_va + 0x34:
-  rdata.resize(0x18);
-  append_u64(rdata, rdata_va + 0x34);  // +0x18: lut_r11[1]
-  append_u32(rdata, 0x111u);           // +0x20: lut_r8[0]
-  append_u32(rdata, 0x222u);           // +0x24: lut_r8[1]
-  append_u32(rdata, 0u);               // +0x28: pad
-  append_u32(rdata, 0u);               // +0x2C: pad
-  append_u32(rdata, 0x1000u);          // +0x30: payload[0]
-  append_u32(rdata, 0x2000u);          // +0x34: payload[1]
+  append_u64(rdata, rdata_va + 0x34);            // +0x18: lut_r11[1]
+  append_u32(rdata, 0x111u);                     // +0x20: lut_r8[0]
+  append_u32(rdata, 0x222u);                     // +0x24: lut_r8[1]
+  append_u32(rdata, 0u);                         // +0x28: pad
+  append_u32(rdata, 0u);                         // +0x2C: pad
+  append_u32(rdata, 0x1000u);                    // +0x30: payload[0]
+  append_u32(rdata, 0x2000u);                    // +0x34: payload[1]
 
   std::vector<uint8_t> text(0x100, 0xCC);
   size_t p = 0;
@@ -2574,24 +2636,6 @@ TEST(EvalWalkTest, LutIndirectJumpAndPerCaseRegRecovery) {
   WalkHarness h(build_pe64(text, rdata));
   h.ov.add_region(rdata_va, rdata, MemoryMutability::Constant, "rdata");
 
-  // 1. With `image_loads_in_walk = false` and `refine_fold_luts = false`, fast clone cannot fold the LUTs.
-  {
-    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
-    ConcolicOptions opts;
-    opts.entry_va = base;
-    opts.num_args = 1;
-    opts.indirect.finite_domain = true;
-    opts.indirect.image_loads_in_walk = false;
-    opts.indirect.refine_fold_luts = false;
-    opts.post_opt.level = ConcolicOptLevel::RegsOnly;
-    ConcolicReport rep = explorer.explore(h.ov, opts);
-    EXPECT_EQ(rep.vm_exits, 0u);
-    EXPECT_FALSE(rep.unresolved_sites.empty());
-  }
-
-  // 2. With `image_loads_in_walk = false`, `refine_fold_luts = true`, and `recover_regs = true`,
-  //    a single `explore()` resolves both targets, recovers per-case `(r11, r8)`, and eliminates
-  //    loads in both switch target arms under `RegsOnly`.
   {
     ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
     ConcolicOptions opts;

@@ -80,9 +80,13 @@ DomainCertainty is_provably_boolean(const llvm::Value* v);
 
 /// Exact lockstep boolean-domain cone evaluator over `{0, 1}` leaves (scalar & `<2 x iN>`) and
 /// lockstep same-block `PHINode`s, supporting integer bitwidths up to 128 bits via `llvm::APInt`.
+/// When `reject_undef_poison_freeze` is true and `undef_ctx_inst` is provided, also rejects
+/// cones where any canonical leaf reachable along >1 DAG path from `root` is not guaranteed
+/// non-`undef` at `undef_ctx_inst`.
 FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01 = true, uint32_t max_leaves = 14,
                                 uint32_t max_targets = 0, bool reject_undef_poison_freeze = false,
-                                const llvm::DominatorTree* dt = nullptr);
+                                const llvm::DominatorTree* dt = nullptr,
+                                const llvm::Instruction* undef_ctx_inst = nullptr);
 
 /// Per-bucket exact implications produced by `analyze_boolean_cone_implications`.
 struct BooleanConeBucket {

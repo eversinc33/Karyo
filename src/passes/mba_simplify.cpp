@@ -701,15 +701,36 @@ llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, const llvm::D
     }
   }
 
-  auto is_not_of = [](llvm::Value* cand, llvm::Value* base) -> bool {
-    if (match(cand, m_Not(m_Specific(base)))) return true;
+  auto is_not_of = [](llvm::Value* cand, llvm::Value* base, llvm::Value** shared_var = nullptr) -> bool {
+    if (match(cand, m_Not(m_Specific(base)))) {
+      if (shared_var) *shared_var = base;
+      return true;
+    }
     llvm::Value* neg_src = nullptr;
-    if (match(base, m_Neg(m_Value(neg_src))) && match(cand, m_c_Add(m_Specific(neg_src), m_AllOnes()))) return true;
-    if (match(cand, m_Neg(m_Value(neg_src))) && match(base, m_c_Add(m_Specific(neg_src), m_AllOnes()))) return true;
+    if (match(base, m_Neg(m_Value(neg_src))) && match(cand, m_c_Add(m_Specific(neg_src), m_AllOnes()))) {
+      if (shared_var) *shared_var = neg_src;
+      return true;
+    }
+    if (match(cand, m_Neg(m_Value(neg_src))) && match(base, m_c_Add(m_Specific(neg_src), m_AllOnes()))) {
+      if (shared_var) *shared_var = neg_src;
+      return true;
+    }
+    llvm::Value* add_x = nullptr;
+    const llvm::APInt *k_add = nullptr, *k_sub = nullptr;
+    if (match(base, m_c_Add(m_Value(add_x), m_APInt(k_add))) && match(cand, m_Sub(m_APInt(k_sub), m_Specific(add_x))) &&
+        *k_sub == ~(*k_add)) {
+      if (shared_var) *shared_var = add_x;
+      return true;
+    }
+    if (match(cand, m_c_Add(m_Value(add_x), m_APInt(k_add))) && match(base, m_Sub(m_APInt(k_sub), m_Specific(add_x))) &&
+        *k_sub == ~(*k_add)) {
+      if (shared_var) *shared_var = add_x;
+      return true;
+    }
     return false;
   };
-  auto is_not_undef_or_one_use = [&](llvm::Value* kept, llvm::Value* dropped) -> bool {
-    if (llvm::isGuaranteedNotToBeUndef(kept, nullptr, I, &DT)) return true;
+  auto is_not_undef_or_one_use = [&](llvm::Value* shared_var, llvm::Value* dropped) -> bool {
+    if (llvm::isGuaranteedNotToBeUndef(shared_var, nullptr, I, &DT)) return true;
     auto* di = llvm::dyn_cast<llvm::Instruction>(dropped);
     return di && di->hasOneUse();
   };
@@ -723,16 +744,17 @@ llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, const llvm::D
     if (a0 && a1 && match(a0, m_And(m_Value(x0), m_Value(y0))) && match(a1, m_And(m_Value(x1), m_Value(y1)))) {
       const bool ands_excl = a0->hasOneUse() && a1->hasOneUse();
       auto try_pair = [&](llvm::Value* p0, llvm::Value* q0, llvm::Value* p1, llvm::Value* q1) -> llvm::Value* {
-        if (is_not_of(p0, p1) && is_not_of(q1, q0)) {
-          const bool safe = (llvm::isGuaranteedNotToBeUndef(p1, nullptr, I, &DT) &&
-                             llvm::isGuaranteedNotToBeUndef(q0, nullptr, I, &DT)) ||
-                            (ands_excl && is_not_undef_or_one_use(p1, p0) && is_not_undef_or_one_use(q0, q1));
+        llvm::Value *sp = nullptr, *sq = nullptr;
+        if (is_not_of(p0, p1, &sp) && is_not_of(q1, q0, &sq)) {
+          const bool safe = (llvm::isGuaranteedNotToBeUndef(sp, nullptr, I, &DT) &&
+                             llvm::isGuaranteedNotToBeUndef(sq, nullptr, I, &DT)) ||
+                            (ands_excl && is_not_undef_or_one_use(sp, p0) && is_not_undef_or_one_use(sq, q1));
           if (safe) return B.CreateXor(p1, q0);
         }
-        if (is_not_of(p1, p0) && is_not_of(q0, q1)) {
-          const bool safe = (llvm::isGuaranteedNotToBeUndef(p0, nullptr, I, &DT) &&
-                             llvm::isGuaranteedNotToBeUndef(q1, nullptr, I, &DT)) ||
-                            (ands_excl && is_not_undef_or_one_use(p0, p1) && is_not_undef_or_one_use(q1, q0));
+        if (is_not_of(p1, p0, &sp) && is_not_of(q0, q1, &sq)) {
+          const bool safe = (llvm::isGuaranteedNotToBeUndef(sp, nullptr, I, &DT) &&
+                             llvm::isGuaranteedNotToBeUndef(sq, nullptr, I, &DT)) ||
+                            (ands_excl && is_not_undef_or_one_use(sp, p1) && is_not_undef_or_one_use(sq, q0));
           if (safe) return B.CreateXor(p0, q1);
         }
         return nullptr;
@@ -761,6 +783,38 @@ llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, const llvm::D
         match(inner, m_c_And(m_Not(m_Value(a)), m_Value(b))) && same_pair(x, y, a, b)) {
       return B.CreateSub(a, b);
     }
+    // Negated `(x ^ y) + 2*(x & y) == x + y`: `(-2*(x & y)) - (x ^ y) -> -(x + y)`
+    // and `~(x ^ y) - 2*(x & y) -> ~(x + y)`, guarded against `undef` duplication.
+    if (I->getType()->isIntegerTy()) {
+      const unsigned bw = I->getType()->getIntegerBitWidth();
+      const llvm::APInt* c_neg2 = nullptr;
+      if (bw >= 2 && match(lhs, m_c_Mul(m_Value(inner), m_APInt(c_neg2))) &&
+          *c_neg2 == llvm::APInt(bw, static_cast<uint64_t>(-2), /*isSigned=*/true) &&
+          match(inner, m_And(m_Value(x), m_Value(y))) && match(rhs, m_Xor(m_Value(a), m_Value(b))) &&
+          same_pair(x, y, a, b) && !llvm::isa<llvm::UndefValue>(x) && !llvm::isa<llvm::UndefValue>(y)) {
+        auto* li = llvm::dyn_cast<llvm::Instruction>(lhs);
+        auto* ii = llvm::dyn_cast<llvm::Instruction>(inner);
+        auto* ri = llvm::dyn_cast<llvm::Instruction>(rhs);
+        const bool safe = (llvm::isGuaranteedNotToBeUndef(x, nullptr, I, &DT) &&
+                           llvm::isGuaranteedNotToBeUndef(y, nullptr, I, &DT)) ||
+                          (li && li->hasOneUse() && ii && ii->hasOneUse() && ri && ri->hasOneUse());
+        if (safe) return B.CreateNeg(B.CreateAdd(x, y));
+      }
+      llvm::Value* xor_v = nullptr;
+      if (match(lhs, m_Not(m_Value(xor_v))) && match(xor_v, m_Xor(m_Value(x), m_Value(y))) && match_2x(rhs, inner) &&
+          match(inner, m_And(m_Value(a), m_Value(b))) && same_pair(x, y, a, b) && !llvm::isa<llvm::UndefValue>(x) &&
+          !llvm::isa<llvm::UndefValue>(y)) {
+        auto* li = llvm::dyn_cast<llvm::Instruction>(lhs);
+        auto* xi = llvm::dyn_cast<llvm::Instruction>(xor_v);
+        auto* ri = llvm::dyn_cast<llvm::Instruction>(rhs);
+        auto* ii = llvm::dyn_cast<llvm::Instruction>(inner);
+        const bool safe =
+            (llvm::isGuaranteedNotToBeUndef(x, nullptr, I, &DT) &&
+             llvm::isGuaranteedNotToBeUndef(y, nullptr, I, &DT)) ||
+            (li && li->hasOneUse() && xi && xi->hasOneUse() && ri && ri->hasOneUse() && ii && ii->hasOneUse());
+        if (safe) return B.CreateNot(B.CreateAdd(x, y));
+      }
+    }
     // Single-step `((~a & b) | (a & ~b)) - 2*(~a & b) -> a - b` (including `x - 1 == ~(-x)`),
     // handling shared `t0 = ~a & b` between `or` and `2*t0` without escaping `undef` duplication.
     if (auto* or_bo = llvm::dyn_cast<llvm::BinaryOperator>(lhs);
@@ -780,13 +834,14 @@ llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, const llvm::D
           match(t1_i, m_And(m_Value(a1), m_Value(nb)))) {
         auto try_sub_or = [&](llvm::Value* cand_na, llvm::Value* cand_b, llvm::Value* cand_a,
                               llvm::Value* cand_nb) -> llvm::Value* {
-          if (!is_not_of(cand_na, cand_a) || !is_not_of(cand_nb, cand_b)) return nullptr;
-          const bool noundef = llvm::isGuaranteedNotToBeUndef(cand_a, nullptr, I, &DT) &&
-                               llvm::isGuaranteedNotToBeUndef(cand_b, nullptr, I, &DT);
+          llvm::Value *sa = nullptr, *sb = nullptr;
+          if (!is_not_of(cand_na, cand_a, &sa) || !is_not_of(cand_nb, cand_b, &sb)) return nullptr;
+          const bool noundef = llvm::isGuaranteedNotToBeUndef(sa, nullptr, I, &DT) &&
+                               llvm::isGuaranteedNotToBeUndef(sb, nullptr, I, &DT);
           const bool t0_excl = std::all_of(t0_i->user_begin(), t0_i->user_end(),
                                            [&](const llvm::User* u) { return u == or_bo || u == rhs_i; });
           const bool cone_excl = or_bo->hasOneUse() && rhs_i->hasOneUse() && t1_i->hasOneUse() && t0_excl &&
-                                 is_not_undef_or_one_use(cand_a, cand_na) && is_not_undef_or_one_use(cand_b, cand_nb);
+                                 is_not_undef_or_one_use(sa, cand_na) && is_not_undef_or_one_use(sb, cand_nb);
           return (noundef || cone_excl) ? B.CreateSub(cand_a, cand_b) : nullptr;
         };
         if (auto* r = try_sub_or(na, b0, a1, nb)) return r;
@@ -801,10 +856,11 @@ llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, const llvm::D
       if (auto* a1 = llvm::dyn_cast<llvm::BinaryOperator>(rhs); a1 && a1->getOpcode() == llvm::Instruction::And) {
         const bool ands_excl = a0->hasOneUse() && a1->hasOneUse();
         auto try_bit_diff = [&](llvm::Value* cx, llvm::Value* cny, llvm::Value* cnx, llvm::Value* cy) -> llvm::Value* {
-          if (!is_not_of(cny, cy) || !is_not_of(cnx, cx)) return nullptr;
-          const bool noundef = llvm::isGuaranteedNotToBeUndef(cx, nullptr, I, &DT) &&
-                               llvm::isGuaranteedNotToBeUndef(cy, nullptr, I, &DT);
-          const bool cone_excl = ands_excl && is_not_undef_or_one_use(cx, cnx) && is_not_undef_or_one_use(cy, cny);
+          llvm::Value *sx = nullptr, *sy = nullptr;
+          if (!is_not_of(cny, cy, &sy) || !is_not_of(cnx, cx, &sx)) return nullptr;
+          const bool noundef = llvm::isGuaranteedNotToBeUndef(sx, nullptr, I, &DT) &&
+                               llvm::isGuaranteedNotToBeUndef(sy, nullptr, I, &DT);
+          const bool cone_excl = ands_excl && is_not_undef_or_one_use(sx, cnx) && is_not_undef_or_one_use(sy, cny);
           return (noundef || cone_excl) ? B.CreateSub(cx, cy) : nullptr;
         };
         llvm::Value *l0 = a0->getOperand(0), *l1 = a0->getOperand(1), *r0 = a1->getOperand(0), *r1 = a1->getOperand(1);
@@ -884,6 +940,36 @@ llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, const llvm::D
     };
     if (auto* r = try_or_xor(op0, op1)) return r;
     if (auto* r = try_or_xor(op1, op0)) return r;
+    // Disjoint-add cancellation: `((x & m) + y) ^ y -> x & m` when `y == ~x` (including
+    // `(-1 - K) - z == ~(z + K)`), guarded so `y` does not escape with an independent `undef` read.
+    auto try_disjoint_add_xor = [&](llvm::Value* add_cand, llvm::Value* y_cand) -> llvm::Value* {
+      auto* add_bo = llvm::dyn_cast<llvm::BinaryOperator>(add_cand);
+      if (!add_bo || add_bo->getOpcode() != llvm::Instruction::Add) return nullptr;
+      llvm::Value* a_cand = nullptr;
+      if (add_bo->getOperand(0) == y_cand) {
+        a_cand = add_bo->getOperand(1);
+      } else if (add_bo->getOperand(1) == y_cand) {
+        a_cand = add_bo->getOperand(0);
+      } else {
+        return nullptr;
+      }
+      auto* and_bo = llvm::dyn_cast<llvm::BinaryOperator>(a_cand);
+      if (!and_bo || and_bo->getOpcode() != llvm::Instruction::And) return nullptr;
+      auto* y_inst = llvm::dyn_cast<llvm::Instruction>(y_cand);
+      const bool y_excl = y_inst && std::all_of(y_inst->user_begin(), y_inst->user_end(),
+                                                [&](const llvm::User* u) { return u == I || u == add_bo; });
+      for (unsigned side = 0; side < 2; ++side) {
+        llvm::Value* x_cand = and_bo->getOperand(side);
+        llvm::Value* shared_var = nullptr;
+        if (!is_not_of(y_cand, x_cand, &shared_var)) continue;
+        if (llvm::isGuaranteedNotToBeUndef(shared_var, nullptr, I, &DT) || (add_bo->hasOneUse() && y_excl)) {
+          return a_cand;
+        }
+      }
+      return nullptr;
+    };
+    if (auto* r = try_disjoint_add_xor(op0, op1)) return r;
+    if (auto* r = try_disjoint_add_xor(op1, op0)) return r;
   }
 
   // ((x & m) ^ c1) | c2 -> (x & m) ^ (c1 | c2) when (m & c2) == 0,

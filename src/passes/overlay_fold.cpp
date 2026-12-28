@@ -1,5 +1,6 @@
 #include "overlay_fold_internal.hpp"
 #include <karyo/alloca_analysis.hpp>
+#include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
@@ -247,7 +248,76 @@ uint32_t fold_overlay_constants_in_func(llvm::Function& F, Arch arch, const Over
               itp_wrapper = cast;
             }
           }
-          if (!choice || !choice->getCondition()->getType()->isIntegerTy(1)) continue;
+          if (!choice || !choice->getCondition()->getType()->isIntegerTy(1)) {
+            // General finite-boolean-cone target VA folding: if the unwrapped integer address is
+            // proven by `eval_boolean_cone` to take 1 or 2 concrete values (e.g. `sub -6, select(c, A, B)`),
+            // fold directly using at most a single use of `int_va` (`icmp eq int_va, v0`), avoiding
+            // any condition duplication or `undef` correlation hazard.
+            int64_t extra_const = 0;
+            llvm::Value* int_va = ir::unwrap_target_int_offset(li->getPointerOperand(), dl, extra_const);
+            if (!int_va || !int_va->getType()->isIntegerTy() || int_va->getType()->getIntegerBitWidth() > 64) {
+              continue;
+            }
+            const unsigned ibw = int_va->getType()->getIntegerBitWidth();
+            llvm::DominatorTree& dt = ensure_dt();
+            FiniteTargets ft = eval_boolean_cone(int_va, /*strict_01=*/true, /*max_leaves=*/4, /*max_targets=*/2,
+                                                 /*reject_undef_poison_freeze=*/true, &dt, li);
+            if (!ft.is_proven() || ft.values.empty() || ft.values.size() > 2) continue;
+            if (ft.values.size() == 1) {
+              const VA va0 = ir::mask_va(ft.values[0].getZExtValue() + static_cast<uint64_t>(extra_const), arch);
+              if (llvm::Constant* c0 =
+                      read_overlay_const_value(overlay, target_writes, li, va0, arch, ctx, trust_const)) {
+                li->replaceAllUsesWith(c0);
+                to_erase.push_back(li);
+                ++folded;
+              }
+              continue;
+            }
+            const VA va0 = ir::mask_va(ft.values[0].getZExtValue() + static_cast<uint64_t>(extra_const), arch);
+            const VA va1 = ir::mask_va(ft.values[1].getZExtValue() + static_cast<uint64_t>(extra_const), arch);
+            llvm::Constant* c0 = read_overlay_const_value(overlay, target_writes, li, va0, arch, ctx, trust_const);
+            llvm::Constant* c1 = read_overlay_const_value(overlay, target_writes, li, va1, arch, ctx, trust_const);
+            if (c0 && c1) {
+              if (c0 == c1) {
+                li->replaceAllUsesWith(c0);
+              } else {
+                if (llvm::isa<llvm::UndefValue>(int_va) && !llvm::isa<llvm::PoisonValue>(int_va)) continue;
+                bool int_va_safe = llvm::isGuaranteedNotToBeUndef(int_va, /*AC=*/nullptr, li, &dt);
+                if (!int_va_safe) {
+                  // When `int_va` may be `undef`, only allow reading it in `icmp eq` if every
+                  // wrapper instruction between `int_va` and `li` is single-use in `li`'s block,
+                  // so erasing `li` leaves no sibling user sharing the unwrapped pointer.
+                  bool chain_ok = true;
+                  llvm::Value* cur = li->getPointerOperand();
+                  while (cur != int_va) {
+                    auto* inst = llvm::dyn_cast<llvm::Instruction>(cur);
+                    if (!inst || !inst->hasOneUse() || inst->getParent() != li->getParent()) {
+                      chain_ok = false;
+                      break;
+                    }
+                    if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(inst)) {
+                      cur = gep->getPointerOperand();
+                    } else if (llvm::isa<llvm::IntToPtrInst>(inst) || llvm::isa<llvm::BitCastInst>(inst) ||
+                               llvm::isa<llvm::AddrSpaceCastInst>(inst)) {
+                      cur = inst->getOperand(0);
+                    } else {
+                      chain_ok = false;
+                      break;
+                    }
+                  }
+                  int_va_safe = chain_ok;
+                }
+                if (!int_va_safe) continue;
+                llvm::IRBuilder<> B(li);
+                auto* v0_ci = llvm::ConstantInt::get(llvm::Type::getIntNTy(ctx, ibw), ft.values[0]);
+                llvm::Value* is_v0 = B.CreateICmpEQ(int_va, v0_ci);
+                li->replaceAllUsesWith(B.CreateSelect(is_v0, c0, c1));
+              }
+              to_erase.push_back(li);
+              ++folded;
+            }
+            continue;
+          }
           if (choice->getType()->isIntegerTy() && choice->getType()->getIntegerBitWidth() > 64) continue;
 
           auto va_true = extract_select_arm_va(choice->getTrueValue(), dl, arch);
