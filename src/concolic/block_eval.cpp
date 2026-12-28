@@ -97,13 +97,33 @@ BlockEvaluator::EvalVal BlockEvaluator::eval_pure_op(uint32_t opcode, const Eval
   const auto opc = static_cast<ghidra::OpCode>(opcode);
   const unsigned pbits = ctx_.env.ptr_bits();
   const bool fresh_stack = ctx_.env.opts().fresh_stack;
-  const auto ca = ctx_.graph.constant_of(a.id);
-  const auto cb = (b.id != 0) ? ctx_.graph.constant_of(b.id) : std::nullopt;
+  auto ca = ctx_.graph.constant_of(a.id);
+  auto cb = (b.id != 0) ? ctx_.graph.constant_of(b.id) : std::nullopt;
+  bool a_stk = fresh_stack && a.is_stack_ptr;
+  bool b_stk = fresh_stack && (b.id != 0) && b.is_stack_ptr;
+  ValueId a_const_id = a.id;
+  ValueId b_const_id = b.id;
+  if (fresh_stack && ctx_.stack_base_val != 0) {
+    if (!ca.has_value() && ctx_.graph.bits(a.id) == pbits) {
+      if (auto sva =
+              try_extract_stack_frame_va(ctx_.graph, a.id, ctx_.stack_base_val, ctx_.caller_stack_base_val, ctx_.env)) {
+        ca = *sva;
+        a_stk = true;
+        a_const_id = ctx_.graph.constant(*sva, pbits);
+      }
+    }
+    if (b.id != 0 && !cb.has_value() && ctx_.graph.bits(b.id) == pbits) {
+      if (auto sva =
+              try_extract_stack_frame_va(ctx_.graph, b.id, ctx_.stack_base_val, ctx_.caller_stack_base_val, ctx_.env)) {
+        cb = *sva;
+        b_stk = true;
+        b_const_id = ctx_.graph.constant(*sva, pbits);
+      }
+    }
+  }
   const uint64_t ca_v = ca.value_or(0);
   const uint64_t cb_v = cb.value_or(0);
   const bool both_const = ca.has_value() && (b.id == 0 || cb.has_value());
-  const bool a_stk = fresh_stack && a.is_stack_ptr;
-  const bool b_stk = fresh_stack && (b.id != 0) && b.is_stack_ptr;
   const bool any_stk_const = both_const && (a_stk || b_stk) && ctx_.stack_base_val != 0;
 
   bool allow_const_fold = !any_stk_const;
@@ -257,11 +277,67 @@ BlockEvaluator::EvalVal BlockEvaluator::eval_pure_op(uint32_t opcode, const Eval
 
         case ghidra::CPUI_INT_EQUAL:
         case ghidra::CPUI_INT_NOTEQUAL:
+          if (a_stk && b_stk && ctx_.env.is_local_stack_va(ca_v) == ctx_.env.is_local_stack_va(cb_v)) {
+            allow_const_fold = true;
+            folded_is_stk = false;
+          } else if (a_stk != b_stk) {
+            const uint64_t stk_va = a_stk ? ca_v : cb_v;
+            const uint64_t c_other = mask_bits(a_stk ? cb_v : ca_v, pbits);
+            if (ctx_.env.is_local_stack_va(stk_va) && c_other < (stk_va - stk_base)) {
+              allow_const_fold = true;
+              folded_is_stk = false;
+            }
+          }
+          break;
+
         case ghidra::CPUI_INT_LESS:
+          if (a_stk && b_stk && ctx_.env.is_local_stack_va(ca_v) == ctx_.env.is_local_stack_va(cb_v)) {
+            allow_const_fold = true;
+            folded_is_stk = false;
+          } else if (a_stk && !b_stk && ctx_.env.is_local_stack_va(ca_v)) {
+            const uint64_t c_other = mask_bits(cb_v, pbits);
+            if (c_other <= (ca_v - stk_base)) {
+              allow_const_fold = true;
+              folded_is_stk = false;
+            }
+          } else if (!a_stk && b_stk && ctx_.env.is_local_stack_va(cb_v)) {
+            const uint64_t c_other = mask_bits(ca_v, pbits);
+            if (c_other < (cb_v - stk_base)) {
+              allow_const_fold = true;
+              folded_is_stk = false;
+            }
+          }
+          break;
+
         case ghidra::CPUI_INT_LESSEQUAL:
           if (a_stk && b_stk && ctx_.env.is_local_stack_va(ca_v) == ctx_.env.is_local_stack_va(cb_v)) {
             allow_const_fold = true;
             folded_is_stk = false;
+          } else if (a_stk && !b_stk && ctx_.env.is_local_stack_va(ca_v)) {
+            const uint64_t c_other = mask_bits(cb_v, pbits);
+            if (c_other < (ca_v - stk_base)) {
+              allow_const_fold = true;
+              folded_is_stk = false;
+            }
+          } else if (!a_stk && b_stk && ctx_.env.is_local_stack_va(cb_v)) {
+            const uint64_t c_other = mask_bits(ca_v, pbits);
+            if (c_other <= (cb_v - stk_base)) {
+              allow_const_fold = true;
+              folded_is_stk = false;
+            }
+          }
+          break;
+
+        case ghidra::CPUI_INT_CARRY:
+          if (a_stk != b_stk) {
+            const uint64_t stk_va = a_stk ? ca_v : cb_v;
+            const uint64_t c_other = mask_bits(a_stk ? cb_v : ca_v, pbits);
+            const VA stk_end = ctx_.env.stack_arena_end();
+            if (ctx_.env.is_local_stack_va(stk_va) && stk_va <= full_mask && stk_va < stk_end &&
+                c_other < (stk_end - stk_va) && c_other <= (full_mask - stk_va)) {
+              allow_const_fold = true;
+              folded_is_stk = false;
+            }
           }
           break;
 
@@ -272,8 +348,8 @@ BlockEvaluator::EvalVal BlockEvaluator::eval_pure_op(uint32_t opcode, const Eval
   }
 
   const bool fold_concrete = both_const && allow_const_fold;
-  const ValueId a_id = fold_concrete ? a.id : materialize_for_symbolic(a);
-  const ValueId b_id = (b.id == 0 || fold_concrete) ? b.id : materialize_for_symbolic(b);
+  const ValueId a_id = fold_concrete ? a_const_id : materialize_for_symbolic(a);
+  const ValueId b_id = (b.id == 0 || fold_concrete) ? b_const_id : materialize_for_symbolic(b);
   const ValueId res = ctx_.graph.op(opcode, a_id, b_id, out_bits, aux);
 
   if (fold_concrete && !any_stk_const && out_bits == pbits &&

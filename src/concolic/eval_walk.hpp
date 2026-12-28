@@ -960,19 +960,19 @@ class EvalWalk {
   void drain_ready_queue();
   bool can_reach(uint32_t src_id, uint32_t dst_id, size_t max_visit = 512) const;
   bool can_reach_nontrivial(uint32_t src_id, uint32_t dst_id, size_t max_visit = 512) const;
+  uint32_t compute_from_ancestors(uint32_t from_id, bool& out_has_ext_call) const;
   bool is_post_call_divergent_reentry(uint32_t cand_id, uint32_t from_id, const EvalState& st_cur,
-                                      const WalkPathMeta& meta_cur) const;
+                                      const WalkPathMeta& meta_cur, uint32_t from_anc_gen = 0,
+                                      bool from_anc_has_ext_call = true) const;
   bool agrees_on_code_ptr_regs(const EvalState& prev, const EvalState& cur) const;
   bool agrees_on_full_concrete_state(const EvalState& prev, const WalkPathMeta& prev_meta, const EvalState& cur,
                                      const WalkPathMeta& cur_meta) const;
 
   void rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete = nullptr);
   void evaluate_node(uint32_t node_id);
-
   uint32_t route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_addr, const EvalState& st,
                            const WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
                            const ValueFacts::Constraints& constraints, uint64_t decides_tag = 0);
-
   uint32_t create_mid_block_node(uint32_t from_id, uint32_t edge_tag, VA block_addr, const BlockEvalStop::ForkArm& arm);
   uint32_t create_unexplored_leaf(uint32_t from_id, uint32_t edge_tag, VA addr, VA vpc, const char* reason);
   uint32_t create_case_transfer_node(uint32_t from_id, uint32_t edge_tag, VA site_pc, VA call_next_va,
@@ -980,13 +980,11 @@ class EvalWalk {
                                      const WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
                                      const ValueFacts::Constraints& constraints,
                                      const std::optional<WalkRetMeta>& ret_meta, bool bypass_defer);
-
   void handle_control_transfer(uint32_t node_id, VA site_pc, VA call_next_va, WalkIndirectXferKind xfer_kind,
                                ValueId target_val, bool target_is_stack_ptr, std::optional<VA> target_iat_slot,
                                EvalState& st, WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
                                const ValueFacts::Constraints& constraints, const std::optional<WalkRetMeta>& ret_meta,
                                bool bypass_defer);
-
   std::pair<ValueId, bool> read_entry_return_value(uint32_t node_id, EvalState& st, const WalkPathMeta& meta);
   bool is_unwritten_win64_arg_reg(const EvalState& st, uint32_t reg_off, int arg_idx, bool is_tail_sentinel) const;
   void trim_inferred_win64_arity(EvalWalkEnv::CallAbiPlan& plan, const EvalState& st, bool is_tail_sentinel) const;
@@ -1020,7 +1018,6 @@ class EvalWalk {
       const std::optional<WalkRetMeta>& ret_meta, bool bypass_defer, uint64_t reuse_site_id = 0,
       const std::unordered_map<VA, std::vector<WalkOpenIndirect::CaseRegOverride>>* per_case_regs = nullptr,
       bool has_recovered_state = false);
-
   WalkOpenIndirect make_open_site(uint32_t node_id, VA site_pc, VA block_va, WalkIndirectXferKind xfer_kind,
                                   ValueId target_val, const std::string& target_kind,
                                   std::optional<std::pair<VA, VA>> two_vals, VA call_next_va,
@@ -1028,22 +1025,17 @@ class EvalWalk {
                                   const WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
                                   const ValueFacts::Constraints& constraints, std::unordered_set<VA> forced_cases,
                                   uint64_t reuse_site_id = 0);
-
   void concretize_state_under_known(EvalState& st, WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
                                     const ValueFacts::Constraints& constraints);
   void prune_unreachable_nodes();
-
   EvalWalkEnv& env_;
   ValueGraph graph_;
   ValueFacts facts_;
   std::unordered_map<ValueId, UnknownOrigin> unknown_origins_;
   std::unordered_set<ValueId> stack_derived_values_;
-  // Acyclic join summaries (`MergePhi -> select(way_phi, v_0, ...)`), cleared whenever a node becomes a loop header.
   std::unordered_map<ValueId, ValueId> merge_defs_;
-  // Maps `(MergePhi, way_index) -> is_stack_ptr` so concretization preserves stack pointer provenance.
   std::unordered_map<ValueId, std::vector<bool>> merge_arm_is_stack_ptr_;
   std::unordered_map<ValueId, ValueId> merge_way_phi_;
-
   uint32_t entry_node_id_ = 0;
   ValueId stack_base_val_ = 0;
   ValueId caller_stack_base_val_ = 0;
@@ -1079,14 +1071,9 @@ class EvalWalk {
   std::unordered_set<uint32_t> deferred_dropped_succs_;
   std::unordered_set<uint32_t> dirty_nodes_;
 
-  // Reusable scratch buffers for zero-allocation reachability BFS and `bump_topo_depth` queries.
-  mutable std::vector<uint32_t> reach_gen_;
-  mutable uint32_t reach_epoch_ = 0;
-  mutable std::vector<uint32_t> reach_q_;
-  mutable std::vector<uint32_t> rev_reach_gen_;
-  mutable uint32_t rev_reach_epoch_ = 0;
-  std::vector<uint32_t> bump_gen_;
-  std::vector<uint32_t> bump_old_depth_;
+  mutable std::vector<uint32_t> reach_gen_, reach_q_, rev_reach_gen_, from_anc_gen_;
+  mutable uint32_t reach_epoch_ = 0, rev_reach_epoch_ = 0, from_anc_epoch_ = 0;
+  std::vector<uint32_t> bump_gen_, bump_old_depth_;
   uint32_t bump_epoch_ = 0;
 
   // Telemetry

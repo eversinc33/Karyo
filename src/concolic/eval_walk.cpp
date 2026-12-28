@@ -657,8 +657,36 @@ bool EvalWalk::can_reach_nontrivial(uint32_t src_id, uint32_t dst_id, size_t max
   return false;
 }
 
+uint32_t EvalWalk::compute_from_ancestors(uint32_t from_id, bool& out_has_ext_call) const {
+  out_has_ext_call = false;
+  const size_t n_nodes = nodes_.size();
+  if (from_anc_gen_.size() < n_nodes) from_anc_gen_.resize(n_nodes, 0);
+  if (++from_anc_epoch_ == 0) {
+    std::fill(from_anc_gen_.begin(), from_anc_gen_.end(), 0);
+    from_anc_epoch_ = 1;
+  }
+  const uint32_t gen = from_anc_epoch_;
+  if (from_id >= n_nodes || nodes_[from_id].dead) return gen;
+  reach_q_.clear();
+  from_anc_gen_[from_id] = gen;
+  reach_q_.push_back(from_id);
+  for (size_t head = 0; head < reach_q_.size(); ++head) {
+    const uint32_t cur = reach_q_[head];
+    if (nodes_[cur].call.has_value()) out_has_ext_call = true;
+    for (const WalkIncoming& inc : nodes_[cur].incoming) {
+      const uint32_t pred = inc.from_node;
+      if (pred < n_nodes && !nodes_[pred].dead && from_anc_gen_[pred] != gen) {
+        from_anc_gen_[pred] = gen;
+        reach_q_.push_back(pred);
+      }
+    }
+  }
+  return gen;
+}
+
 bool EvalWalk::is_post_call_divergent_reentry(uint32_t cand_id, uint32_t from_id, const EvalState& st_cur,
-                                              const WalkPathMeta& meta_cur) const {
+                                              const WalkPathMeta& meta_cur, uint32_t from_anc_gen,
+                                              bool from_anc_has_ext_call) const {
   if (external_calls_ == 0 || cand_id == from_id) return false;
   const size_t n_nodes = nodes_.size();
   if (cand_id >= n_nodes || from_id >= n_nodes) return false;
@@ -670,7 +698,13 @@ bool EvalWalk::is_post_call_divergent_reentry(uint32_t cand_id, uint32_t from_id
   }
 
   // Only candidates that can reach `from_id` can form a cycle on merge.
-  if (!can_reach(cand_id, from_id, n_nodes)) return false;
+  if (from_anc_gen != 0) {
+    if (!from_anc_has_ext_call || cand_id >= from_anc_gen_.size() || from_anc_gen_[cand_id] != from_anc_gen) {
+      return false;
+    }
+  } else if (!can_reach(cand_id, from_id, n_nodes)) {
+    return false;
+  }
 
   // Mark every live node that can reach `cand_id` (`rev_reach_gen_ == rev_gen`). Any external
   // call node outside this set lies strictly downstream of `cand_id`'s current SCC.
@@ -1367,7 +1401,21 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
       (from_addr == next_addr || from_split > 0 || can_reach(base_node_id, from_id, /*max_visit=*/128));
 
   const bool has_indirect_xfer = env_.get_or_lift_block(next_addr).has_indirect_transfer;
-  const bool finite_indirect_on = opts.indirect.finite_domain && opts.indirect.max_rounds > 0;
+  const bool finite_indirect_on = opts.indirect.finite_domain;
+
+  // Lazily stamp all live ancestors of `from_id` once per `route_to_target` call so per-candidate
+  // cycle and post-call re-entry checks run in O(1).
+  uint32_t from_anc_gen = 0;
+  bool from_anc_has_ext_call = false;
+  auto can_reach_from = [&](uint32_t cand_id) -> bool {
+    if (from_anc_gen == 0) from_anc_gen = compute_from_ancestors(from_id, from_anc_has_ext_call);
+    return cand_id < from_anc_gen_.size() && from_anc_gen_[cand_id] == from_anc_gen;
+  };
+  auto check_post_call_reentry = [&](uint32_t cand_id) -> bool {
+    if (external_calls_ == 0 || cand_id == from_id) return false;
+    if (!can_reach_from(cand_id) || !from_anc_has_ext_call) return false;
+    return is_post_call_divergent_reentry(cand_id, from_id, st_cur, meta_cur, from_anc_gen, from_anc_has_ext_call);
+  };
 
   auto should_split_candidate = [&](uint32_t cand_id) -> bool {
     const WalkNode& cn = nodes_[cand_id];
@@ -1392,7 +1440,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
         if (!facts_.values(expand_for_facts(*prev_v), kMaxIndirectTargets, pptr).has_value()) return true;
       }
     }
-    if (can_reach(cand_id, from_id, nodes_.size())) {
+    if (can_reach_from(cand_id)) {
       if (from_depth >= cn.topo_depth || can_reach_nontrivial(cand_id, cand_id, nodes_.size())) {
         return true;
       }
@@ -1443,7 +1491,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
   auto is_compatible_loop_header_backedge = [&](uint32_t cand_id) -> bool {
     const WalkNode& cn = nodes_[cand_id];
     if (!cn.is_loop_header || !cn.evaluated) return false;
-    if (!can_reach(cand_id, from_id, nodes_.size())) return false;
+    if (!can_reach_from(cand_id)) return false;
     if (!agrees_on_key_exprs(cand_id)) return false;
     if (!agrees_on_code_ptr_regs(cn.entry_state, st_cur)) return false;
     for (const auto& [coff, sz] : cn.cf_deps.regs) {
@@ -1467,8 +1515,8 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
     return true;
   };
 
-  const bool base_post_call_reentry = opts.budgets.max_node_splits > 0 && base_node_id != UINT32_MAX &&
-                                      is_post_call_divergent_reentry(base_node_id, from_id, st_cur, meta_cur);
+  const bool base_post_call_reentry =
+      opts.budgets.max_node_splits > 0 && base_node_id != UINT32_MAX && check_post_call_reentry(base_node_id);
 
   bool split_capped = false;
   const bool consider_split = in_disp_node || has_indirect_xfer || is_concrete_loop_reentry || base_post_call_reentry;
@@ -1490,14 +1538,14 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
         found = true;
         break;
       }
-      if (is_post_call_divergent_reentry(cid, from_id, st_cur, meta_cur)) {
+      if (check_post_call_reentry(cid)) {
         continue;
       }
       const bool prev_edge_to_header =
           nodes_[cid].is_loop_header &&
           (reemit_prev_outgoing_.contains(cid) ||
            (!nodes_[from_id].key.is_block_entry() && deferred_dropped_succs_.contains(cid))) &&
-          can_reach(cid, from_id, nodes_.size());
+          can_reach_from(cid);
       if (prev_edge_to_header || is_compatible_loop_header_backedge(cid)) {
         found = true;
         break;
@@ -1537,9 +1585,9 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
   // never misclassify single-predecessor loop-body nodes as loop headers.
   const bool is_back_edge =
       existed &&
-      (target_id == from_id || (!nodes_[target_id].incoming.empty() &&
-                                (nodes_[target_id].is_loop_header || from_depth >= nodes_[target_id].topo_depth) &&
-                                can_reach(target_id, from_id, nodes_.size())));
+      (target_id == from_id ||
+       (!nodes_[target_id].incoming.empty() &&
+        (nodes_[target_id].is_loop_header || from_depth >= nodes_[target_id].topo_depth) && can_reach_from(target_id)));
 
   WalkNode& target = nodes_[target_id];
   int existing_idx = -1;

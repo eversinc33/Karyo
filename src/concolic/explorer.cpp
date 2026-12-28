@@ -1101,33 +1101,39 @@ class ExplorerSession {
       last_raw_lift_ = lift_eval_walk(*walk_, fname_, /*attach_site_bundles=*/true);
       rebuild_bname_map();
     }
-    llvm::Module& raw_mod = last_raw_lift_->module->module();
-    llvm::Function* raw_fn = raw_mod.getFunction(fname_);
-    if (!raw_fn) return;
-
-    auto cloned = llvm::CloneModule(raw_mod);
-    auto* cfn = cloned->getFunction(fname_);
+    // Consume `last_raw_lift_->module` in-place (preserving `site_id_to_bname` for `build_report()`,
+    // which always performs a fresh lift) instead of deep-cloning 10k-35k raw blocks before `simplifycfg`.
+    std::unique_ptr<LiftedModule> work_lm = std::move(last_raw_lift_->module);
+    last_raw_lift_->call_ret_push_stores.clear();
+    llvm::Module& work_mod = work_lm->module();
+    auto* cfn = work_mod.getFunction(fname_);
     if (!cfn) return;
 
-    run_llvm_pipeline(*cloned, "function(simplifycfg)");
+    run_llvm_pipeline(work_mod, "function(simplifycfg)");
     const uint32_t max_refine = env_->opts().indirect.max_refine_blocks;
     if (max_refine > 0 && cfn->size() > max_refine) {
       hit_refine_block_cap_ = true;
       return;
     }
 
+    // Only snapshot the already-`simplifycfg`'d module if a second LUT-folding pass may run.
+    std::unique_ptr<llvm::Module> lut_cloned;
+    if (env_->opts().indirect.refine_fold_luts && has_const_overlay_region(env_->overlay()) && has_as1_int_load(*cfn)) {
+      lut_cloned = llvm::CloneModule(work_mod);
+    }
+
     const bool has_anchored_arenas =
-        anchor_dynamic_store_arenas_in_clone(*cloned, *cfn, env_->arch(), env_->arenas(), env_->stack_alloca_idx());
-    run_fast_clone_opt(*cloned, env_->arch(), env_->overlay(), /*allow_alloca_fwd=*/!has_anchored_arenas);
-    if (cfn->size() <= 512 && passes::scalarize_small_byte_allocas(*cloned) > 0) {
-      run_fast_clone_opt(*cloned, env_->arch(), env_->overlay(), /*allow_alloca_fwd=*/!has_anchored_arenas);
+        anchor_dynamic_store_arenas_in_clone(work_mod, *cfn, env_->arch(), env_->arenas(), env_->stack_alloca_idx());
+    run_fast_clone_opt(work_mod, env_->arch(), env_->overlay(), /*allow_alloca_fwd=*/!has_anchored_arenas);
+    if (cfn->size() <= 512 && passes::scalarize_small_byte_allocas(work_mod) > 0) {
+      run_fast_clone_opt(work_mod, env_->arch(), env_->overlay(), /*allow_alloca_fwd=*/!has_anchored_arenas);
     }
 
     probe_site_state_from_func(*env_, *walk_, *cfn, probe_sids, last_bname_to_site_id_,
                                active_gpr_sids.empty() ? nullptr : &active_gpr_sids, planned_targets_by_sid,
                                frozen_ptr);
 
-    if (env_->opts().indirect.refine_fold_luts && has_const_overlay_region(env_->overlay()) && has_as1_int_load(*cfn)) {
+    if (lut_cloned && has_as1_int_load(*cfn)) {
       bool needs_lut_probe = !active_gpr_sids.empty();
       if (!needs_lut_probe) {
         for (uint64_t sid : probe_sids) {
@@ -1141,20 +1147,14 @@ class ExplorerSession {
         }
       }
       if (needs_lut_probe) {
-        auto lut_cloned = llvm::CloneModule(raw_mod);
         if (auto* lut_cfn = lut_cloned->getFunction(fname_)) {
-          run_llvm_pipeline(*lut_cloned, "function(simplifycfg)");
-          if (max_refine == 0 || lut_cfn->size() <= max_refine) {
-            const bool lut_anchored = anchor_dynamic_store_arenas_in_clone(*lut_cloned, *lut_cfn, env_->arch(),
-                                                                           env_->arenas(), env_->stack_alloca_idx());
-            run_lut_clone_opt(*lut_cloned, *lut_cfn, env_->arch(), env_->overlay(),
-                              /*allow_alloca_fwd=*/!lut_anchored);
-            probe_site_state_from_func(*env_, *walk_, *lut_cfn, probe_sids, last_bname_to_site_id_,
-                                       active_gpr_sids.empty() ? nullptr : &active_gpr_sids, planned_targets_by_sid,
-                                       frozen_ptr);
-          } else {
-            hit_refine_block_cap_ = true;
-          }
+          const bool lut_anchored = anchor_dynamic_store_arenas_in_clone(*lut_cloned, *lut_cfn, env_->arch(),
+                                                                         env_->arenas(), env_->stack_alloca_idx());
+          run_lut_clone_opt(*lut_cloned, *lut_cfn, env_->arch(), env_->overlay(),
+                            /*allow_alloca_fwd=*/!lut_anchored);
+          probe_site_state_from_func(*env_, *walk_, *lut_cfn, probe_sids, last_bname_to_site_id_,
+                                     active_gpr_sids.empty() ? nullptr : &active_gpr_sids, planned_targets_by_sid,
+                                     frozen_ptr);
         }
       }
     }

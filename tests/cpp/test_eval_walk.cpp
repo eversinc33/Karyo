@@ -9771,3 +9771,197 @@ TEST(EvalWalkTest, ConcolicAtomicRmwPreservesProvenAlignAndEmitsNativeCoffLock) 
     EXPECT_EQ(ir.find("align 8"), std::string::npos) << ir;
   }
 }
+
+TEST(EvalWalkTest, FreshStackCarryCmpNuwAndFiniteDomainMaxRoundsZeroAndSccPostCall) {
+  constexpr VA base = 0x140001000ULL;
+
+  // 1. Positive `fresh_stack`: in-bounds `sub rsp, 8; jb`, `add rsp, 8; jc`, and `cmp rsp, 0; je`
+  //    must fold deterministically without exploring impossible wrap/null arms.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x83, 0xEC, 0x10,        // 00: sub rsp, 0x10
+        0x48, 0x83, 0xEC, 0x08,        // 04: sub rsp, 8
+        0x72, 0x1A,                    // 08: jb +0x1a -> 0x24
+        0x48, 0x83, 0xC4, 0x08,        // 0a: add rsp, 8
+        0x72, 0x14,                    // 0e: jc +0x14 -> 0x24
+        0x48, 0x83, 0xFC, 0x00,        // 10: cmp rsp, 0
+        0x74, 0x0E,                    // 14: je +0x0e -> 0x24
+        0x48, 0x83, 0xC4, 0x10,        // 16: add rsp, 0x10
+        0xB8, 0x2A, 0x00, 0x00, 0x00,  // 1a: mov eax, 42
+        0xC3,                          // 1f: ret
+        0x90, 0x90, 0x90, 0x90,        // 20: nop x4
+        0x48, 0x83, 0xC4, 0x10,        // 24: add rsp, 0x10
+        0xB8, 0x63, 0x00, 0x00, 0x00,  // 28: mov eax, 99
+        0xC3,                          // 2d: ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.fresh_stack = true;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_NE(ir.find("ret i64 42"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("99"), std::string::npos) << ir;
+  }
+
+  // 2. Adversarial negative `fresh_stack`: out-of-frame `sub rax, 0x20000; jb` and
+  //    `add rax, 0x20000; jc` exceed the local stack window and must NOT fold to constant CF=0.
+  for (uint8_t alu_op : {uint8_t{0x2D}, uint8_t{0x05}}) {  // sub vs add
+    const std::vector<uint8_t> code = {
+        0x48, 0x89,   0xE0,                    // mov rax, rsp
+        0x48, alu_op, 0x00, 0x00, 0x02, 0x00,  // sub/add rax, 0x20000
+        0x72, 0x06,                            // jb/jc +6
+        0xB8, 0x01,   0x00, 0x00, 0x00,        // mov eax, 1
+        0xC3,                                  // ret
+        0xB8, 0x02,   0x00, 0x00, 0x00,        // mov eax, 2
+        0xC3,                                  // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.fresh_stack = true;
+    opts.stack_base = 0x5000000F8000ULL;
+    opts.stack_top = 0x500000100000ULL;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    int ret_nodes = 0;
+    for (const WalkNode& n : walk.nodes()) {
+      if (!n.dead && n.term.kind == WalkTerminator::Kind::Return) ++ret_nodes;
+    }
+    EXPECT_EQ(ret_nodes, 2) << "op=" << std::hex << int(alu_op);
+  }
+
+  // 2b. Adversarial negative x86-32: `stack_top` near `0xFFFFFFFE` must NOT fold `CPUI_INT_CARRY`
+  //     to `1` via 32-bit synthetic wrap when `stk_va + c_other >= 2^32`.
+  {
+    constexpr VA base32 = 0x00401000ULL;
+    const std::vector<uint8_t> code32 = {
+        0x83, 0xEC, 0x02,              // sub esp, 2 (stk_va = 0xFFFFFFFC, stk_end = 0x100000002)
+        0x89, 0xE0,                    // mov eax, esp
+        0x83, 0xC0, 0x04,              // add eax, 4 (c_other < stk_end - stk_va, but wraps 2^32)
+        0x72, 0x06,                    // jc +6
+        0xB8, 0x01, 0x00, 0x00, 0x00,  // mov eax, 1
+        0xC3,                          // ret
+        0xB8, 0x02, 0x00, 0x00, 0x00,  // mov eax, 2
+        0xC3,                          // ret
+    };
+    WalkHarness h(build_pe32(code32, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base32;
+    opts.fresh_stack = true;
+    opts.stack_base = 0xFFFF0000ULL;
+    opts.stack_top = 0xFFFFFFFEULL;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    int cond_branches = 0;
+    for (const WalkNode& n : walk.nodes()) {
+      if (!n.dead && n.term.kind == WalkTerminator::Kind::CondBranch) ++cond_branches;
+    }
+    EXPECT_EQ(cond_branches, 1);
+  }
+
+  // 3. Positive `add nuw` on lifted local stack offsets: LLVM O3 folds `icmp ult` across a
+  //    symbolic PHI of two in-bounds stack pointers vs a lower in-bounds stack pointer.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x85, 0xC9,              // 00: test rcx, rcx
+        0x74, 0x07,                    // 03: jz +7 -> 0x0c
+        0x48, 0x8D, 0x44, 0x24, 0xE0,  // 05: lea rax, [rsp-0x20]
+        0xEB, 0x05,                    // 0a: jmp +5 -> 0x11
+        0x48, 0x8D, 0x44, 0x24, 0xF0,  // 0c: lea rax, [rsp-0x10]
+        0x48, 0x8D, 0x54, 0x24, 0xD0,  // 11: lea rdx, [rsp-0x30]
+        0x48, 0x39, 0xD0,              // 16: cmp rax, rdx
+        0x72, 0x06,                    // 19: jb +6 -> 0x21
+        0xB8, 0x07, 0x00, 0x00, 0x00,  // 1b: mov eax, 7
+        0xC3,                          // 20: ret
+        0xB8, 0x09, 0x00, 0x00, 0x00,  // 21: mov eax, 9
+        0xC3,                          // 26: ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.fresh_stack = true;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_NE(ir.find("ret i64 7"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("ret i64 9"), std::string::npos) << ir;
+  }
+
+  // 4. `finite_domain=true, max_rounds=0` must NOT force unconditional handler splitting on
+  //    indirect-transfer blocks (unlike `finite_domain=false`).
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x85, 0xC9,              // 00: test rcx, rcx
+        0x74, 0x07,                    // 03: jz +7 -> 0x0c
+        0xBA, 0x01, 0x00, 0x00, 0x00,  // 05: mov edx, 1
+        0xEB, 0x07,                    // 0a: jmp +7 -> 0x13
+        0xBA, 0x02, 0x00, 0x00, 0x00,  // 0c: mov edx, 2
+        0xEB, 0x00,                    // 11: jmp +0 -> 0x13 (shared target BB)
+        0x48, 0x01, 0xD0,              // 13: add rax, rdx  (depends on rdx)
+        0x41, 0xFF, 0xE0,              // 16: jmp r8        (indirect transfer)
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+
+    ConcolicOptions opts_fd;
+    opts_fd.entry_va = base;
+    opts_fd.num_args = 3;
+    opts_fd.indirect.finite_domain = true;
+    opts_fd.indirect.max_rounds = 0;
+    opts_fd.budgets.max_node_splits = 8;
+    opts_fd.post_opt.level = ConcolicOptLevel::None;
+    ConcolicReport rep_fd = ex.explore(h.ov, opts_fd);
+    EXPECT_EQ(rep_fd.jump_indirect_sites.size(), 1u);
+
+    ConcolicOptions opts_no_fd = opts_fd;
+    opts_no_fd.indirect.finite_domain = false;
+    ConcolicReport rep_no_fd = ex.explore(h.ov, opts_no_fd);
+    EXPECT_EQ(rep_no_fd.jump_indirect_sites.size(), 2u);
+  }
+
+  // 5. In-loop external call with cached ancestor BFS: a symbolic loop calling an external API
+  //    converges cleanly with zero open sites and preserves the external call inside the loop.
+  {
+    constexpr VA ext_va = 0x140009000ULL;
+    const std::vector<uint8_t> code = {
+        0x53,                    // 00: push rbx
+        0x48, 0x83, 0xEC, 0x20,  // 01: sub rsp, 0x20
+        0x48, 0x89, 0xCB,        // 05: mov rbx, rcx
+        0x48, 0x85, 0xDB,        // 08: test rbx, rbx
+        0x74, 0x13,              // 0b: jz +0x13 -> 0x20
+        // loop (0x0d):
+        0x48, 0xB8, 0x00, 0x90, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,  // 0d: movabs rax, ext_va
+        0xFF, 0xD0,                                                  // 17: call rax
+        0x48, 0xFF, 0xCB,                                            // 19: dec rbx
+        0x75, 0xEF,                                                  // 1c: jnz -0x11 -> 0x0d
+        0x90, 0x90,                                                  // 1e: nop x2
+        // done (0x20):
+        0x48, 0x83, 0xC4, 0x20,  // 20: add rsp, 0x20
+        0x5B,                    // 24: pop rbx
+        0xC3,                    // 25: ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.budgets.max_node_splits = 16;
+    opts.call_boundary.callee_effects[ext_va] = CallEffect{"ext_tick", 0};
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    EXPECT_TRUE(rep.jump_indirect_sites.empty());
+    EXPECT_GE(rep.vm_exits, 1u);
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_NE(ir.find("call i64 @ext_tick()"), std::string::npos) << ir;
+  }
+}

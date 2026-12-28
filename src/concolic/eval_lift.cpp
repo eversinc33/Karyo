@@ -758,8 +758,12 @@ class DirectSsaLifter {
     if (!base_int || sidx < 0) {
       return llvm::ConstantInt::get(dst_ty, stack_va);
     }
-    const uint64_t rel = stack_va - env_.arenas()[static_cast<size_t>(sidx)].base_va;
-    llvm::Value* v = (rel == 0) ? base_int : ir.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty_, rel));
+    const auto& stk_ar = env_.arenas()[static_cast<size_t>(sidx)];
+    const uint64_t rel = stack_va - stk_ar.base_va;
+    const bool in_bounds_nuw = (stack_va >= stk_ar.base_va) && (rel < stk_ar.size);
+    llvm::Value* v = (rel == 0)
+                         ? base_int
+                         : ir.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty_, rel), "", /*HasNUW=*/in_bounds_nuw);
     return (v->getType() == dst_ty) ? v : ir.CreateZExtOrTrunc(v, dst_ty);
   }
 
@@ -1035,6 +1039,22 @@ class DirectSsaLifter {
         }
         if (r->getType()->getIntegerBitWidth() != n.bits) {
           r = coerce_pcode_int(b, r, n.bits);
+        }
+        if (n.opcode == ghidra::CPUI_INT_ADD && n.bits == ptr_bits_ && inps.size() == 2 && stack_base_int_ != nullptr) {
+          const int sidx = env_.stack_alloca_idx();
+          if (sidx >= 0 && static_cast<size_t>(sidx) < env_.arenas().size()) {
+            const uint64_t stk_sz = env_.arenas()[static_cast<size_t>(sidx)].size;
+            auto is_inbounds_stk_add = [&](llvm::Value* base_v, llvm::Value* off_v) {
+              if (base_v != stack_base_int_) return false;
+              auto* ci = llvm::dyn_cast<llvm::ConstantInt>(off_v);
+              return ci && ci->getValue().getActiveBits() <= 64 && ci->getZExtValue() < stk_sz;
+            };
+            if (is_inbounds_stk_add(inps[0], inps[1]) || is_inbounds_stk_add(inps[1], inps[0])) {
+              if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(r); bo && bo->getOpcode() == llvm::Instruction::Add) {
+                bo->setHasNoUnsignedWrap(true);
+              }
+            }
+          }
         }
         return r;
       };
