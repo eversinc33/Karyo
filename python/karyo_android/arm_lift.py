@@ -303,7 +303,7 @@ def _optimize(module):
         raise ValueError(f'LLVM verification failed: {exc}') from exc
 
 
-def _constant_edge(block, op, remaining):
+def _constant_edge(block, op, remaining, *, allow_symbolic=False):
     # Temporarily expose the predicate as the sole return of the trace. LLVM
     # optimizes a separate parsed copy, never the live SSA values or builder.
     builder = block.builder
@@ -314,7 +314,8 @@ def _constant_edge(block, op, remaining):
         if remaining < 0:
             raise ValueError('ARM unroll LLVM probe budget exceeded')
         with _optimize(builder.module) as parsed:
-            tail = list(parsed.get_function(builder.function.name).blocks)[-1]
+            parsed_fn = parsed.get_function(builder.function.name)
+            tail = next(bb for bb in parsed_fn.blocks if bb.name == builder.block.name)
             term = list(tail.instructions)[-1]
             if term.opcode == 'ret':
                 value, = term.operands
@@ -322,18 +323,29 @@ def _constant_edge(block, op, remaining):
                     return (0 if value.get_constant_value() else 1), remaining
     finally:
         builder.remove(probe)
+    if allow_symbolic:
+        return None, remaining
     raise ValueError('ARM unroll requires a constant branch condition')
 
 
-def _unroll(graph, fn, initial, limit, overlay):
-    # A cyclic graph must reduce to one statically proven trace. Bound the
-    # entire trace and repeated LLVM prefix processing independently of visits.
-    visits = {}
+def _unroll(graph, fn, initial, limit, overlay, path_split=False):
+    # Bound every trace and repeated LLVM prefix processing independently of
+    # visits. With path_split, symbolic conditions fork one trace per edge.
     remaining_ops = 100_000
     remaining_probe_work = 500_000
-    start = 0
-    block = _Block(ir.IRBuilder(fn.append_basic_block('entry')), initial, graph.target, overlay)
-    while True:
+
+    def new_block(dest):
+        bb = fn.append_basic_block(f'va_{graph.address[graph.starts[dest]]:x}_{dest}')
+        placeholder = ir.IRBuilder(bb).unreachable()
+        return dest, bb, placeholder
+
+    work = [(0, fn.append_basic_block('entry'), None, initial.copy(), {})]
+    while work:
+        start, bb, placeholder, state, visits = work.pop()
+        if placeholder is not None:
+            ir.IRBuilder(bb).remove(placeholder)
+        block = _Block(ir.IRBuilder(bb), state, graph.target, overlay)
+        visits = visits.copy()
         visits[start] = visits.get(start, 0) + 1
         if visits[start] > limit:
             raise ValueError(f'{graph.address[graph.starts[start]]:#x}: ARM unroll visit limit exceeded')
@@ -344,21 +356,31 @@ def _unroll(graph, fn, initial, limit, overlay):
         edges = graph.edges[start]
         if not edges:
             block.finish(graph, start, [])
-            return
+            continue
         if len(edges) == 2:
             op = graph.ops[graph.ends[start] - 1]
-            edge, remaining_probe_work = _constant_edge(block, op, remaining_probe_work)
+            edge, remaining_probe_work = _constant_edge(
+                block, op, remaining_probe_work, allow_symbolic=path_split)
+            if edge is None:
+                if len(fn.blocks) + 2 > 1024:
+                    raise ValueError('ARM unroll global budget exceeded')
+                left, right = new_block(edges[0]), new_block(edges[1])
+                block.finish(graph, start, [left[1], right[1]])
+                for dest, child, child_placeholder in (left, right):
+                    work.append((dest, child, child_placeholder, block.state.copy(), visits.copy()))
+                continue
             dest = edges[edge]
         else:
             dest, = edges
-        successor = fn.append_basic_block(f'va_{graph.address[graph.starts[dest]]:x}_{dest}')
+        if len(fn.blocks) + 1 > 1024:
+            raise ValueError('ARM unroll global budget exceeded')
+        dest, successor, successor_placeholder = new_block(dest)
         block.finish(graph, start, [successor])
-        block.builder.position_at_end(successor)
-        start = dest
+        work.append((dest, successor, successor_placeholder, block.state.copy(), visits))
 
 
 def lift_arm(data: bytes, abi: str, instructions: list[dict], *, unroll=0, inline_depth=0, arg_count=2,
-             overlay=None) -> str:
+             path_split=False, overlay=None) -> str:
     """Produce a verified SSA module for the integer return register, not a replacement function."""
     if type(unroll) is not int or not 0 <= unroll <= 64:
         raise ValueError('unroll must be an integer in 0..64')
@@ -366,6 +388,10 @@ def lift_arm(data: bytes, abi: str, instructions: list[dict], *, unroll=0, inlin
         raise ValueError('inline_depth must be an integer in 0..8')
     if type(arg_count) is not int or not 2 <= arg_count <= 8:
         raise ValueError('arg_count must be an integer in 2..8')
+    if type(path_split) is not bool:
+        raise ValueError('path_split must be a boolean')
+    if path_split and not unroll:
+        raise ValueError('path_split requires unroll > 0')
     graph = Graph(data, abi, instructions, allow_cycles=bool(unroll), inline_depth=inline_depth)
     target = graph.target
     if arg_count > len(target.inputs):
@@ -380,7 +406,7 @@ def lift_arm(data: bytes, abi: str, instructions: list[dict], *, unroll=0, inlin
         arg.name = name
         initial[name] = arg
     if graph.order is None:
-        _unroll(graph, fn, initial, unroll, overlay)
+        _unroll(graph, fn, initial, unroll, overlay, path_split)
     else:
         _acyclic(graph, fn, initial, overlay)
     with _optimize(module) as parsed:

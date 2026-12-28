@@ -1,16 +1,18 @@
 """Compose optional static ARM analysis without loading native dependencies by default."""
 
 
-def wants_projection(lift, unroll, native, decompile, inline_depth, arg_count=2):
+def wants_projection(lift, unroll, native, decompile, inline_depth, arg_count=2, path_split=False):
     if type(inline_depth) is not int or not 0 <= inline_depth <= 8:
         raise ValueError('inline_depth must be an integer in 0..8')
     if type(unroll) is not int or not 0 <= unroll <= 64:
         raise ValueError('unroll must be an integer in 0..64')
     if type(arg_count) is not int or not 2 <= arg_count <= 8:
         raise ValueError('arg_count must be an integer in 2..8')
-    if any(type(flag) is not bool for flag in (lift, native, decompile)):
-        raise ValueError('lift, native and decompile must be booleans')
-    return lift or bool(unroll or inline_depth) or native or decompile or arg_count != 2
+    if any(type(flag) is not bool for flag in (lift, native, decompile, path_split)):
+        raise ValueError('lift, native, decompile and path_split must be booleans')
+    if path_split and not unroll:
+        raise ValueError('path_split requires unroll > 0')
+    return lift or bool(unroll or inline_depth) or native or decompile or arg_count != 2 or path_split
 
 
 def _native_report(text):
@@ -39,10 +41,11 @@ def _native_report(text):
     }
 
 
-def project_arm(data, abi, instructions, *, unroll, native, decompile, inline_depth, arg_count=2, overlay=None):
+def project_arm(data, abi, instructions, *, unroll, native, decompile, inline_depth, arg_count=2, path_split=False,
+                overlay=None):
     from .arm_lift import lift_arm
     text = lift_arm(data, abi, instructions, unroll=unroll, inline_depth=inline_depth, arg_count=arg_count,
-                    overlay=overlay)
+                    path_split=path_split, overlay=overlay)
     result = {}
     if native:
         text, result['native'] = _native_report(text)

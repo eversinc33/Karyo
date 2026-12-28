@@ -21,6 +21,10 @@ from test_arm_lift import A64, ARM, CBZ, CSEL, THUMB
 VM = bytes.fromhex('ff4300d1 22408052 2260a072 431c0012 427c0853 83010034 7f040071 c0000054 '
                    'e40740f9 7f080071 a0000054 000004ca f7ffff17 e10700f9 f5ffff17 0000048b '
                    'f3ffff17 ff430091 c0035fd6')
+# mov w2,2; loop: cbz x0,skip; add x1,x1,1; b join; skip: add x1,x1,2;
+# join: subs w2,w2,1; b.ne loop; mov x0,x1; ret
+BRANCH_LOOP = bytes.fromhex('42008052 600000b4 21040091 02000014 21080091 42040071 61ffff54 '
+                            'e00301aa c0035fd6')
 
 
 def fold(text, a, b, bits=64):
@@ -72,6 +76,33 @@ def test_vm_static_specialization_and_cli(package):
     assert path.read_bytes() == original
 
 
+def test_path_split_projection_and_cli(tmp_path):
+    path = tmp_path / 'branch.so'
+    path.write_bytes(image(183, 64, BRANCH_LOOP))
+    with pytest.raises(ValueError, match='constant branch'):
+        analyze(path, va=0x1100, unroll=2)
+    report = analyze(path, va=0x1100, unroll=2, path_split=True)
+    text = report['libraries'][0]['llvm_ir']
+    assert 'br i1' in text
+    assert fold(text, 0, 10) == 14
+    assert fold(text, 1, 10) == 12
+    ok = cli(path, '--va', '0x1100', '--unroll', '2', '--path-split', '--llvm')
+    assert ok.returncode == 0, ok.stderr
+    assert ok.stdout == text and not ok.stderr
+    bad = cli(path, '--va', '0x1100', '--path-split', '--llvm')
+    assert bad.returncode == 2 and not bad.stdout and 'unroll' in bad.stderr
+
+
+def test_path_split_native_and_pseudocode(tmp_path):
+    pytest.importorskip('_karyo_native')
+    path = tmp_path / 'branch.so'
+    path.write_bytes(image(183, 64, BRANCH_LOOP))
+    lib = analyze(path, va=0x1100, unroll=2, path_split=True, native=True, decompile=True)['libraries'][0]
+    assert lib['native']['after']['block_count'] == 1
+    assert '? ' in lib['pseudocode']
+    assert 'return' in lib['pseudocode']
+
+
 def test_explicit_native_missing_does_not_fall_back(package, monkeypatch):
     path, member = package
     monkeypatch.setitem(sys.modules, '_karyo_native', None)
@@ -81,7 +112,7 @@ def test_explicit_native_missing_does_not_fall_back(package, monkeypatch):
 
 
 @pytest.mark.parametrize('args', [dict(native=True), dict(decompile=True), dict(unroll=1), dict(inline_depth=1),
-                                  dict(arg_count=3)])
+                                  dict(arg_count=3), dict(unroll=1, path_split=True)])
 def test_options_require_selector(package, args):
     with pytest.raises(ValueError, match='symbol or VA'):
         analyze(package[0], **args)

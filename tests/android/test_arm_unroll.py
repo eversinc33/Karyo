@@ -13,12 +13,26 @@ COUNT = '000080d2 620080d2 001c0091 420400f1 c1ffff54 c0035fd6'
 # mov x0,7; mov x2,0; dispatch: cbnz x2,done; add x0,x0,5; mov x2,1;
 # b dispatch; done: add x0,x0,30; ret
 STATE = 'e00080d2 020080d2 820000b5 00140091 220080d2 fdffff17 00780091 c0035fd6'
+# mov w2,2; loop: cbz x0,skip; add x1,x1,1; b join; skip: add x1,x1,2;
+# join: subs w2,w2,1; b.ne loop; mov x0,x1; ret
+BRANCH_LOOP = '42008052 600000b4 21040091 02000014 21080091 42040071 61ffff54 e00301aa c0035fd6'
 
 
 def lift(code, **options):
     data = bytes.fromhex(code)
     listing = [dict(mode=None, va=0x1100 + i, size=4, file_offset=i) for i in range(0, len(data), 4)]
     return lift_arm(data, 'arm64-v8a', listing, **options)
+
+
+def fold_values(text, values):
+    args = ', '.join(f'i64 {value}' for value in values)
+    caller = f'''define i64 @oracle() {{
+      %value = call i64 @karyo_1100({args})
+      ret i64 %value
+    }}'''
+    with llvm.parse_assembly(text + caller) as module:
+        module.get_function('karyo_1100').linkage = 'internal'
+        return folded_return(module, 'oracle')
 
 
 @pytest.mark.parametrize('code,visits,expected', [
@@ -67,6 +81,34 @@ def test_acyclic_symbolic_branch_keeps_ssa():
     original = lift(code)
     assert 'phi i64' in original
     assert lift(code, unroll=1) == original
+
+
+def test_path_split_constant_loop_with_symbolic_branch():
+    with pytest.raises(ValueError, match='constant branch'):
+        lift(BRANCH_LOOP, unroll=2)
+    text = lift(BRANCH_LOOP, unroll=2, path_split=True)
+    assert 'br i1' in text
+    assert fold_values(text, (0, 10)) == 14
+    assert fold_values(text, (1, 10)) == 12
+    assert fold_values(text, (0, 0)) == 4
+
+
+def test_path_split_rejects_unbounded_self_loop():
+    with pytest.raises(ValueError, match='visit limit'):
+        lift('000000b5 c0035fd6', unroll=2, path_split=True)
+
+
+@pytest.mark.parametrize('bad', [None, 'yes', 1])
+def test_path_split_requires_boolean(bad):
+    with pytest.raises(ValueError, match='path_split'):
+        lift(BRANCH_LOOP, unroll=2, path_split=bad)
+
+
+def test_path_split_requires_unroll():
+    with pytest.raises(ValueError, match='unroll'):
+        lift(BRANCH_LOOP, path_split=True)
+    with pytest.raises(ValueError, match='constant branch'):
+        lift(BRANCH_LOOP, unroll=2, path_split=False)
 
 
 @pytest.mark.parametrize('code,reason', [

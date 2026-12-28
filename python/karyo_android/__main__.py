@@ -27,6 +27,8 @@ def main() -> int:
                         help='use the optional Karyo C++ ARM analysis and simplification passes')
     parser.add_argument('--unroll', type=int, default=0, metavar='N',
                         help='statically specialize constant loop edges, at most N visits per block (1..64)')
+    parser.add_argument('--path-split', action='store_true',
+                        help='with --unroll, fork symbolic branch conditions into bounded path traces')
     parser.add_argument('--inline-depth', type=int, default=0, metavar='N',
                         help='inline local direct ARM32/Thumb/AArch64 calls up to depth N (1..8)')
     parser.add_argument('--arg-count', type=int, default=2, metavar='N',
@@ -37,7 +39,7 @@ def main() -> int:
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     except ModuleNotFoundError as exc:
-        if (args.lift or args.native or args.decompile or args.unroll or args.inline_depth
+        if (args.lift or args.native or args.decompile or args.unroll or args.inline_depth or args.path_split
                 or args.arg_count != 2) and exc.name in (
                 'capstone', 'elftools', 'llvmlite', 'pypcode'):
             parser.error('LLVM lifting requires the arm-llvm extra: python -m pip install ".[arm-llvm]"')
