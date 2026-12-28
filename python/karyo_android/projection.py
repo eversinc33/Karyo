@@ -51,3 +51,18 @@ def project_arm(data, abi, instructions, *, unroll, native, decompile, inline_de
         from .arm_pseudocode import render_pseudocode
         result['pseudocode'] = render_pseudocode(text)
     return result
+
+
+def emit_android_object(llvm_ir: str) -> bytes:
+    """Emit a relocatable ELF object from a verified Android ARM integer projection."""
+    if not isinstance(llvm_ir, str):
+        raise ValueError('llvm_ir must be a string')
+    try:
+        from _karyo_native import emit_android_object as emit
+    except ImportError as exc:
+        raise ValueError(
+            'Android ELF object emission requires a matching _karyo_native build with emit_android_object') from exc
+    try:
+        return bytes(emit(llvm_ir))
+    except RuntimeError as exc:
+        raise ValueError(f'Android ELF object emission failed: {exc}') from exc

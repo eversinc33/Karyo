@@ -11,6 +11,8 @@ For optional ARM lifting, run `python -m pip install ".[arm-llvm]"`. Use `analyz
 
 For the [tiny_vm fixture](../../examples/android/tiny_vm.S), use `analyze(path, symbol="tiny_vm", count=19, unroll=5, native=True, decompile=True)`. Read `pseudocode`, `llvm_ir` and `native` on the selected library. `--unroll N` limits visits per block (1..64) and requires a statically proven trace for loops with fixed stack offsets. `--inline-depth N` (1..8) inlines known local direct ARM32/Thumb/AArch64 calls within the selected bytes; indirect and external calls still fail closed. Only `--native` requires a fresh `_karyo_native` on `PYTHONPATH` (`build/python`). Use `--decompile` instead of `--llvm` for pseudocode, or omit both for JSON. Dispatcher candidates are not proof of a VM.
 
+For a relocatable ELF object from a verified projection, use `from karyo_android import emit_android_object` and `emit_android_object(llvm_ir)`. It requires `_karyo_native.emit_android_object` and supports AArch64, ARM and Thumb triples; it does not link, repackage an APK or execute code.
+
 Karyo is a headless, standalone C++20/Python deobfuscation and devirtualization **framework** targeting **Windows PE32 / PE32+ (x86 / x86-64)** binaries. It uses a local transactional SQLite workspace (`target.karyo/`). Agents write concise Python scripts directly against `import karyo`.
 
 > **Important — Framework, Not an Out-of-the-Box (OOTB) Deobfuscator:**

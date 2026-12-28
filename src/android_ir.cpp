@@ -8,14 +8,23 @@
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/MC/TargetRegistry.h>
+#include <llvm/Support/CodeGen.h>
 #include <llvm/Support/SourceMgr.h>
+#include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Target/TargetMachine.h>
+#include <llvm/Target/TargetOptions.h>
 #include <llvm/Transforms/Scalar/DCE.h>
 #include <llvm/Transforms/Scalar/SCCP.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 
 namespace karyo::android {
@@ -117,16 +126,36 @@ void simplify(llvm::Module& mod) {
   }
 }
 
-}  // namespace
+void init_android_targets_once() {
+  static std::once_flag flag;
+  std::call_once(flag, []() {
+    LLVMInitializeAArch64TargetInfo();
+    LLVMInitializeAArch64Target();
+    LLVMInitializeAArch64TargetMC();
+    LLVMInitializeAArch64AsmPrinter();
+    LLVMInitializeARMTargetInfo();
+    LLVMInitializeARMTarget();
+    LLVMInitializeARMTargetMC();
+    LLVMInitializeARMAsmPrinter();
+  });
+}
 
-ProjectionReport analyze_projection(const std::string& llvm_ir) {
+std::unique_ptr<llvm::Module> parse_and_validate(const std::string& llvm_ir, llvm::LLVMContext& context) {
   if (llvm_ir.size() > 16 * 1024 * 1024 || llvm_ir.find('\0') != std::string::npos) {
     throw std::invalid_argument("Invalid Android projection text or size");
   }
-  llvm::LLVMContext context;
   llvm::SMDiagnostic diagnostic;
   auto mod = llvm::parseAssemblyString(llvm_ir, diagnostic, context);
   if (!mod) throw std::invalid_argument("Cannot parse Android IR: " + diagnostic.getMessage().str());
+  validate(*mod);
+  return mod;
+}
+
+}  // namespace
+
+ProjectionReport analyze_projection(const std::string& llvm_ir) {
+  llvm::LLVMContext context;
+  auto mod = parse_and_validate(llvm_ir, context);
   const auto& fn = validate(*mod);
   ProjectionReport report;
   report.triple = mod->getTargetTriple();
@@ -139,6 +168,35 @@ ProjectionReport analyze_projection(const std::string& llvm_ir) {
   llvm::raw_string_ostream output(report.llvm_ir);
   mod->print(output, nullptr);
   return report;
+}
+
+std::vector<uint8_t> emit_object(const std::string& llvm_ir) {
+  llvm::LLVMContext context;
+  auto mod = parse_and_validate(llvm_ir, context);
+  simplify(*mod);
+  validate(*mod);
+  init_android_targets_once();
+  const std::string triple = mod->getTargetTriple();
+  std::string error;
+  const llvm::Target* target = llvm::TargetRegistry::lookupTarget(triple, error);
+  if (!target) throw std::runtime_error("LLVM TargetRegistry lookup failed for " + triple + ": " + error);
+  llvm::TargetOptions options;
+  auto reloc = std::optional<llvm::Reloc::Model>(llvm::Reloc::PIC_);
+  auto machine =
+      std::unique_ptr<llvm::TargetMachine>(target->createTargetMachine(triple, "generic", "", options, reloc));
+  if (!machine) throw std::runtime_error("Failed to create LLVM TargetMachine for " + triple);
+  auto cloned = llvm::CloneModule(*mod);
+  cloned->setDataLayout(machine->createDataLayout());
+  cloned->setTargetTriple(triple);
+  llvm::SmallVector<char, 0> buffer;
+  llvm::raw_svector_ostream destination(buffer);
+  llvm::legacy::PassManager passes;
+  if (machine->addPassesToEmitFile(passes, destination, nullptr, llvm::CodeGenFileType::ObjectFile)) {
+    throw std::runtime_error("LLVM TargetMachine cannot emit ELF ObjectFile for " + triple);
+  }
+  passes.run(*cloned);
+  return std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(buffer.data()),
+                              reinterpret_cast<const uint8_t*>(buffer.data() + buffer.size()));
 }
 
 }  // namespace karyo::android

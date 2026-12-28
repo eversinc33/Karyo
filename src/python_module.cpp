@@ -980,6 +980,13 @@ NB_MODULE(_karyo_native, m) {
       .def_ro("llvm_ir", &karyo::android::ProjectionReport::llvm_ir);
   m.def("analyze_android_ir", &karyo::android::analyze_projection, nb::arg("llvm_ir"),
         nb::call_guard<nb::gil_scoped_release>());
+  m.def(
+      "emit_android_object",
+      [](const std::string& llvm_ir) {
+        const auto object = karyo::android::emit_object(llvm_ir);
+        return nb::bytes(reinterpret_cast<const char*>(object.data()), object.size());
+      },
+      nb::arg("llvm_ir"));
 
   nb::register_exception_translator([](const std::exception_ptr& p, void*) {
     try {

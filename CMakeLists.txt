@@ -58,7 +58,7 @@ else()
   llvm_map_components_to_libnames(KARYO_LLVM_LIBS
     Core Passes Support IRReader BitWriter BitReader Linker Target TargetParser
     X86CodeGen X86AsmParser X86Desc X86Info Analysis TransformUtils ScalarOpts
-    InstCombine IPO MC
+    InstCombine IPO MC AArch64CodeGen AArch64Desc AArch64Info ARMCodeGen ARMDesc ARMInfo
   )
 endif()
 

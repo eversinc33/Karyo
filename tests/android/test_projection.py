@@ -7,7 +7,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from karyo_android import analyze
+from karyo_android import analyze, emit_android_object
 from test_android import cli
 from test_elf import image, read_elf
 
@@ -111,6 +111,27 @@ def test_native_extended_argument_registers():
     lib = read_elf(image(183, 64, bytes.fromhex('0000028b c0035fd6')), va=0x1100,
                    arg_count=3, native=True)
     assert lib['native']['triple'] == 'aarch64-linux-android'
+
+
+def test_emit_android_elf_object():
+    pytest.importorskip('_karyo_native')
+    a64 = read_elf(image(183, 64, A64), va=0x1100, lift=True)
+    obj = emit_android_object(a64['llvm_ir'])
+    assert obj[:4] == b'\x7fELF' and obj[4] == 2
+    assert int.from_bytes(obj[18:20], 'little') == 183
+    assert b'karyo_1100' in obj
+    arm = read_elf(image(40, 32, ARM), va=0x1100, mode='arm', lift=True)
+    obj = emit_android_object(arm['llvm_ir'])
+    assert obj[:4] == b'\x7fELF' and obj[4] == 1
+    assert int.from_bytes(obj[18:20], 'little') == 40
+
+
+def test_emit_android_object_requires_native(monkeypatch):
+    with pytest.raises(ValueError, match='string'):
+        emit_android_object(None)
+    monkeypatch.setitem(sys.modules, '_karyo_native', None)
+    with pytest.raises(ValueError, match='_karyo_native'):
+        emit_android_object('define i32 @f(i32 %a, i32 %b) { ret i32 %a }')
 
 
 def test_native_vm_and_input_cfg(package):

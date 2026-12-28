@@ -81,6 +81,18 @@ IR 函数默认用前两个通用寄存器作形参：ARM/Thumb 为两个 `i32`�
 
 只有 `native=True` / `--native` 要求从当前源码新构建的 `_karyo_native` 提供 `analyze_android_ir`，缺失或版本不匹配时报错。将构建目录下的 `python` 和源码目录 `python` 加入 `PYTHONPATH`。例如，构建目录为 `build` 时，Windows CMD 用 `set "PYTHONPATH=build\python;python"`，Linux 用 `export PYTHONPATH=build/python:python`。
 
+### 生成 ELF 目标文件
+
+`emit_android_object(llvm_ir)` 把已验证的 Android ARM 整数返回值投影交给同一份 `_karyo_native` 的 LLVM AArch64/ARM 后端，返回可重定位 ELF 目标文件字节。AArch64、ARM 和 Thumb triple 分别生成对应 ELF64/ELF32 目标文件；只包含投影函数的整数运算、分支和返回，不包含链接、符号重定位到具体镜像、APK 重打包或执行目标代码。缺少 `emit_android_object` 绑定时报错，不静默回退。
+
+```python
+from karyo_android import analyze, emit_android_object
+
+lib = analyze("libdemo.so", symbol="sum_two", lift=True)["libraries"][0]
+object_bytes = emit_android_object(lib["llvm_ir"])
+open("sum_two.o", "wb").write(object_bytes)
+```
+
 ### 示例：静态展开自编的 tiny_vm
 
 [tiny_vm.S](../examples/android/tiny_vm.S) 将四个操作码放在寄存器中，使用一个固定的私有栈槽。调度块访问五次，最后一次读到结束标记。按上文配置原生扩展后，在仓库根目录运行：

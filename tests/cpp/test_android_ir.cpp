@@ -8,6 +8,7 @@
 
 namespace {
 using karyo::android::analyze_projection;
+using karyo::android::emit_object;
 
 constexpr char kArm[] = "armv7-linux-androideabi";
 constexpr char kThumb[] = "thumbv7-linux-androideabi";
@@ -54,6 +55,26 @@ define i64 @sum8(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f, i64 %g, i64 %h)
   ret i64 %r
 })"));
   EXPECT_EQ(a64.before.block_count, 1u);
+}
+
+TEST(AndroidProjectionTest, EmitsElfObjectForArmAndAArch64) {
+  const auto a64 = emit_object(module_ir(kA64, kAdd64));
+  ASSERT_GE(a64.size(), 20u);
+  EXPECT_EQ(a64[0], 0x7fu);
+  EXPECT_EQ(a64[1], 'E');
+  EXPECT_EQ(a64[4], 2u);
+  EXPECT_EQ(a64[18], 0xb7u);
+  EXPECT_EQ(a64[19], 0u);
+  const auto arm = emit_object(module_ir(kArm, kAdd32));
+  ASSERT_GE(arm.size(), 20u);
+  EXPECT_EQ(arm[0], 0x7fu);
+  EXPECT_EQ(arm[4], 1u);
+  EXPECT_EQ(arm[18], 0x28u);
+  EXPECT_EQ(arm[19], 0u);
+  const auto thumb = emit_object(module_ir(kThumb, kAdd32));
+  ASSERT_GE(thumb.size(), 20u);
+  EXPECT_EQ(thumb[4], 1u);
+  EXPECT_EQ(thumb[18], 0x28u);
 }
 
 TEST(AndroidProjectionTest, PreservesInputCfgAndVaAcrossSimplification) {
