@@ -369,6 +369,18 @@ PostOptResult ConcolicPostOptimizer::run_full() {
           : ctx_.opts.post_opt.pipeline;
   ctx_.lm.run_passes(round3_pipe, &ctx_.overlay);
   bool byte_changed = false;
+  if (ctx_.opts.post_opt.attach_dynamic_arena_accesses && attach_provenance_stack_accesses()) {
+    ctx_.lm.run_passes("function(dce,adce)", &ctx_.overlay);
+    byte_changed = true;
+  }
+  for (size_t i = 0; i < arena_allocas_.size(); ++i) {
+    if (static_cast<int>(i) != ctx_.stack_alloca_idx && !ctx_.arenas[i].thread_private) continue;
+    if (auto* ai = live_arena_alloca(i)) {
+      if (passes::lower_private_alloca_atomic_rmws(*fn_, ai, ctx_.arenas[i].thread_private) > 0) {
+        byte_changed = true;
+      }
+    }
+  }
   if (ctx_.stack_alloca_idx >= 0) {
     if (auto* sa = live_arena_alloca(static_cast<size_t>(ctx_.stack_alloca_idx));
         sa && (sa->getName() == "karyo_cstack" || sa->getName() == "karyo_cstack_frame")) {

@@ -142,8 +142,13 @@ bool ptr_strictly_derives_from_alloca(const llvm::Value* v, const llvm::AllocaIn
 
 }  // namespace
 
+}  // namespace localize_stack_detail
+
 uint32_t lower_private_alloca_atomic_rmws(llvm::Function& F, llvm::AllocaInst* ai, bool force_thread_private) {
-  if (!ai || !ai->isStaticAlloca() || ai->getAddressSpace() != ir::kLocalAS) return 0;
+  if (!ai || !ai->getParent() || ai->getFunction() != &F || !F.getParent() || !ai->isStaticAlloca() ||
+      ai->getAddressSpace() != ir::kLocalAS) {
+    return 0;
+  }
   const llvm::DataLayout& dl = F.getParent()->getDataLayout();
 
   llvm::SmallVector<llvm::AtomicRMWInst*, 8> rmws;
@@ -172,13 +177,14 @@ uint32_t lower_private_alloca_atomic_rmws(llvm::Function& F, llvm::AllocaInst* a
         }
         if (seen.insert(asc).second) work.push_back(asc);
       } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(usr)) {
-        if (u.getOperandNo() == 0 || !ptr_strictly_derives_from_alloca(sel, ai)) {
+        if (u.getOperandNo() == 0 || !localize_stack_detail::ptr_strictly_derives_from_alloca(sel, ai)) {
           escaped = true;
           continue;
         }
         if (seen.insert(sel).second) work.push_back(sel);
       } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(usr)) {
-        if (rmw->getPointerOperand() == cur && rmw->getValOperand() != cur && can_lower_atomic_rmw_to_load_store(rmw)) {
+        if (rmw->getPointerOperand() == cur && rmw->getValOperand() != cur &&
+            localize_stack_detail::can_lower_atomic_rmw_to_load_store(rmw)) {
           if (rmw_set.insert(rmw).second) rmws.push_back(rmw);
         } else {
           escaped = true;
@@ -251,15 +257,13 @@ uint32_t lower_private_alloca_atomic_rmws(llvm::Function& F, llvm::AllocaInst* a
 
   uint32_t lowered = 0;
   for (llvm::AtomicRMWInst* rmw : rmws) {
-    if (lower_atomic_rmw_to_load_store(rmw, rmw->getPointerOperand(), rmw->getAlign())) {
+    if (localize_stack_detail::lower_atomic_rmw_to_load_store(rmw, rmw->getPointerOperand(), rmw->getAlign())) {
       rmw->eraseFromParent();
       ++lowered;
     }
   }
   return lowered;
 }
-
-}  // namespace localize_stack_detail
 
 namespace {
 
@@ -745,24 +749,7 @@ bool is_rewritable_as1_mem_user(llvm::Instruction* u, llvm::Value* old_ptr) {
 
 bool clone_as1_mem_user_with_ptr(llvm::Instruction* u, llvm::Value* old_ptr, llvm::Value* new_ptr) {
   llvm::IRBuilder<> B(u);
-  if (llvm::isa<llvm::LoadInst>(u) || llvm::isa<llvm::StoreInst>(u)) {
-    return clone_mem_inst_with_ptr(u, new_ptr, B);
-  }
-  if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(u)) {
-    auto* nrmw = B.CreateAtomicRMW(rmw->getOperation(), new_ptr, rmw->getValOperand(), rmw->getAlign(),
-                                   rmw->getOrdering(), rmw->getSyncScopeID());
-    nrmw->setVolatile(rmw->isVolatile());
-    nrmw->copyMetadata(*rmw);
-    rmw->replaceAllUsesWith(nrmw);
-    return true;
-  }
-  if (auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(u)) {
-    auto* ncx = B.CreateAtomicCmpXchg(new_ptr, cx->getCompareOperand(), cx->getNewValOperand(), cx->getAlign(),
-                                      cx->getSuccessOrdering(), cx->getFailureOrdering(), cx->getSyncScopeID());
-    ncx->setVolatile(cx->isVolatile());
-    ncx->setWeak(cx->isWeak());
-    ncx->copyMetadata(*cx);
-    cx->replaceAllUsesWith(ncx);
+  if (clone_mem_inst_with_ptr(u, new_ptr, B)) {
     return true;
   }
   if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(u)) {
@@ -1640,8 +1627,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
           const TruncNuwMap trunc_nuw_by_src = collect_trunc_nuw_i1(*fn, dt);
           changes += pushdown_dynamic_frame_geps(*fn, frame_alloca, gep_bound, dl, dt, trunc_nuw_by_src);
         }
-        changes += localize_stack_detail::lower_private_alloca_atomic_rmws(*fn, frame_alloca,
-                                                                           /*force_thread_private=*/false);
+        changes += lower_private_alloca_atomic_rmws(*fn, frame_alloca, /*force_thread_private=*/false);
 
         if (frame_alloca && fn_frame_hi > fn_frame_lo) {
           const std::string resolved_name = fn_alloca_name.empty() ? frame_alloca->getName().str() : fn_alloca_name;
@@ -1719,7 +1705,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
     for (llvm::Instruction& I : fn->getEntryBlock()) {
       if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I);
           ai && ai->isStaticAlloca() && ai->getAddressSpace() == ir::kLocalAS) {
-        changes += localize_stack_detail::lower_private_alloca_atomic_rmws(*fn, ai, /*force_thread_private=*/false);
+        changes += lower_private_alloca_atomic_rmws(*fn, ai, /*force_thread_private=*/false);
       }
     }
   }

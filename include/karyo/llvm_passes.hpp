@@ -64,16 +64,15 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
 
 /// Sound escape-aware intra-block byte-granular store-to-load forwarding for non-escaping allocas.
 uint32_t forward_alloca_loads(llvm::Module& mod);
-
 /// Sound post-order byte-granular dead store elimination for static allocas (including escaped frames).
 uint32_t eliminate_dead_alloca_stores(llvm::Module& mod);
-
 /// Sound backward-reachability pass eliminating unescaped allocas in closed dead cycles.
 uint32_t eliminate_dead_allocas(llvm::Module& mod);
-
-/// Rewrites surviving synthetic concolic stack VAs (recorded in `!karyo.local_frame`)
-/// and frame-derived `addrspace(1)` accesses onto a local `addrspace(0)` stack frame alloca.
+/// Rewrites surviving synthetic concolic stack VAs and frame-derived `addrspace(1)` accesses onto a local stack alloca.
 uint32_t localize_stack_frame(llvm::Module& mod, Arch arch);
+/// Lowers non-volatile integer `atomicrmw`s on static `addrspace(0)` alloca `ai` when thread-private or
+/// unescaped/fence-free.
+uint32_t lower_private_alloca_atomic_rmws(llvm::Function& fn, llvm::AllocaInst* ai, bool force_thread_private = false);
 
 /// Configuration for single-function stack-frame compaction (`compact_stack_frame_in_func`).
 struct StackCompactionOptions {
@@ -202,8 +201,8 @@ uint32_t strip_site_bundles(llvm::Module& mod);
 uint32_t stub_open_sites_for_preview(llvm::Module& mod, bool zero_clobber_regs = false,
                                      bool* out_cfg_changed = nullptr);
 
-/// Clones a `LoadInst` or `StoreInst` targeting `new_ptr`, preserving alignment, atomicity,
-/// volatility, and metadata (and replacing uses for loads).
+/// Clones a `LoadInst`, `StoreInst`, `AtomicRMWInst`, or `AtomicCmpXchgInst` targeting `new_ptr`,
+/// preserving alignment, atomicity, volatility, and metadata (and replacing uses for value-producing ops).
 bool clone_mem_inst_with_ptr(llvm::Instruction* mem_inst, llvm::Value* new_ptr, llvm::IRBuilderBase& B);
 
 /// Configuration for extracting an isolated single-entry basic-block region into a standalone module.

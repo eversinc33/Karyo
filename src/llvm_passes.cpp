@@ -192,6 +192,23 @@ bool clone_mem_inst_with_ptr(llvm::Instruction* mem_inst, llvm::Value* new_ptr, 
     nst->copyMetadata(*st);
     return true;
   }
+  if (auto* rmw = llvm::dyn_cast_or_null<llvm::AtomicRMWInst>(mem_inst)) {
+    auto* nrmw = B.CreateAtomicRMW(rmw->getOperation(), new_ptr, rmw->getValOperand(), rmw->getAlign(),
+                                   rmw->getOrdering(), rmw->getSyncScopeID());
+    nrmw->setVolatile(rmw->isVolatile());
+    nrmw->copyMetadata(*rmw);
+    rmw->replaceAllUsesWith(nrmw);
+    return true;
+  }
+  if (auto* cx = llvm::dyn_cast_or_null<llvm::AtomicCmpXchgInst>(mem_inst)) {
+    auto* ncx = B.CreateAtomicCmpXchg(new_ptr, cx->getCompareOperand(), cx->getNewValOperand(), cx->getAlign(),
+                                      cx->getSuccessOrdering(), cx->getFailureOrdering(), cx->getSyncScopeID());
+    ncx->setVolatile(cx->isVolatile());
+    ncx->setWeak(cx->isWeak());
+    ncx->copyMetadata(*cx);
+    cx->replaceAllUsesWith(ncx);
+    return true;
+  }
   return false;
 }
 

@@ -1237,8 +1237,7 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
     if (loads_to_promote.empty() && stores_to_promote.empty() && rmws_to_promote.empty() &&
         select_loads_to_split.empty() && select_stores_to_split.empty()) {
       if (thread_private && arena_alloca) {
-        promoted += localize_stack_detail::lower_private_alloca_atomic_rmws(F, arena_alloca,
-                                                                            /*force_thread_private=*/true);
+        promoted += lower_private_alloca_atomic_rmws(F, arena_alloca, /*force_thread_private=*/true);
       }
       continue;
     }
@@ -1493,8 +1492,7 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
     }
 
     if (thread_private && arena_alloca) {
-      promoted += localize_stack_detail::lower_private_alloca_atomic_rmws(F, arena_alloca,
-                                                                          /*force_thread_private=*/true);
+      promoted += lower_private_alloca_atomic_rmws(F, arena_alloca, /*force_thread_private=*/true);
     }
   }
   return promoted;

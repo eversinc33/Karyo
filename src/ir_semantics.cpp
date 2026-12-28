@@ -701,23 +701,22 @@ llvm::Value* unwrap_target_int_offset(llvm::Value* ptr_op, const llvm::DataLayou
     }
     ptr_op = gep->getPointerOperand();
   }
-  if (acc) {
-    extra_const = acc->getSExtValue();
-  }
+  if (acc) extra_const = acc->getSExtValue();
   return unwrap_inttoptr_operand(ptr_op);
 }
 
 llvm::Value* get_mem_ptr_if_as(llvm::Instruction* inst, unsigned addrspace, bool skip_volatile_atomic) {
-  if (auto* ld = llvm::dyn_cast_or_null<llvm::LoadInst>(inst)) {
-    if (ld->getPointerAddressSpace() != addrspace) return nullptr;
-    if (skip_volatile_atomic && (ld->isVolatile() || ld->isAtomic())) return nullptr;
-    return ld->getPointerOperand();
-  }
-  if (auto* st = llvm::dyn_cast_or_null<llvm::StoreInst>(inst)) {
-    if (st->getPointerAddressSpace() != addrspace) return nullptr;
-    if (skip_volatile_atomic && (st->isVolatile() || st->isAtomic())) return nullptr;
-    return st->getPointerOperand();
-  }
+  auto check = [&](llvm::Value* ptr, unsigned as, bool va) {
+    return (as == addrspace && !(skip_volatile_atomic && va)) ? ptr : nullptr;
+  };
+  if (auto* ld = llvm::dyn_cast_or_null<llvm::LoadInst>(inst))
+    return check(ld->getPointerOperand(), ld->getPointerAddressSpace(), ld->isVolatile() || ld->isAtomic());
+  if (auto* st = llvm::dyn_cast_or_null<llvm::StoreInst>(inst))
+    return check(st->getPointerOperand(), st->getPointerAddressSpace(), st->isVolatile() || st->isAtomic());
+  if (auto* rmw = llvm::dyn_cast_or_null<llvm::AtomicRMWInst>(inst))
+    return check(rmw->getPointerOperand(), rmw->getPointerAddressSpace(), true);
+  if (auto* cx = llvm::dyn_cast_or_null<llvm::AtomicCmpXchgInst>(inst))
+    return check(cx->getPointerOperand(), cx->getPointerAddressSpace(), true);
   return nullptr;
 }
 

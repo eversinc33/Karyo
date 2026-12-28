@@ -22702,3 +22702,191 @@ done:
     EXPECT_EQ(ev_false.constant->getZExtValue(), 0x02000000u);
   }
 }
+
+TEST(Phase2PassesTest, AttachProvenanceHandlesAtomicRmwAndCmpXchgWithBoundsGuard) {
+  // 1. Positive: `atomicrmw xchg` on `inttoptr(ptrtoint(%stk) + 12)` in `addrspace(1)` is re-homed
+  //    to `%stk`, lowered on a thread-private stack alloca, and forwarded cleanly to constants.
+  {
+    const std::string ir = R"(
+define i64 @vmp_stack_xchg() {
+entry:
+  %stk = alloca [64 x i8], align 16
+  %base = ptrtoint ptr %stk to i64
+  %p12 = getelementptr inbounds i8, ptr %stk, i64 12
+  store i32 305419896, ptr %p12, align 4
+  %addr = add i64 %base, 12
+  %ptr1 = inttoptr i64 %addr to ptr addrspace(1)
+  %old = atomicrmw xchg ptr addrspace(1) %ptr1, i32 2271560481 seq_cst, align 1
+  %now = load i32, ptr %p12, align 4
+  %oz = zext i32 %old to i64
+  %nz = zext i32 %now to i64
+  %hi = shl i64 %oz, 32
+  %res = or i64 %hi, %nz
+  ret i64 %res
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    auto* F = lm->module().getFunction("vmp_stack_xchg");
+    ASSERT_NE(F, nullptr);
+    auto* stk = llvm::cast<llvm::AllocaInst>(&F->getEntryBlock().front());
+
+    // Verify `get_mem_ptr_if_as` honors `skip_volatile_atomic` on `AtomicRMWInst`.
+    llvm::AtomicRMWInst* rmw_inst = nullptr;
+    for (auto& I : F->getEntryBlock()) {
+      if (auto* r = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) rmw_inst = r;
+    }
+    ASSERT_NE(rmw_inst, nullptr);
+    EXPECT_NE(karyo::ir::get_mem_ptr_if_as(rmw_inst, 1, /*skip_volatile_atomic=*/false), nullptr);
+    EXPECT_EQ(karyo::ir::get_mem_ptr_if_as(rmw_inst, 1, /*skip_volatile_atomic=*/true), nullptr);
+
+    karyo::ir::AllocaProvenanceOptions opts;
+    opts.max_bounded_offset = 64;
+    EXPECT_EQ(karyo::passes::attach_provenance_alloca_accesses(*F, stk, karyo::Arch::X86_64, opts), 1u);
+    EXPECT_EQ(karyo::passes::lower_private_alloca_atomic_rmws(*F, stk, /*force_thread_private=*/true), 1u);
+    karyo::passes::forward_alloca_loads(lm->module());
+    lm->run_passes("default<O3>");
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const uint64_t expected = (uint64_t{0x12345678u} << 32) | uint64_t{0x87654321u};
+    EXPECT_NE(lm->to_ir_string().find("ret i64 " + std::to_string(expected)), std::string::npos) << lm->to_ir_string();
+  }
+
+  // 2. Positive: `cmpxchg weak` on `inttoptr(ptrtoint(%stk) + 8)` is re-homed preserving weak & orderings.
+  {
+    const std::string ir = R"(
+define i32 @stack_cmpxchg() {
+entry:
+  %stk = alloca [64 x i8], align 16
+  %base = ptrtoint ptr %stk to i64
+  %addr = add i64 %base, 8
+  %ptr1 = inttoptr i64 %addr to ptr addrspace(1)
+  %cx = cmpxchg weak ptr addrspace(1) %ptr1, i32 0, i32 7 seq_cst acquire, align 4
+  %v = extractvalue { i32, i1 } %cx, 0
+  ret i32 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    auto* F = lm->module().getFunction("stack_cmpxchg");
+    ASSERT_NE(F, nullptr);
+    auto* stk = llvm::cast<llvm::AllocaInst>(&F->getEntryBlock().front());
+
+    llvm::AtomicCmpXchgInst* cx_inst = nullptr;
+    for (auto& I : F->getEntryBlock()) {
+      if (auto* c = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) cx_inst = c;
+    }
+    ASSERT_NE(cx_inst, nullptr);
+    EXPECT_NE(karyo::ir::get_mem_ptr_if_as(cx_inst, 1, /*skip_volatile_atomic=*/false), nullptr);
+    EXPECT_EQ(karyo::ir::get_mem_ptr_if_as(cx_inst, 1, /*skip_volatile_atomic=*/true), nullptr);
+
+    karyo::ir::AllocaProvenanceOptions opts;
+    opts.max_bounded_offset = 64;
+    EXPECT_EQ(karyo::passes::attach_provenance_alloca_accesses(*F, stk, karyo::Arch::X86_64, opts), 1u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("cmpxchg weak ptr %"), std::string::npos) << out;
+    EXPECT_EQ(out.find("cmpxchg weak ptr addrspace(1)"), std::string::npos) << out;
+  }
+
+  // 3. Adversarial negative: out-of-bounds `atomicrmw` and `cmpxchg` (offset 62 + 4 > 64) must NOT re-home,
+  //    and volatile `atomicrmw` preserves volatility and is NOT lowered even when `force_thread_private=true`.
+  {
+    const std::string ir = R"(
+define i32 @oob_and_volatile() {
+entry:
+  %stk = alloca [64 x i8], align 16
+  %base = ptrtoint ptr %stk to i64
+  %oob_addr = add i64 %base, 62
+  %oob_ptr = inttoptr i64 %oob_addr to ptr addrspace(1)
+  %r1 = atomicrmw xchg ptr addrspace(1) %oob_ptr, i32 1 seq_cst, align 1
+  %c1 = cmpxchg ptr addrspace(1) %oob_ptr, i32 1, i32 2 seq_cst monotonic, align 1
+  %v1 = extractvalue { i32, i1 } %c1, 0
+  %ok_addr = add i64 %base, 16
+  %ok_ptr = inttoptr i64 %ok_addr to ptr addrspace(1)
+  %r2 = atomicrmw volatile xchg ptr addrspace(1) %ok_ptr, i32 3 seq_cst, align 4
+  %s1 = add i32 %r1, %v1
+  %s2 = add i32 %s1, %r2
+  ret i32 %s2
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    auto* F = lm->module().getFunction("oob_and_volatile");
+    ASSERT_NE(F, nullptr);
+    auto* stk = llvm::cast<llvm::AllocaInst>(&F->getEntryBlock().front());
+    karyo::ir::AllocaProvenanceOptions opts;
+    opts.max_bounded_offset = 64;
+    // Only the in-bounds volatile `atomicrmw` re-homes; both OOB atomics remain in `addrspace(1)`.
+    EXPECT_EQ(karyo::passes::attach_provenance_alloca_accesses(*F, stk, karyo::Arch::X86_64, opts), 1u);
+    // Volatile `atomicrmw` must NEVER be lowered even on a thread-private alloca.
+    EXPECT_EQ(karyo::passes::lower_private_alloca_atomic_rmws(*F, stk, /*force_thread_private=*/true), 0u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("atomicrmw xchg ptr addrspace(1)"), std::string::npos) << out;
+    EXPECT_NE(out.find("cmpxchg ptr addrspace(1)"), std::string::npos) << out;
+    EXPECT_NE(out.find("atomicrmw volatile xchg ptr %"), std::string::npos) << out;
+  }
+
+  // 4. Multi-function guard and default non-thread-private lowering after dead `ptrtoint` cleanup.
+  {
+    const std::string ir = R"(
+declare void @notify_peer()
+
+define i32 @clean() {
+entry:
+  ret i32 0
+}
+
+define i32 @barrier() {
+entry:
+  %stk = alloca [64 x i8], align 16
+  %old = atomicrmw or ptr %stk, i32 0 seq_cst, align 4
+  call void @notify_peer()
+  ret i32 %old
+}
+
+define i32 @default_non_tp() {
+entry:
+  %stk = alloca [64 x i8], align 16
+  %base = ptrtoint ptr %stk to i64
+  %p4 = getelementptr inbounds i8, ptr %stk, i64 4
+  store i32 99, ptr %p4, align 4
+  %addr = add i64 %base, 4
+  %ptr1 = inttoptr i64 %addr to ptr addrspace(1)
+  %old = atomicrmw xchg ptr addrspace(1) %ptr1, i32 7 seq_cst, align 4
+  ret i32 %old
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    auto* clean_fn = lm->module().getFunction("clean");
+    auto* barrier_fn = lm->module().getFunction("barrier");
+    auto* default_fn = lm->module().getFunction("default_non_tp");
+    ASSERT_NE(clean_fn, nullptr);
+    ASSERT_NE(barrier_fn, nullptr);
+    ASSERT_NE(default_fn, nullptr);
+
+    auto* barrier_stk = llvm::cast<llvm::AllocaInst>(&barrier_fn->getEntryBlock().front());
+    // Passing an alloca from `@barrier` alongside `@clean` must fail closed and preserve the fence.
+    EXPECT_EQ(karyo::passes::lower_private_alloca_atomic_rmws(*clean_fn, barrier_stk, /*force_thread_private=*/false),
+              0u);
+    EXPECT_NE(lm->to_ir_string().find("atomicrmw or ptr %stk"), std::string::npos);
+
+    auto* default_stk = llvm::cast<llvm::AllocaInst>(&default_fn->getEntryBlock().front());
+    karyo::ir::AllocaProvenanceOptions opts;
+    opts.max_bounded_offset = 64;
+    EXPECT_EQ(karyo::passes::attach_provenance_alloca_accesses(*default_fn, default_stk, karyo::Arch::X86_64, opts),
+              1u);
+    lm->run_passes("function(dce,adce)");
+    EXPECT_EQ(karyo::passes::lower_private_alloca_atomic_rmws(*default_fn, default_stk, /*force_thread_private=*/false),
+              1u);
+    karyo::passes::forward_alloca_loads(lm->module());
+    lm->run_passes("default<O3>");
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_NE(lm->to_ir_string().find("ret i32 99"), std::string::npos) << lm->to_ir_string();
+  }
+}

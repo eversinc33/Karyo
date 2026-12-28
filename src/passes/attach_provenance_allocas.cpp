@@ -748,6 +748,10 @@ uint32_t attach_provenance_alloca_accesses(llvm::Function& fn, llvm::AllocaInst*
         val_ty = ld->getType();
       } else if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(mi)) {
         val_ty = st->getValueOperand()->getType();
+      } else if (const auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(mi)) {
+        val_ty = rmw->getValOperand()->getType();
+      } else if (const auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(mi)) {
+        val_ty = cx->getNewValOperand()->getType();
       }
       if (val_ty) {
         const llvm::TypeSize tsz = dl.getTypeStoreSize(val_ty);

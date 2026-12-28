@@ -415,7 +415,8 @@ std::optional<VA> extract_const_target_va(const llvm::Value* ptr_val, const llvm
 /// Unwraps constant-offset GEPs and `IntToPtr` around `ptr_op`, failing closed on signed offset overflow.
 llvm::Value* unwrap_target_int_offset(llvm::Value* ptr_op, const llvm::DataLayout& dl, int64_t& extra_const);
 
-/// Returns the pointer operand of a `LoadInst` or `StoreInst` matching `addrspace`, or `nullptr`.
+/// Returns the pointer operand of a `LoadInst`, `StoreInst`, `AtomicRMWInst`, or
+/// `AtomicCmpXchgInst` matching `addrspace`, or `nullptr`.
 llvm::Value* get_mem_ptr_if_as(llvm::Instruction* inst, unsigned addrspace, bool skip_volatile_atomic = false);
 
 /// Lazily computes intra-function non-empty CFG reachability between instructions.
