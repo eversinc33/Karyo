@@ -68,28 +68,99 @@ def _segments(elf, length):
     return loads, dynamic
 
 
-def _needed(elf, data, loads, dynamic):
+def _dynamic_tags(elf, data, dynamic):
     if dynamic is None:
         return []
     layout = elf.structs.Elf_Dyn
-    offsets = []
-    tags = {}
+    tags = []
     for tag in _table(elf, layout, dynamic.p_offset, dynamic.p_filesz, layout.sizeof(), len(data)):
         if tag.d_tag == 'DT_NULL':
-            break
-        if tag.d_tag == 'DT_NEEDED':
-            offsets.append(tag.d_val)
-        elif tag.d_tag in ('DT_STRTAB', 'DT_STRSZ'):
-            tags[tag.d_tag] = tag.d_val
-    else:
-        raise ValueError('unterminated PT_DYNAMIC')
+            return tags
+        tags.append((tag.d_tag, tag.d_val))
+    raise ValueError('unterminated PT_DYNAMIC')
+
+
+def _needed(elf, data, loads, dynamic):
+    tags = _dynamic_tags(elf, data, dynamic)
+    offsets = [value for tag, value in tags if tag == 'DT_NEEDED']
+    values = {tag: value for tag, value in tags if tag in ('DT_STRTAB', 'DT_STRSZ')}
     if not offsets:
         return []
-    start, available = _mapping(loads, tags['DT_STRTAB'])
-    size = tags['DT_STRSZ']
+    start, available = _mapping(loads, values['DT_STRTAB'])
+    size = values['DT_STRSZ']
     if size > available:
         raise ValueError('invalid dynamic string table')
     return [_name(data, start, size, index) for index in offsets]
+
+
+def _relocations(elf, data, loads, dynamic):
+    width = 8 if elf.elfclass == 64 else 4
+    ranges = []
+    packed = False
+
+    def table(offset, size, stride, layout):
+        if not size:
+            return
+        if stride != layout.sizeof() or size % stride:
+            raise ValueError('invalid ELF relocation table')
+        for entry in _table(elf, layout, offset, size, stride, len(data)):
+            ranges.append((int(entry['r_offset']), width))
+
+    if elf['e_shoff']:
+        stride = elf['e_shentsize']
+        for sec in _table(elf, elf.structs.Elf_Shdr, elf['e_shoff'],
+                          elf.num_sections() * stride, stride, len(data)):
+            if sec.sh_type == 'SHT_RELA':
+                table(sec.sh_offset, sec.sh_size, sec.sh_entsize, elf.structs.Elf_Rela)
+            elif sec.sh_type == 'SHT_REL':
+                table(sec.sh_offset, sec.sh_size, sec.sh_entsize, elf.structs.Elf_Rel)
+            elif 'RELR' in str(sec.sh_type) or 'ANDROID_REL' in str(sec.sh_type):
+                packed = True
+
+    tags = dict(_dynamic_tags(elf, data, dynamic))
+
+    def dynamic_table(va_tag, size_tag, ent_tag, layout):
+        start_va = tags.get(va_tag)
+        size = tags.get(size_tag, 0)
+        if not start_va or not size:
+            return
+        stride = tags.get(ent_tag, layout.sizeof())
+        if stride != layout.sizeof() or size % stride:
+            raise ValueError('invalid ELF relocation table')
+        offset, available = _mapping(loads, start_va)
+        if size > available:
+            raise ValueError('ELF relocation table exceeds mapping')
+        table(offset, size, stride, layout)
+
+    dynamic_table('DT_RELA', 'DT_RELASZ', 'DT_RELAENT', elf.structs.Elf_Rela)
+    dynamic_table('DT_REL', 'DT_RELSZ', 'DT_RELENT', elf.structs.Elf_Rel)
+    jmprel = tags.get('DT_JMPREL')
+    plt_size = tags.get('DT_PLTRELSZ', 0)
+    if jmprel and plt_size:
+        kind = tags.get('DT_PLTREL', 7 if elf.elfclass == 64 else 17)
+        layout = elf.structs.Elf_Rela if kind == 7 else elf.structs.Elf_Rel if kind == 17 else None
+        if layout is None:
+            raise ValueError('invalid DT_PLTREL')
+        offset, available = _mapping(loads, jmprel)
+        if plt_size > available or plt_size % layout.sizeof():
+            raise ValueError('ELF relocation table exceeds mapping')
+        table(offset, plt_size, layout.sizeof(), layout)
+    if any(tags.get(tag) for tag in ('DT_RELR', 'DT_RELRSZ', 'DT_ANDROID_RELR', 'DT_ANDROID_RELRSZ',
+                                     'DT_ANDROID_REL', 'DT_ANDROID_RELSZ', 'DT_ANDROID_RELA',
+                                     'DT_ANDROID_RELASZ')):
+        packed = True
+    if packed:
+        for segment in loads:
+            if segment['flags'] & 2:
+                ranges.append((segment['va'], segment['memsz']))
+    merged = []
+    for va, size in sorted(ranges):
+        if merged and va <= merged[-1][0] + merged[-1][1]:
+            start, previous = merged[-1]
+            merged[-1] = (start, max(start + previous, va + size) - start)
+        else:
+            merged.append((va, size))
+    return merged
 
 
 def _symbols(elf, data, symbol):
@@ -189,6 +260,7 @@ def read_elf(data: bytes, *, symbol=None, va=None, mode=None, count=16, lift=Fal
         imports, exports, function, has_dynsym = _symbols(elf, data, symbol)
         instructions = _listing(data, loads, arch, decoder_mode, function, va, mode, count,
                                 extend=bool(inline_depth))
+        relocations = _relocations(elf, data, loads, dynamic) if lift else ()
     except (ELFError, cs.CsError, KeyError, IndexError, OverflowError) as exc:
         raise ValueError(f'invalid ELF: {exc}') from exc
 
@@ -198,5 +270,5 @@ def read_elf(data: bytes, *, symbol=None, va=None, mode=None, count=16, lift=Fal
         from .overlay import Overlay
         lib.update(project_arm(data, abi, instructions, unroll=unroll, native=native, decompile=decompile,
                                inline_depth=inline_depth, arg_count=arg_count, path_split=path_split,
-                               overlay=Overlay.from_segments(data, loads)))
+                               overlay=Overlay.from_segments(data, loads, relocations)))
     return lib

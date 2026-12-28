@@ -190,11 +190,14 @@ class _Block:
                 return
             if self.overlay.is_writable(const_address, width):
                 cells = [self.state.get(('global', const_address + i)) for i in range(width)]
-                if not all(isinstance(cell, ir.Value) for cell in cells):
-                    raise ValueError(f'writable global load at {const_address:#x} has no complete prior store')
-                self.write(op.output, _load(self.builder, self.state, const_address, width, prefix='global'))
-                return
-            raw = self.overlay.read_const(const_address, width)
+                if all(isinstance(cell, ir.Value) for cell in cells):
+                    self.write(op.output, _load(self.builder, self.state, const_address, width, prefix='global'))
+                    return
+                if any(cell is not None for cell in cells):
+                    raise ValueError(f'writable global load at {const_address:#x} has a partial prior store')
+                raw = self.overlay.read_initial(const_address, width)
+            else:
+                raw = self.overlay.read_const(const_address, width)
             self.write(op.output, ir.Constant(ir.IntType(width * 8), int.from_bytes(raw, 'little')))
             return
         if const_address is not None and store:

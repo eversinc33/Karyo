@@ -43,6 +43,17 @@ def fold_many(text, values, bits=64):
         return folded_return(module, 'oracle')
 
 
+def add_rela(data, va):
+    data = bytearray(data).ljust(512, b'\0')
+    data += bytes(64)
+    data += struct.pack('<IIQQQQIIQQ', 0, 4, 0, 0, 640, 24, 0, 0, 8, 24)
+    data = data.ljust(640, b'\0') + struct.pack('<QQq', va, 0, 0)
+    struct.pack_into('<Q', data, 40, 512)
+    struct.pack_into('<H', data, 58, 64)
+    struct.pack_into('<H', data, 60, 2)
+    return bytes(data)
+
+
 @pytest.fixture
 def package(tmp_path):
     path = tmp_path / '二进制.apk'
@@ -207,8 +218,10 @@ def test_readonly_global_constant_overlay():
 
     writable = bytearray(image(183, 64, code, flags=7))
     writable[0x80:0x84] = struct.pack('<I', 0x11223344)
-    with pytest.raises(ValueError, match='writable'):
-        read_elf(bytes(writable), va=0x1100, lift=True)
+    lib = read_elf(bytes(writable), va=0x1100, lift=True, decompile=True)
+    assert fold(lib['llvm_ir'], 0, 0) == 0x11223344
+    with pytest.raises(ValueError, match='relocated'):
+        read_elf(add_rela(writable, 0x1080), va=0x1100, lift=True)
 
     store = bytes.fromhex('08000090 008100b9 c0035fd6')
     with pytest.raises(ValueError, match='stores to global'):
@@ -230,6 +243,11 @@ def test_writable_global_scratch_and_bss():
     bss = bytes.fromhex('08000090 001901b9 001941b9 c0035fd6')
     lib = read_elf(image(183, 64, bss, flags=7), va=0x1100, lift=True)
     assert fold(lib['llvm_ir'], 0x55667788, 0) == 0x55667788
+
+    # adrp x8, page; strb w0, [x8,#0x80]; ldr w0, [x8,#0x80]; ret
+    partial = bytes.fromhex('08000090 00010239 008140b9 c0035fd6')
+    with pytest.raises(ValueError, match='partial prior store'):
+        read_elf(image(183, 64, partial, flags=7), va=0x1100, lift=True)
 
 
 # stp x29,x30,[sp,#-16]!; bl helper; ldp x29,x30,[sp],#16; ret; helper: add x0,x0,x1; ret

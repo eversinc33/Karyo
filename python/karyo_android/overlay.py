@@ -2,13 +2,14 @@
 
 
 class Overlay:
-    """File-backed ELF ranges used as constants or function-local global scratch."""
+    """File-backed ELF ranges for constants, initial values and global scratch."""
 
-    def __init__(self, ranges=()):
+    def __init__(self, ranges=(), relocated=()):
         self._ranges = tuple(ranges)
+        self._relocated = tuple(relocated)
 
     @classmethod
-    def from_segments(cls, data: bytes, segments) -> 'Overlay':
+    def from_segments(cls, data: bytes, segments, relocated=()) -> 'Overlay':
         ranges = []
         for segment in segments:
             size = segment['memsz']
@@ -20,7 +21,7 @@ class Overlay:
             if start < 0 or end > len(data):
                 raise ValueError('ELF segment exceeds input for overlay')
             ranges.append((segment['va'], data[start:end], bool(segment['flags'] & 2), size))
-        return cls(ranges)
+        return cls(ranges, relocated)
 
     def _range(self, va: int, width: int):
         if width not in (1, 2, 4, 8):
@@ -34,9 +35,21 @@ class Overlay:
     def is_writable(self, va: int, width: int) -> bool:
         return self._range(va, width)[2]
 
+    def _check_relocated(self, va: int, width: int):
+        if any(start < va + width and va < start + size for start, size in self._relocated):
+            raise ValueError(f'global address {va:#x} is relocated; initial value is unknown')
+
     def read_const(self, va: int, width: int) -> bytes:
         start, chunk, writable, _ = self._range(va, width)
         if writable:
             raise ValueError(f'global address {va:#x} is writable; use a constant overlay')
+        self._check_relocated(va, width)
+        raw = chunk[va - start:va - start + width]
+        return raw + b'\0' * (width - len(raw))
+
+    def read_initial(self, va: int, width: int) -> bytes:
+        """Return the unrelocated file/BSS initial bytes, before any runtime write."""
+        start, chunk, _, _ = self._range(va, width)
+        self._check_relocated(va, width)
         raw = chunk[va - start:va - start + width]
         return raw + b'\0' * (width - len(raw))
