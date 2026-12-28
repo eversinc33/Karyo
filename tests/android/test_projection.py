@@ -275,6 +275,25 @@ def test_direct_call_contexts(body, depth, expected):
         read_elf(data, va=0x1100, lift=True, inline_depth=depth - 1)
 
 
+def test_constant_indirect_branch_and_call():
+    # adrp x8,page; add x8,x8,#0x10c; br x8; mov x0,x1; ret
+    branch = bytes.fromhex('08000090 08310491 00011fd6 e00301aa c0035fd6')
+    lib = read_elf(image(183, 64, branch), va=0x1100, lift=True, decompile=True)
+    assert fold(lib['llvm_ir'], 3, 4) == 4
+    assert 'return ' in lib['pseudocode']
+
+    # stp; adrp x8,page; add x8,x8,#0x118; blr x8; ldp; ret; helper: add x0,x0,x1; ret
+    call = bytes.fromhex('fd7bbfa9 08000090 08610491 00013fd6 fd7bc1a8 c0035fd6 0000018b c0035fd6')
+    lib = read_elf(image(183, 64, call), va=0x1100, inline_depth=1, decompile=True)
+    assert fold(lib['llvm_ir'], 3, 4) == 7
+    with pytest.raises(ValueError, match='CALLIND'):
+        read_elf(image(183, 64, call), va=0x1100, lift=True)
+    with pytest.raises(ValueError, match='BRANCHIND'):
+        read_elf(image(183, 64, bytes.fromhex('00001fd6 c0035fd6')), va=0x1100, lift=True)
+    with pytest.raises(ValueError, match='CALLIND'):
+        read_elf(image(183, 64, bytes.fromhex('00003fd6 c0035fd6')), va=0x1100, inline_depth=1)
+
+
 def test_inline_depth_extends_past_symbol_extent():
     # Thumb caller is exactly 10 bytes; helper sits after the symbol's declared size.
     code = bytes.fromhex('80b5 6f46 00f001f8 80bd 0844 7047')

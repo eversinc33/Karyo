@@ -214,7 +214,7 @@ class _Block:
             # ISA changes at a return or at a direct Thumb call affect the caller, not the projected result.
             if not (returns or call_site) or op.inputs[0].getUserDefinedOpName() != 'setISAMode':
                 raise ValueError('unsupported processor-specific operation')
-        elif code not in ('BRANCH', 'CBRANCH', 'RETURN'):
+        elif code not in ('BRANCH', 'CBRANCH', 'BRANCHIND', 'RETURN'):
             if op.output is None or code not in SUPPORTED:
                 raise ValueError(f'unsupported P-Code {code}')
             args = [self.read(var) for var in op.inputs]
@@ -236,7 +236,7 @@ class _Block:
         returns = graph.ops[last].opcode.name == 'RETURN'
         for index in range(graph.starts[start], last + 1):
             try:
-                if graph.ops[index].opcode.name == 'CALL':
+                if graph.ops[index].opcode.name in ('CALL', 'CALLIND'):
                     sp = self.state.get('sp')
                     if not isinstance(sp, _Frame):
                         raise ValueError('unknown SP at direct call')

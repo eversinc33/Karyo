@@ -24,6 +24,7 @@ _TARGETS = {
                                      ('r0', 'r1', 'r2', 'r3'), 'lr'),
 }
 _TERMINATORS = {'RETURN', 'BRANCH', 'CBRANCH', 'BRANCHIND', 'CALL', 'CALLIND'}
+_CONTROL = _TERMINATORS
 
 
 class Graph:
@@ -58,6 +59,7 @@ class Graph:
             self.address.append(va)
         if self.marks.get(self.entry) != 0 or len(self.ops) > 100_000:
             raise ValueError('invalid or excessive SLEIGH translation')
+        self.indirect = self._indirect_targets()
         self.edges = {}
         self.ends = {}
         self.predecessors = {}
@@ -72,6 +74,8 @@ class Graph:
             self.order = None
 
     def _destination(self, index):
+        if self.ops[index].opcode.name in ('BRANCHIND', 'CALLIND'):
+            return self.indirect.get(index)
         dest = self.ops[index].inputs[0]
         if dest.space.name == 'ram':
             return self.marks.get(dest.offset)
@@ -82,13 +86,101 @@ class Graph:
             return index + delta
         return None
 
+    def _indirect_targets(self):
+        """Resolve a constant PC/register target only; unknown targets stay unresolved."""
+        env = {}
+        targets = {}
+
+        def key(var):
+            if var.space.name == 'const':
+                return None
+            if var.space.name == 'register':
+                name = var.getRegisterName()
+                if name in ('xzr', 'wzr'):
+                    return None
+                return ('r', name, var.size)
+            return (var.space.name, var.offset, var.size)
+
+        def value(var):
+            bits = var.size * 8
+            if var.space.name == 'const':
+                return int(var.offset) & ((1 << bits) - 1)
+            if var.space.name == 'register' and var.getRegisterName() in ('xzr', 'wzr'):
+                return 0
+            k = key(var)
+            return None if k is None else env.get(k)
+
+        def assign(var, number):
+            if var is None or var.space.name == 'const':
+                return
+            k = key(var)
+            if k is None:
+                return
+            if number is None:
+                env.pop(k, None)
+            else:
+                env[k] = number & ((1 << (var.size * 8)) - 1)
+
+        def signed(number, bits):
+            sign = 1 << (bits - 1)
+            return (number ^ sign) - sign
+
+        for index, op in enumerate(self.ops):
+            name = op.opcode.name
+            if name in ('BRANCHIND', 'CALLIND'):
+                target = value(op.inputs[0])
+                if target is not None:
+                    dest = self.marks.get(target)
+                    if dest is not None:
+                        targets[index] = dest
+                env.clear()
+                continue
+            if name in _CONTROL or name == 'CALLOTHER':
+                env.clear()
+                continue
+            args = [value(var) for var in op.inputs]
+            bits = op.output.size * 8 if op.output is not None else 0
+            result = None
+            if name == 'COPY' and len(args) == 1:
+                result = args[0]
+            elif name in ('INT_ADD', 'INT_SUB', 'INT_MULT', 'INT_AND', 'INT_OR', 'INT_XOR'):
+                if len(args) == 2 and None not in args:
+                    a, b = args
+                    result = {
+                        'INT_ADD': a + b, 'INT_SUB': a - b, 'INT_MULT': a * b,
+                        'INT_AND': a & b, 'INT_OR': a | b, 'INT_XOR': a ^ b,
+                    }[name]
+            elif name in ('INT_LEFT', 'INT_RIGHT', 'INT_SRIGHT'):
+                if len(args) == 2 and None not in args:
+                    a, b = args
+                    if 0 <= b < bits:
+                        result = a << b if name == 'INT_LEFT' else (
+                            a >> b if name == 'INT_RIGHT' else signed(a, bits) >> b)
+                    elif b >= bits:
+                        result = 0 if name != 'INT_SRIGHT' or signed(a, bits) >= 0 else -1
+            elif name in ('INT_ZEXT', 'INT_SEXT') and len(args) == 1 and args[0] is not None:
+                result = signed(args[0], op.inputs[0].size * 8) if name == 'INT_SEXT' else args[0]
+            elif name == 'INT_2COMP' and len(args) == 1 and args[0] is not None:
+                result = -args[0]
+            elif name == 'INT_NEGATE' and len(args) == 1 and args[0] is not None:
+                result = ~args[0]
+            elif name == 'SUBPIECE' and len(args) == 2 and None not in args:
+                a, offset = args
+                if 0 <= offset < op.inputs[0].size:
+                    result = a >> (8 * offset)
+            elif name == 'PIECE' and len(args) == 2 and None not in args:
+                result = (args[0] << (op.inputs[1].size * 8)) | args[1]
+            if op.output is not None:
+                assign(op.output, None if result is None else result & ((1 << bits) - 1))
+        return targets
+
     def _build(self, inline_depth):
         leaders = {0}
         for i, op in enumerate(self.ops):
             name = op.opcode.name
             if name in _TERMINATORS:
                 leaders.add(i + 1)
-            if name in ('BRANCH', 'CBRANCH') or (inline_depth and name == 'CALL'):
+            if name in ('BRANCH', 'CBRANCH', 'BRANCHIND') or (inline_depth and name in ('CALL', 'CALLIND')):
                 dest = self._destination(i)
                 if dest is not None and 0 <= dest < len(self.ops):
                     leaders.add(dest)
@@ -141,6 +233,23 @@ class Graph:
                     raise ValueError(f'{va:#x}: expected a direct call with a local continuation')
                 targets = (self._destination(end - 1),)
                 stack += (start,)
+            elif name == 'CALLIND' and inline_depth:
+                if len(stack) >= inline_depth:
+                    raise ValueError(f'{va:#x}: ARM inline depth exceeded')
+                continuation = self.ops[end] if end < len(self.ops) else None
+                if (continuation is None or continuation.opcode.name != 'IMARK'
+                        or self.marks.get(continuation.inputs[0].offset) != end):
+                    raise ValueError(f'{va:#x}: expected a direct call with a local continuation')
+                dest = self._destination(end - 1)
+                if dest is None:
+                    raise ValueError(f'{va:#x}: CALLIND requires a constant local target')
+                targets = (dest,)
+                stack += (start,)
+            elif name == 'BRANCHIND':
+                dest = self._destination(end - 1)
+                if dest is None:
+                    raise ValueError(f'{va:#x}: BRANCHIND requires a constant local target')
+                targets = (dest,)
             elif name == 'BRANCH':
                 targets = (self._destination(end - 1),)
             elif name == 'CBRANCH':
