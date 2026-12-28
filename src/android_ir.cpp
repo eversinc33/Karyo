@@ -52,13 +52,18 @@ const llvm::Function& validate(const llvm::Module& mod) {
   if (!mod.global_empty() || !mod.alias_empty() || !mod.ifunc_empty() || !mod.getModuleInlineAsm().empty()) {
     throw std::invalid_argument("Unexpected global state in Android projection");
   }
+  const unsigned max_args = bits == 64 ? 8u : 4u;
   const llvm::Function* fn = nullptr;
   for (const auto& function : mod) {
     if (function.isDeclaration() && function.isIntrinsic()) continue;
-    if (fn || function.isDeclaration() || function.isVarArg() || function.arg_size() != 2 ||
-        !function.getReturnType()->isIntegerTy(bits) || !function.getArg(0)->getType()->isIntegerTy(bits) ||
-        !function.getArg(1)->getType()->isIntegerTy(bits)) {
-      throw std::invalid_argument("Expected a single two-register Android integer projection");
+    if (fn || function.isDeclaration() || function.isVarArg() || function.arg_size() < 2 ||
+        function.arg_size() > max_args || !function.getReturnType()->isIntegerTy(bits)) {
+      throw std::invalid_argument("Expected a single Android integer projection with 2..4 or 2..8 register arguments");
+    }
+    for (const auto& arg : function.args()) {
+      if (!arg.getType()->isIntegerTy(bits)) {
+        throw std::invalid_argument("Expected Android integer projection arguments of the target width");
+      }
     }
     fn = &function;
   }

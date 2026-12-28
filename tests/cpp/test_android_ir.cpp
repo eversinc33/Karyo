@@ -41,6 +41,21 @@ TEST(AndroidProjectionTest, AcceptsRegisterWidthForEachTriple) {
   }
 }
 
+TEST(AndroidProjectionTest, AcceptsExtendedRegisterArgumentLists) {
+  const auto arm = analyze_projection(module_ir(kArm, R"(
+define i32 @sum3(i32 %a, i32 %b, i32 %c) {
+  %r = add i32 %a, %c
+  ret i32 %r
+})"));
+  EXPECT_EQ(arm.before.block_count, 1u);
+  const auto a64 = analyze_projection(module_ir(kA64, R"(
+define i64 @sum8(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f, i64 %g, i64 %h) {
+  %r = add i64 %a, %h
+  ret i64 %r
+})"));
+  EXPECT_EQ(a64.before.block_count, 1u);
+}
+
 TEST(AndroidProjectionTest, PreservesInputCfgAndVaAcrossSimplification) {
   const auto report = analyze_projection(module_ir(kA64, R"(
 define i64 @choose(i64 %a, i64 %b) {
@@ -82,13 +97,20 @@ TEST(AndroidProjectionTest, RejectsWrongTripleOrSignature) {
   EXPECT_THROW(analyze_projection(module_ir(kArm, kAdd64)), std::invalid_argument);
   EXPECT_THROW(analyze_projection(module_ir(kThumb, kAdd64)), std::invalid_argument);
   EXPECT_THROW(analyze_projection(module_ir(kA64, kAdd32)), std::invalid_argument);
-  for (const auto* fn :
-       {"define i32 @f(i32 %a) { ret i32 %a }", "define i32 @f(i32 %a, i32 %b, i32 %c) { ret i32 %a }",
-        "define i32 @f(i32 %a, i32 %b, ...) { ret i32 %a }", "define i32 @f(i64 %a, i32 %b) { ret i32 %b }",
-        "define i32 @f(i32 %a, i64 %b) { ret i32 %a }", "define i64 @f(i32 %a, i32 %b) { ret i64 0 }"}) {
+  for (const auto* fn : {"define i32 @f(i32 %a) { ret i32 %a }", "define i32 @f(i32 %a, i32 %b, ...) { ret i32 %a }",
+                         "define i32 @f(i64 %a, i32 %b) { ret i32 %b }", "define i32 @f(i32 %a, i64 %b) { ret i32 %a }",
+                         "define i64 @f(i32 %a, i32 %b) { ret i64 0 }"}) {
     SCOPED_TRACE(fn);
     EXPECT_THROW(analyze_projection(module_ir(kArm, fn)), std::invalid_argument);
   }
+  EXPECT_THROW(
+      analyze_projection(module_ir(kArm, "define i32 @f(i32 %a, i32 %b, i32 %c, i32 %d, i32 %e) { ret i32 %a }")),
+      std::invalid_argument);
+  EXPECT_THROW(analyze_projection(
+                   module_ir(kA64,
+                             "define i64 @f(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f, i64 %g, i64 %h, i64 %i) "
+                             "{ ret i64 %a }")),
+               std::invalid_argument);
 }
 
 TEST(AndroidProjectionTest, RejectsInvalidModules) {

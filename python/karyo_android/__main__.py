@@ -28,14 +28,17 @@ def main() -> int:
     parser.add_argument('--unroll', type=int, default=0, metavar='N',
                         help='statically specialize constant loop edges, at most N visits per block (1..64)')
     parser.add_argument('--inline-depth', type=int, default=0, metavar='N',
-                        help='inline direct AArch64 calls inside the selected bytes up to depth N (1..8)')
+                        help='inline local direct ARM32/Thumb/AArch64 calls up to depth N (1..8)')
+    parser.add_argument('--arg-count', type=int, default=2, metavar='N',
+                        help='include N AAPCS argument registers in the projection (2..4 ARM32, 2..8 AArch64)')
     args = parser.parse_args()
     try:
         report = analyze(**vars(args))
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     except ModuleNotFoundError as exc:
-        if (args.lift or args.native or args.decompile or args.unroll or args.inline_depth) and exc.name in (
+        if (args.lift or args.native or args.decompile or args.unroll or args.inline_depth
+                or args.arg_count != 2) and exc.name in (
                 'capstone', 'elftools', 'llvmlite', 'pypcode'):
             parser.error('LLVM lifting requires the arm-llvm extra: python -m pip install ".[arm-llvm]"')
         if exc.name not in ('capstone', 'elftools'):

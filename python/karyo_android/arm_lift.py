@@ -347,21 +347,26 @@ def _unroll(graph, fn, initial, limit, overlay):
         start = dest
 
 
-def lift_arm(data: bytes, abi: str, instructions: list[dict], *, unroll=0, inline_depth=0, overlay=None) -> str:
+def lift_arm(data: bytes, abi: str, instructions: list[dict], *, unroll=0, inline_depth=0, arg_count=2,
+             overlay=None) -> str:
     """Produce a verified SSA module for the integer return register, not a replacement function."""
     if type(unroll) is not int or not 0 <= unroll <= 64:
         raise ValueError('unroll must be an integer in 0..64')
     if type(inline_depth) is not int or not 0 <= inline_depth <= 8:
         raise ValueError('inline_depth must be an integer in 0..8')
+    if type(arg_count) is not int or not 2 <= arg_count <= 8:
+        raise ValueError('arg_count must be an integer in 2..8')
     graph = Graph(data, abi, instructions, allow_cycles=bool(unroll), inline_depth=inline_depth)
     target = graph.target
+    if arg_count > len(target.inputs):
+        raise ValueError(f'arg_count must be at most {len(target.inputs)} for {abi}')
     module = ir.Module(name='karyo_arm')
     module.triple = target.triple
     word = ir.IntType(target.bits)
-    signature = ir.FunctionType(word, [word] * len(target.inputs))
+    signature = ir.FunctionType(word, [word] * arg_count)
     fn = ir.Function(module, signature, name=f'karyo_{graph.entry:x}')
     initial = {'sp': _Frame(0), target.link: _LINK}
-    for arg, name in zip(fn.args, target.inputs):
+    for arg, name in zip(fn.args, target.inputs[:arg_count]):
         arg.name = name
         initial[name] = arg
     if graph.order is None:

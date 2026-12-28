@@ -16,9 +16,12 @@ class Target:
 
 
 _TARGETS = {
-    ('arm64-v8a', None): Target('AARCH64:LE:64:v8A', 'aarch64-linux-android', 64, ('x0', 'x1'), 'x30'),
-    ('armeabi-v7a', 'arm'): Target('ARM:LE:32:v7', 'armv7-linux-androideabi', 32, ('r0', 'r1'), 'lr'),
-    ('armeabi-v7a', 'thumb'): Target('ARM:LE:32:v8T', 'thumbv7-linux-androideabi', 32, ('r0', 'r1'), 'lr'),
+    ('arm64-v8a', None): Target('AARCH64:LE:64:v8A', 'aarch64-linux-android', 64,
+                                ('x0', 'x1', 'x2', 'x3', 'x4', 'x5', 'x6', 'x7'), 'x30'),
+    ('armeabi-v7a', 'arm'): Target('ARM:LE:32:v7', 'armv7-linux-androideabi', 32,
+                                   ('r0', 'r1', 'r2', 'r3'), 'lr'),
+    ('armeabi-v7a', 'thumb'): Target('ARM:LE:32:v8T', 'thumbv7-linux-androideabi', 32,
+                                     ('r0', 'r1', 'r2', 'r3'), 'lr'),
 }
 _TERMINATORS = {'RETURN', 'BRANCH', 'CBRANCH', 'BRANCHIND', 'CALL', 'CALLIND'}
 

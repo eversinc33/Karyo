@@ -24,9 +24,14 @@ VM = bytes.fromhex('ff4300d1 22408052 2260a072 431c0012 427c0853 83010034 7f0400
 
 
 def fold(text, a, b, bits=64):
+    return fold_many(text, (a, b), bits=bits)
+
+
+def fold_many(text, values, bits=64):
     word = f'i{bits}'
+    args = ', '.join(f'{word} {value}' for value in values)
     caller = f'''define {word} @oracle() {{
-      %value = call {word} @karyo_1100({word} {a}, {word} {b})
+      %value = call {word} @karyo_1100({args})
       ret {word} %value
     }}'''
     with llvm.parse_assembly(text + caller) as module:
@@ -75,10 +80,37 @@ def test_explicit_native_missing_does_not_fall_back(package, monkeypatch):
     assert 'native' not in analyze(path, member=member, va=0x1100)['libraries'][0]
 
 
-@pytest.mark.parametrize('args', [dict(native=True), dict(decompile=True), dict(unroll=1), dict(inline_depth=1)])
+@pytest.mark.parametrize('args', [dict(native=True), dict(decompile=True), dict(unroll=1), dict(inline_depth=1),
+                                  dict(arg_count=3)])
 def test_options_require_selector(package, args):
     with pytest.raises(ValueError, match='symbol or VA'):
         analyze(package[0], **args)
+
+
+def test_extended_argument_registers():
+    # add x0,x0,x2; ret
+    a64 = read_elf(image(183, 64, bytes.fromhex('0000028b c0035fd6')), va=0x1100,
+                   lift=True, arg_count=3)
+    fn, = llvm.parse_assembly(a64['llvm_ir']).functions
+    assert [arg.name for arg in fn.arguments] == ['x0', 'x1', 'x2']
+    assert fold_many(a64['llvm_ir'], (3, 4, 5)) == 8
+    with pytest.raises(ValueError, match='unknown input'):
+        read_elf(image(183, 64, bytes.fromhex('0000028b c0035fd6')), va=0x1100, lift=True)
+
+    # add r0,r0,r2; bx lr
+    arm = read_elf(image(40, 32, bytes.fromhex('020080e0 1eff2fe1')), va=0x1100, mode='arm',
+                   lift=True, arg_count=3)
+    assert fold_many(arm['llvm_ir'], (3, 4, 5), bits=32) == 8
+    with pytest.raises(ValueError, match='at most 4'):
+        read_elf(image(40, 32, bytes.fromhex('020080e0 1eff2fe1')), va=0x1100, mode='arm',
+                 lift=True, arg_count=5)
+
+
+def test_native_extended_argument_registers():
+    pytest.importorskip('_karyo_native')
+    lib = read_elf(image(183, 64, bytes.fromhex('0000028b c0035fd6')), va=0x1100,
+                   arg_count=3, native=True)
+    assert lib['native']['triple'] == 'aarch64-linux-android'
 
 
 def test_native_vm_and_input_cfg(package):
@@ -215,7 +247,8 @@ def test_unresolved_calls_fail_closed(body, reason):
 
 
 @pytest.mark.parametrize('options', [dict(inline_depth=True), dict(inline_depth=-1), dict(inline_depth=9),
-                                     dict(unroll=False), dict(native=1), dict(decompile='yes')])
+                                     dict(unroll=False), dict(native=1), dict(decompile='yes'),
+                                     dict(arg_count=True), dict(arg_count=1), dict(arg_count=9)])
 def test_invalid_advanced_options(options):
     with pytest.raises(ValueError):
         read_elf(image(183, 64, A64), va=0x1100, **options)
