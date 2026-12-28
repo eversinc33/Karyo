@@ -54,12 +54,22 @@ bool collect_exec_finite_targets(llvm::Value* target_expr, const llvm::DataLayou
                                  VA sentinel_va, const std::unordered_map<VA, IATImportBinding>& synth_imports,
                                  std::vector<VA>& out_vas, const llvm::DominatorTree* caller_dt = nullptr);
 
+/// Summary of which sites were observed with live bundles in a probed module, used to avoid
+/// redundant `last_raw_lift_` cloning when caller-supplied `resume_module` already resolved them.
+struct SiteProbeStats {
+  std::unordered_set<uint64_t> sites_with_all_rsp_bundles;
+  std::unordered_set<uint64_t> sites_with_all_regs_bundles;
+  std::unordered_set<uint64_t> rsp_blocked_by_compat;
+  std::unordered_set<uint64_t> unrecovered_gpr_may_fold_in_raw;
+};
+
 /// Probes constant RSP, optional GPRs, per-arm case GPRs, and reaching cstack bytes from `cfn`.
 void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const llvm::Function& cfn,
                                 const std::unordered_set<uint64_t>& probe_sids,
                                 const std::unordered_map<std::string, uint64_t>& bname_to_sid,
                                 const std::unordered_set<uint64_t>* gpr_probe_sids = nullptr,
                                 const std::unordered_map<uint64_t, std::vector<VA>>* planned_targets_by_sid = nullptr,
-                                const FrozenSiteSnapshotMap* frozen_snapshots = nullptr);
+                                const FrozenSiteSnapshotMap* frozen_snapshots = nullptr,
+                                SiteProbeStats* stats = nullptr);
 
 }  // namespace karyo::concolic

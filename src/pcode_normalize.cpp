@@ -3,6 +3,9 @@
 
 #include "opcodes.hh"
 
+#include <algorithm>
+#include <cstddef>
+
 namespace karyo {
 
 namespace {
@@ -848,12 +851,258 @@ void adjust_relative_pcode_branches_on_insert(std::vector<PCodeOp>& ops, int64_t
   }
 }
 
+/// Normalizes SLEIGH's SSE2/MMX packed shift P-Code (`PSLLD`/`PSLLQ`/`PSRAD` reg/mem forms):
+/// - `PSLLQ` (2x64) and `PSLLD` (4x32 XMM / 2x32 MMX) erroneously shift each lane by the matching
+///   lane of the count operand instead of the single 64-bit count in `SRC[63:0]`.
+/// - `PSRAD` (4x32 XMM) passes the full 128-bit source operand as the shift count (wrongly saturating
+///   whenever `SRC[127:64] != 0`) and repeats memory loads 4 times.
+/// Snapshotting the 64-bit count into a unique before the first lane write also fixes self-aliasing
+/// (`psllq/pslld/psrad xmm0, xmm0`).
+void normalize_sse2_packed_shifts(PCodeInsn& insn, Arch arch) {
+  auto& ops = insn.ops;
+  if (ops.size() < 2) return;
+
+  for (const PCodeOp& op : ops) {
+    const auto opc = static_cast<ghidra::OpCode>(op.opcode);
+    if (opc == ghidra::CPUI_BRANCH || opc == ghidra::CPUI_CBRANCH || opc == ghidra::CPUI_BRANCHIND ||
+        opc == ghidra::CPUI_CALL || opc == ghidra::CPUI_CALLIND || opc == ghidra::CPUI_CALLOTHER ||
+        opc == ghidra::CPUI_STORE) {
+      return;
+    }
+  }
+
+  auto is_simd_shift_dst = [&](const PCodeVarnode& vn, uint32_t total_bytes) -> bool {
+    if (vn.space != VarnodeSpace::Register) return false;
+    if (total_bytes == X86SimdLayout::kXmmWidthBytes) {
+      if (vn.offset < X86SimdLayout::kYmmBase) return false;
+      const uint64_t rel = vn.offset - X86SimdLayout::kYmmBase;
+      return (rel % X86SimdLayout::kYmmStride) == 0 &&
+             (rel / X86SimdLayout::kYmmStride) < X86SimdLayout::max_vec_regs(arch);
+    }
+    if (total_bytes == 8u) {
+      if (vn.offset < X86SimdLayout::kMmxBase) return false;
+      const uint64_t rel = vn.offset - X86SimdLayout::kMmxBase;
+      return (rel % X86SimdLayout::kMmxStride) == 0 && (rel / X86SimdLayout::kMmxStride) < X86SimdLayout::kX87RegCount;
+    }
+    return false;
+  };
+
+  auto count_unique_uses = [&](const PCodeVarnode& u) -> size_t {
+    size_t uses = 0;
+    for (const PCodeOp& op : ops) {
+      for (const PCodeVarnode& inp : op.inputs) {
+        if (inp == u) ++uses;
+      }
+    }
+    return uses;
+  };
+
+  // Pattern A: Lane-by-lane `CPUI_INT_LEFT` (`PSLLQ` 2x8B, `PSLLD` 4x4B XMM, `PSLLD` 2x4B MMX).
+  std::vector<size_t> shl_idx;
+  for (size_t i = 0; i < ops.size(); ++i) {
+    if (ops[i].opcode == ghidra::CPUI_INT_LEFT) shl_idx.push_back(i);
+  }
+  if ((shl_idx.size() == 2 || shl_idx.size() == 4) && ops[shl_idx[0]].output && ops[shl_idx[0]].inputs.size() == 2) {
+    const PCodeVarnode dst0 = *ops[shl_idx[0]].output;
+    const uint32_t lane_sz = dst0.size;
+    const uint32_t total_bytes = lane_sz * static_cast<uint32_t>(shl_idx.size());
+    const bool valid_shape = ((shl_idx.size() == 2 && lane_sz == 8) || (shl_idx.size() == 4 && lane_sz == 4) ||
+                              (shl_idx.size() == 2 && lane_sz == 4)) &&
+                             is_simd_shift_dst(dst0, total_bytes);
+    if (valid_shape) {
+      bool lanes_ok = true;
+      for (size_t i = 0; i < shl_idx.size(); ++i) {
+        const PCodeOp& sop = ops[shl_idx[i]];
+        if (!sop.output || sop.inputs.size() != 2 || !(*sop.output == sop.inputs[0]) ||
+            sop.output->space != VarnodeSpace::Register || sop.output->size != lane_sz ||
+            sop.output->offset != dst0.offset + i * lane_sz || sop.inputs[1].size != lane_sz ||
+            sop.inputs[1].space == VarnodeSpace::Const) {
+          lanes_ok = false;
+          break;
+        }
+      }
+      if (lanes_ok) {
+        const PCodeVarnode cnt0 = ops[shl_idx[0]].inputs[1];
+        // Case A1: Consecutive register lanes `SRC[i * lane_sz]` (`psllq/pslld reg, reg`).
+        if (cnt0.space == VarnodeSpace::Register) {
+          bool reg_ok = true;
+          for (size_t i = 0; i < shl_idx.size(); ++i) {
+            const PCodeVarnode& ci = ops[shl_idx[i]].inputs[1];
+            if (ci.space != VarnodeSpace::Register || ci.size != lane_sz || ci.offset != cnt0.offset + i * lane_sz) {
+              reg_ok = false;
+              break;
+            }
+          }
+          if (reg_ok) {
+            UniqueAllocator uniq(ops);
+            PCodeVarnode src64 = cnt0;
+            src64.size = 8;
+            src64.reg_name.clear();
+            const PCodeVarnode cnt64 = uniq.alloc(8);
+            const size_t ins_pos = shl_idx[0];
+            ops.insert(ops.begin() + static_cast<ptrdiff_t>(ins_pos), make_op(ghidra::CPUI_COPY, cnt64, {src64}));
+            for (size_t idx : shl_idx) {
+              ops[idx + 1].inputs[1] = cnt64;
+            }
+            return;
+          }
+        }
+        // Case A2: Consecutive `SUBPIECE(wide_src, i * lane_sz)` (`psllq/pslld reg, mem`).
+        if (cnt0.space == VarnodeSpace::Unique) {
+          std::vector<size_t> sub_idx;
+          PCodeVarnode wide_src{};
+          bool sub_ok = true;
+          for (size_t i = 0; i < shl_idx.size(); ++i) {
+            const PCodeVarnode& ci = ops[shl_idx[i]].inputs[1];
+            if (ci.space != VarnodeSpace::Unique || count_unique_uses(ci) != 1) {
+              sub_ok = false;
+              break;
+            }
+            int64_t def_i = -1;
+            for (size_t j = 0; j < shl_idx[i]; ++j) {
+              if (ops[j].output && *ops[j].output == ci) def_i = static_cast<int64_t>(j);
+            }
+            if (def_i < 0) {
+              sub_ok = false;
+              break;
+            }
+            const PCodeOp& dop = ops[static_cast<size_t>(def_i)];
+            if (dop.opcode != ghidra::CPUI_SUBPIECE || dop.inputs.size() != 2 || dop.inputs[0].size < 8 ||
+                !is_const_val(dop.inputs[1], i * lane_sz)) {
+              sub_ok = false;
+              break;
+            }
+            if (i == 0) {
+              wide_src = dop.inputs[0];
+            } else if (!(dop.inputs[0] == wide_src)) {
+              sub_ok = false;
+              break;
+            }
+            sub_idx.push_back(static_cast<size_t>(def_i));
+          }
+          if (sub_ok) {
+            UniqueAllocator uniq(ops);
+            const PCodeVarnode cnt64 = uniq.alloc(8);
+            const size_t ins_pos = shl_idx[0];
+            PCodeOp make_cnt = (wide_src.size == 8)
+                                   ? make_op(ghidra::CPUI_COPY, cnt64, {wide_src})
+                                   : make_op(ghidra::CPUI_SUBPIECE, cnt64, {wide_src, make_const_vn(0, 4)});
+            ops.insert(ops.begin() + static_cast<ptrdiff_t>(ins_pos), std::move(make_cnt));
+            for (size_t idx : shl_idx) {
+              ops[idx + 1].inputs[1] = cnt64;
+            }
+            // Adjust indices past `ins_pos` and erase dead per-lane SUBPIECE ops in descending order.
+            for (size_t& si : sub_idx) {
+              if (si >= ins_pos) ++si;
+            }
+            std::sort(sub_idx.rbegin(), sub_idx.rend());
+            for (size_t si : sub_idx) {
+              ops.erase(ops.begin() + static_cast<ptrdiff_t>(si));
+            }
+            return;
+          }
+        }
+        // Case A3: Consecutive direct `Ram(ram_base + i * lane_sz, lane_sz)` operands.
+        if (cnt0.space == VarnodeSpace::Ram) {
+          bool ram_ok = true;
+          for (size_t i = 0; i < shl_idx.size(); ++i) {
+            const PCodeVarnode& ci = ops[shl_idx[i]].inputs[1];
+            if (ci.space != VarnodeSpace::Ram || ci.size != lane_sz || ci.offset != cnt0.offset + i * lane_sz) {
+              ram_ok = false;
+              break;
+            }
+          }
+          if (ram_ok) {
+            UniqueAllocator uniq(ops);
+            PCodeVarnode ram64 = cnt0;
+            ram64.size = 8;
+            const PCodeVarnode cnt64 = uniq.alloc(8);
+            const size_t ins_pos = shl_idx[0];
+            ops.insert(ops.begin() + static_cast<ptrdiff_t>(ins_pos), make_op(ghidra::CPUI_COPY, cnt64, {ram64}));
+            for (size_t idx : shl_idx) {
+              ops[idx + 1].inputs[1] = cnt64;
+            }
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  // Pattern B: `PSRAD xmm1, xmm2/m128` passing a 16-byte shift count (and repeating mem loads 4x).
+  std::vector<size_t> sra_idx;
+  for (size_t i = 0; i < ops.size(); ++i) {
+    if (ops[i].opcode == ghidra::CPUI_INT_SRIGHT) sra_idx.push_back(i);
+  }
+  if (sra_idx.size() == 4 && ops[sra_idx[0]].output && ops[sra_idx[0]].inputs.size() == 2) {
+    const PCodeVarnode dst0 = *ops[sra_idx[0]].output;
+    if (dst0.size == 4 && is_simd_shift_dst(dst0, X86SimdLayout::kXmmWidthBytes)) {
+      const PCodeVarnode raw_cnt = ops[sra_idx[0]].inputs[1];
+      bool sra_ok = (raw_cnt.size == 16 && raw_cnt.space != VarnodeSpace::Const);
+      for (size_t i = 0; sra_ok && i < 4; ++i) {
+        const PCodeOp& sop = ops[sra_idx[i]];
+        if (!sop.output || sop.inputs.size() != 2 || !(*sop.output == sop.inputs[0]) ||
+            sop.output->space != VarnodeSpace::Register || sop.output->size != 4 ||
+            sop.output->offset != dst0.offset + i * 4 || !(sop.inputs[1] == raw_cnt)) {
+          sra_ok = false;
+        }
+      }
+      if (sra_ok && (raw_cnt.space == VarnodeSpace::Register || raw_cnt.space == VarnodeSpace::Ram)) {
+        UniqueAllocator uniq(ops);
+        PCodeVarnode lo64 = raw_cnt;
+        lo64.size = 8;
+        lo64.reg_name.clear();
+        const PCodeVarnode cnt64 = uniq.alloc(8);
+        const size_t ins_pos = sra_idx[0];
+        ops.insert(ops.begin() + static_cast<ptrdiff_t>(ins_pos), make_op(ghidra::CPUI_COPY, cnt64, {lo64}));
+        for (size_t idx : sra_idx) {
+          ops[idx + 1].inputs[1] = cnt64;
+        }
+        return;
+      }
+      if (sra_ok && raw_cnt.space == VarnodeSpace::Unique) {
+        bool has_first_load = false;
+        for (size_t j = 0; j < sra_idx[0]; ++j) {
+          if (ops[j].opcode == ghidra::CPUI_LOAD && ops[j].output && *ops[j].output == raw_cnt) {
+            has_first_load = true;
+            break;
+          }
+        }
+        bool tail_only_uniques = has_first_load && (sra_idx[3] + 1 == ops.size());
+        for (size_t j = sra_idx[0] + 1; tail_only_uniques && j < ops.size(); ++j) {
+          if (j == sra_idx[1] || j == sra_idx[2] || j == sra_idx[3]) continue;
+          if (ops[j].output && ops[j].output->space != VarnodeSpace::Unique) {
+            tail_only_uniques = false;
+          }
+        }
+        if (tail_only_uniques) {
+          UniqueAllocator uniq(ops);
+          const PCodeVarnode cnt64 = uniq.alloc(8);
+          std::vector<PCodeOp> rebuilt;
+          rebuilt.reserve(sra_idx[0] + 5);
+          for (size_t j = 0; j < sra_idx[0]; ++j) {
+            rebuilt.push_back(std::move(ops[j]));
+          }
+          rebuilt.push_back(make_op(ghidra::CPUI_SUBPIECE, cnt64, {raw_cnt, make_const_vn(0, 4)}));
+          for (size_t idx : sra_idx) {
+            PCodeOp sop = std::move(ops[idx]);
+            sop.inputs[1] = cnt64;
+            rebuilt.push_back(std::move(sop));
+          }
+          ops = std::move(rebuilt);
+        }
+      }
+    }
+  }
+}
+
 void normalize_pcode_insn(PCodeInsn& insn, Arch arch, uint32_t lock_userop_idx, uint32_t unlock_userop_idx) {
   normalize_bitscan_loops(insn);
   normalize_shr1_of(insn);
   normalize_rcl_rcr_of(insn);
   normalize_pushf_reserved_bit1(insn);
   normalize_x86_div_overflow(insn);
+  normalize_sse2_packed_shifts(insn, arch);
   normalize_locked_ram_varnodes(insn, arch, lock_userop_idx, unlock_userop_idx);
 }
 

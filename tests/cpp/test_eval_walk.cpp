@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 #include <karyo/concolic_explorer.hpp>
 #include <karyo/disasm.hpp>
+#include <karyo/emulator.hpp>
 #include <karyo/func_summary.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/overlay.hpp>
@@ -9574,5 +9575,205 @@ TEST(EvalWalkTest, CustomCallFnIgnoredOnStraightLineFallthroughAndLocalizeFreshS
     }
     EXPECT_EQ(alloca_count, 1u) << ir;
     EXPECT_EQ(ir.find("karyo_local_frame"), std::string::npos) << ir;
+  }
+}
+
+TEST(EvalWalkTest, Sse2AndMmxPackedShiftNormalizationMatchesUnicorn) {
+  const VA base = 0x140001000ULL;
+  const VA rdata_va = 0x140002000ULL;
+
+  auto run_xmm_shift_check = [&](const std::string& label, const std::vector<uint8_t>& op_bytes, uint64_t cnt_lo,
+                                 uint64_t cnt_hi, bool use_mem_rdata, bool is_self_alias = false) {
+    std::vector<uint8_t> code;
+    auto push_u64 = [&](uint64_t v) {
+      for (int i = 0; i < 8; ++i)
+        code.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    // xmm0 = {lo = 0x8077665544332211 (or cnt_lo for self-alias), hi = 0x8007060504030201}
+    code.insert(code.end(), {0x48, 0xB8});
+    push_u64(0x8007060504030201ULL);
+    code.insert(code.end(), {0x66, 0x48, 0x0F, 0x6E, 0xC0});  // movq xmm0, rax
+    code.insert(code.end(), {0x66, 0x0F, 0x73, 0xF8, 0x08});  // pslldq xmm0, 8
+    code.insert(code.end(), {0x48, 0xB8});
+    push_u64(is_self_alias ? cnt_lo : 0x8077665544332211ULL);
+    code.insert(code.end(), {0x66, 0x48, 0x0F, 0x6E, 0xD0});  // movq xmm2, rax
+    code.insert(code.end(), {0x66, 0x0F, 0xEB, 0xC2});        // por xmm0, xmm2
+    if (!is_self_alias && !use_mem_rdata) {
+      // xmm1 = {lo = cnt_lo, hi = cnt_hi}
+      code.insert(code.end(), {0x48, 0xB8});
+      push_u64(cnt_hi);
+      code.insert(code.end(), {0x66, 0x48, 0x0F, 0x6E, 0xC8});  // movq xmm1, rax
+      code.insert(code.end(), {0x66, 0x0F, 0x73, 0xF9, 0x08});  // pslldq xmm1, 8
+      code.insert(code.end(), {0x48, 0xB8});
+      push_u64(cnt_lo);
+      code.insert(code.end(), {0x66, 0x48, 0x0F, 0x6E, 0xD0});  // movq xmm2, rax
+      code.insert(code.end(), {0x66, 0x0F, 0xEB, 0xCA});        // por xmm1, xmm2
+    } else if (use_mem_rdata) {
+      code.insert(code.end(), {0x48, 0xB9});
+      push_u64(rdata_va);
+    }
+    code.insert(code.end(), op_bytes.begin(), op_bytes.end());
+    // Return lo ^ rol(hi, 13) in RAX so every bit of both lanes is verified.
+    code.insert(code.end(), {0x66, 0x48, 0x0F, 0x7E, 0xC0});  // movq rax, xmm0
+    code.insert(code.end(), {0x66, 0x0F, 0x70, 0xC8, 0x4E});  // pshufd xmm1, xmm0, 0x4e
+    code.insert(code.end(), {0x66, 0x48, 0x0F, 0x7E, 0xCA});  // movq rdx, xmm1
+    code.insert(code.end(), {0x48, 0xC1, 0xC2, 0x0D});        // rol rdx, 13
+    code.insert(code.end(), {0x48, 0x31, 0xD0});              // xor rax, rdx
+    code.push_back(0xC3);
+
+    std::vector<uint8_t> rdata(16, 0);
+    std::memcpy(rdata.data(), &cnt_lo, 8);
+    std::memcpy(rdata.data() + 8, &cnt_hi, 8);
+
+    WalkHarness h(build_pe64(code, rdata));
+    MicroEmulator emu(Arch::X86_64);
+    EmulationOptions eopts;
+    eopts.max_insns = 200;
+    auto eres = emu.emulate(h.img, base, &h.ov, eopts);
+    ASSERT_TRUE(eres.halted_cleanly) << label << ": " << eres.error;
+    const uint64_t expected_rax = eres.final_regs.at("rax");
+
+    // 1. Concolic explorer (exercises BlockEvaluator + ValueGraph + LLVM codegen).
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions copts;
+    copts.entry_va = base;
+    copts.num_args = 0;
+    copts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = ex.explore(h.ov, copts);
+    ASSERT_NE(rep.module, nullptr) << label;
+    std::string err;
+    ASSERT_TRUE(rep.module->verify(&err)) << label << ": " << err;
+    const std::string expected_ret = "ret i64 " + std::to_string(static_cast<int64_t>(expected_rax));
+    EXPECT_NE(rep.module->to_ir_string().find(expected_ret), std::string::npos)
+        << label << "\nexpected: " << expected_ret << "\n"
+        << rep.module->to_ir_string();
+
+    // 2. Static lifter (exercises LLVMLifter directly on normalized P-Code).
+    CFG cfg = h.disasm.build_cfg(h.ov, base);
+    std::map<VA, PCodeBlock> pblocks;
+    for (const auto& [bva, bb] : cfg.blocks) {
+      pblocks.emplace(bva, h.sleigh.lift_block(h.ov, bb));
+    }
+    LLVMLifter lifter(Arch::X86_64);
+    LiftOptions lopts;
+    auto static_lm = lifter.lift_pcode_cfg(cfg, pblocks, h.ov, "static_shift_fn", lopts);
+    ASSERT_NE(static_lm, nullptr) << label;
+    static_lm->run_passes("overlay_fold<trust_const=1>,default<O2>", &h.ov);
+    EXPECT_NE(static_lm->to_ir_string().find(expected_ret), std::string::npos)
+        << label << " (static)\nexpected: " << expected_ret << "\n"
+        << static_lm->to_ir_string();
+  };
+
+  // PSLLQ xmm0, xmm1 / [rcx] / self-alias
+  run_xmm_shift_check("psllq_reg_8", {0x66, 0x0F, 0xF3, 0xC1}, 8, 0, false);
+  run_xmm_shift_check("psllq_reg_hi_nz", {0x66, 0x0F, 0xF3, 0xC1}, 8, 0x1234, false);
+  run_xmm_shift_check("psllq_reg_65", {0x66, 0x0F, 0xF3, 0xC1}, 65, 0, false);
+  run_xmm_shift_check("psllq_reg_hi32", {0x66, 0x0F, 0xF3, 0xC1}, 0x100000008ULL, 0, false);
+  run_xmm_shift_check("psllq_mem_8", {0x66, 0x0F, 0xF3, 0x01}, 8, 0x5678, true);
+  run_xmm_shift_check("psllq_self_4", {0x66, 0x0F, 0xF3, 0xC0}, 4, 0, false, /*is_self_alias=*/true);
+
+  // PSLLD xmm0, xmm1 / [rcx] / self-alias
+  run_xmm_shift_check("pslld_reg_8", {0x66, 0x0F, 0xF2, 0xC1}, 8, 0, false);
+  run_xmm_shift_check("pslld_reg_hi_nz", {0x66, 0x0F, 0xF2, 0xC1}, 8, 0x1234, false);
+  run_xmm_shift_check("pslld_reg_hi32", {0x66, 0x0F, 0xF2, 0xC1}, 0x100000008ULL, 0, false);
+  run_xmm_shift_check("pslld_mem_8", {0x66, 0x0F, 0xF2, 0x01}, 8, 0x5678, true);
+  run_xmm_shift_check("pslld_self_4", {0x66, 0x0F, 0xF2, 0xC0}, 4, 0, false, /*is_self_alias=*/true);
+
+  // PSRAD xmm0, xmm1 / [rcx] / self-alias (must ignore upper 64 bits of count!)
+  run_xmm_shift_check("psrad_reg_hi_nz", {0x66, 0x0F, 0xE2, 0xC1}, 8, 0x1234, false);
+  run_xmm_shift_check("psrad_reg_33", {0x66, 0x0F, 0xE2, 0xC1}, 33, 0, false);
+  run_xmm_shift_check("psrad_mem_hi_nz", {0x66, 0x0F, 0xE2, 0x01}, 8, 0x1234, true);
+  run_xmm_shift_check("psrad_self_4", {0x66, 0x0F, 0xE2, 0xC0}, 4, 0, false, /*is_self_alias=*/true);
+
+  // MMX PSLLD mm0, mm1 (both 32-bit lanes shifted by 64-bit mm1, not lane-by-lane).
+  {
+    std::vector<uint8_t> code = {
+        0x48, 0xB8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x80,  // movabs rax, 0x8077665544332211
+        0x48, 0x0F, 0x6E, 0xC0,                                      // movq mm0, rax
+        0x48, 0xC7, 0xC0, 0x08, 0x00, 0x00, 0x00,                    // mov rax, 8
+        0x48, 0x0F, 0x6E, 0xC8,                                      // movq mm1, rax
+        0x0F, 0xF2, 0xC1,                                            // pslld mm0, mm1
+        0x48, 0x0F, 0x7E, 0xC0,                                      // movq rax, mm0
+        0x0F, 0x77,                                                  // emms
+        0xC3,
+    };
+    WalkHarness h(build_pe64(code, {}));
+    MicroEmulator emu(Arch::X86_64);
+    auto eres = emu.emulate(h.img, base, &h.ov, EmulationOptions{});
+    ASSERT_TRUE(eres.halted_cleanly) << eres.error;
+    const uint64_t expected_rax = eres.final_regs.at("rax");
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions copts;
+    copts.entry_va = base;
+    copts.num_args = 0;
+    copts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = ex.explore(h.ov, copts);
+    ASSERT_NE(rep.module, nullptr);
+    const std::string expected_ret = "ret i64 " + std::to_string(static_cast<int64_t>(expected_rax));
+    EXPECT_NE(rep.module->to_ir_string().find(expected_ret), std::string::npos) << rep.module->to_ir_string();
+  }
+}
+
+TEST(EvalWalkTest, ConcolicAtomicRmwPreservesProvenAlignAndEmitsNativeCoffLock) {
+  const VA base = 0x140001000ULL;
+  const VA aligned_va = 0x140003010ULL;
+  const VA unaligned_va = 0x140003011ULL;
+
+  auto run_lock_sub = [&](VA target_va, uint64_t expected_ir_align) {
+    std::vector<uint8_t> code;
+    code.insert(code.end(), {0x48, 0xB8});  // movabs rax, target_va
+    for (int i = 0; i < 8; ++i)
+      code.push_back(static_cast<uint8_t>((target_va >> (8 * i)) & 0xFF));
+    code.insert(code.end(), {0xF0, 0x83, 0x28, 0x01});  // lock sub dword ptr [rax], 1
+    code.push_back(0xC3);
+
+    WalkHarness h(build_pe64(code, {}));
+    std::vector<uint8_t> page(0x1000, 0);
+    h.ov.add_region(0x140003000ULL, page, MemoryMutability::Mutable, ".rtdat");
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 0;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string err;
+    ASSERT_TRUE(rep.module->verify(&err)) << err;
+    const std::string ir = rep.module->to_ir_string();
+    const std::string align_tok = "align " + std::to_string(expected_ir_align);
+    EXPECT_NE(ir.find("atomicrmw sub"), std::string::npos) << ir;
+    EXPECT_NE(ir.find(align_tok), std::string::npos) << ir;
+
+    // Native COFF codegen MUST NEVER emit unresolved `__atomic` libcalls for 2/4/8-byte atomics.
+    std::vector<uint8_t> coff = rep.module->emit_coff_object();
+    ASSERT_FALSE(coff.empty());
+    std::string coff_str(reinterpret_cast<const char*>(coff.data()), coff.size());
+    EXPECT_EQ(coff_str.find("__atomic"), std::string::npos);
+  };
+
+  run_lock_sub(aligned_va, 4);
+  run_lock_sub(unaligned_va, 1);
+
+  // Caller-stack (`@llvm.addressofreturnaddress() + 0x30`) resides in `addrspace(0)` and is not
+  // guaranteed 8-byte aligned on x86-32 (or 16-byte aligned on Win64) — `proven_atomic_align` MUST
+  // keep `align 1` instead of inheriting alignment from synthetic `kDefaultStackTop + 0x30`.
+  {
+    std::vector<uint8_t> code = {
+        0xF0, 0x48, 0x83, 0x44, 0x24, 0x30, 0x01,  // lock add qword ptr [rsp+0x30], 1
+        0xC3,                                      // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicExplorer ex(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 0;
+    opts.post_opt.level = ConcolicOptLevel::None;
+    ConcolicReport rep = ex.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_NE(ir.find("addressofreturnaddress"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("atomicrmw add"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("align 1"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("align 8"), std::string::npos) << ir;
   }
 }

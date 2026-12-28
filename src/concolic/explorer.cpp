@@ -552,6 +552,25 @@ ConcolicWalkProfile build_walk_profile(const EvalWalk& walk, const EvalWalkEnv& 
   return profile;
 }
 
+uint64_t compute_overlay_fingerprint(const OverlayMap& ov) {
+  uint64_t h = kFnv1aOffset;
+  h ^= ov.layer_count();
+  h *= kFnv1aPrime;
+  for (const auto& r : ov.regions()) {
+    h ^= r.va;
+    h *= kFnv1aPrime;
+    h ^= r.data.size();
+    h *= kFnv1aPrime;
+    h ^= static_cast<uint64_t>(r.mutability);
+    h *= kFnv1aPrime;
+    for (uint8_t b : r.data) {
+      h ^= b;
+      h *= kFnv1aPrime;
+    }
+  }
+  return h;
+}
+
 }  // namespace
 
 /// Session owning pure-P-Code exploration (`EvalWalkEnv` + `EvalWalk`), direct-SSA lifting,
@@ -818,18 +837,69 @@ class ExplorerSession {
         }
       }
       const FrozenSiteSnapshotMap frozen_snaps = snapshot_open_sites(pending_rsp_sids);
-      if ((env_->opts().indirect.recover_rsp_on_resume || !gpr_probe_sids.empty() || want_mem_recovery) &&
-          resume_opts.resume_module && !pending_rsp_sids.empty()) {
+      SiteProbeStats resume_stats;
+      bool resume_has_as1_load = false;
+      const bool probed_resume_mod =
+          (env_->opts().indirect.recover_rsp_on_resume || !gpr_probe_sids.empty() || want_mem_recovery) &&
+          resume_opts.resume_module && !pending_rsp_sids.empty();
+      if (probed_resume_mod) {
         for (const llvm::Function& cfn : resume_opts.resume_module->module()) {
           if (!cfn.isDeclaration()) {
+            if (!resume_has_as1_load && has_as1_int_load(cfn)) resume_has_as1_load = true;
             probe_site_state_from_func(*env_, *walk_, cfn, pending_rsp_sids, last_bname_to_site_id_,
                                        gpr_probe_sids.empty() ? nullptr : &gpr_probe_sids, &planned_targets_by_sid,
-                                       &frozen_snaps);
+                                       &frozen_snaps, &resume_stats);
           }
         }
       }
-      recover_constant_state_for_sites(pending_rsp_sids, gpr_probe_sids, pruned_any, &planned_targets_by_sid,
-                                       &frozen_snaps);
+      // Skip expensive `last_raw_lift_` cloning for sites whose live bundles were completely probed
+      // in caller-supplied `resume_module` and have no remaining foldable recovery work (never skip
+      // after `pruned_any`, and only trust irreducible-symbolic GPR leaves when `resume_module`
+      // already ran `Full` opt with an unchanged overlay and no pending LUT loads).
+      std::unordered_set<uint64_t> fallback_sids;
+      std::unordered_set<uint64_t> fallback_gpr_sids;
+      if (!probed_resume_mod || pruned_any) {
+        fallback_sids = pending_rsp_sids;
+        fallback_gpr_sids = gpr_probe_sids;
+      } else {
+        const uint32_t sp_off = env_->layout().sp_off();
+        const uint32_t pb = env_->ptr_bytes();
+        const bool want_rsp = env_->opts().indirect.recover_rsp_on_resume;
+        const bool want_gprs = env_->opts().indirect.recover_regs;
+        const bool has_mem_keys = has_mem_key_exprs(env_->opts());
+        const bool overlay_unchanged = (compute_overlay_fingerprint(env_->overlay()) == last_overlay_fp_);
+        const bool lut_may_fold =
+            env_->opts().indirect.refine_fold_luts && has_const_overlay_region(env_->overlay()) && resume_has_as1_load;
+        const bool can_trust_irreducible_sym = last_report_full_opt_ && overlay_unchanged && !lut_may_fold;
+        for (uint64_t sid : pending_rsp_sids) {
+          const WalkNode* sn = walk_->find_site_node(sid);
+          if (!sn || !sn->term.open_site) continue;
+          const WalkOpenIndirect& site = *sn->term.open_site;
+          const bool had_rsp_bundle = resume_stats.sites_with_all_rsp_bundles.contains(sid);
+          const bool had_regs_bundle = resume_stats.sites_with_all_regs_bundles.contains(sid);
+          if (!had_rsp_bundle && !had_regs_bundle) {
+            fallback_sids.insert(sid);
+            if (gpr_probe_sids.contains(sid)) fallback_gpr_sids.insert(sid);
+            continue;
+          }
+          const bool still_needs_rsp =
+              want_rsp && !site.state_snapshot.read_known_reg(sp_off, pb).has_value() &&
+              (!had_rsp_bundle || !overlay_unchanged || !resume_stats.rsp_blocked_by_compat.contains(sid));
+          const bool still_needs_gpr = want_gprs && gpr_probe_sids.contains(sid) &&
+                                       (!site.sym_gpr_vals.empty() || still_needs_rsp) &&
+                                       (!had_regs_bundle || !can_trust_irreducible_sym ||
+                                        resume_stats.unrecovered_gpr_may_fold_in_raw.contains(sid));
+          const bool still_needs_mem = (want_gprs || has_mem_keys) && site_needs_mem_recovery(site);
+          if (still_needs_rsp || still_needs_gpr || still_needs_mem) {
+            fallback_sids.insert(sid);
+            if (still_needs_gpr) fallback_gpr_sids.insert(sid);
+          }
+        }
+      }
+      if (!fallback_sids.empty()) {
+        recover_constant_state_for_sites(fallback_sids, fallback_gpr_sids, pruned_any, &planned_targets_by_sid,
+                                         &frozen_snaps);
+      }
     }
 
     // Inject planned targets (recording ancestors for cycle-closing switch preservation).
@@ -1687,6 +1757,8 @@ class ExplorerSession {
       out.dirty_blocks.assign(dirty_bb_set.begin(), dirty_bb_set.end());
     }
 
+    last_report_full_opt_ = (env_->opts().post_opt.level == ConcolicOptLevel::Full);
+    last_overlay_fp_ = compute_overlay_fingerprint(env_->overlay());
     out.walk_profile = build_walk_profile(*walk_, *env_, out, reachable, hit_refine_block_cap_);
     out.module = std::move(out_lm);
     out.session = std::move(self_sess);
@@ -1699,34 +1771,13 @@ class ExplorerSession {
   std::optional<EvalLiftResult> last_raw_lift_;
   std::unordered_map<std::string, uint64_t> last_bname_to_site_id_;
   bool hit_refine_block_cap_ = false;
+  bool last_report_full_opt_ = false;
+  uint64_t last_overlay_fp_ = 0;
 };
 
 }  // namespace karyo::concolic
 
 namespace karyo {
-
-namespace {
-
-uint64_t compute_overlay_fingerprint(const OverlayMap& ov) {
-  uint64_t h = concolic::kFnv1aOffset;
-  h ^= ov.layer_count();
-  h *= concolic::kFnv1aPrime;
-  for (const auto& r : ov.regions()) {
-    h ^= r.va;
-    h *= concolic::kFnv1aPrime;
-    h ^= r.data.size();
-    h *= concolic::kFnv1aPrime;
-    h ^= static_cast<uint64_t>(r.mutability);
-    h *= concolic::kFnv1aPrime;
-    for (uint8_t b : r.data) {
-      h ^= b;
-      h *= concolic::kFnv1aPrime;
-    }
-  }
-  return h;
-}
-
-}  // namespace
 
 struct ConcolicSession {
   std::unique_ptr<concolic::ExplorerSession> impl;
@@ -1738,7 +1789,7 @@ struct ConcolicExplorer::Impl {
   uint64_t overlay_fp = 0;
 
   void sync_overlay(const OverlayMap& ov) {
-    const uint64_t fp = compute_overlay_fingerprint(ov);
+    const uint64_t fp = concolic::compute_overlay_fingerprint(ov);
     if (fp != overlay_fp) {
       block_cache.clear();
       overlay_fp = fp;

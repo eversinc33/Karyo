@@ -6,6 +6,7 @@
 #include <opcodes.hh>
 
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -1113,6 +1114,45 @@ class DirectSsaLifter {
     return ir.CreateIntToPtr(av, llvm::PointerType::get(*ctx_, kTargetAS));
   }
 
+  llvm::Align proven_atomic_align(ValueId addr_id, llvm::Value* ptr, uint32_t sz) const {
+    const uint64_t nat = (sz >= 16) ? 16ULL : (sz >= 8) ? 8ULL : (sz >= 4) ? 4ULL : (sz >= 2) ? 2ULL : 1ULL;
+    if (nat <= 1 || !ptr) return llvm::Align(1);
+    auto low_pow2 = [&](uint64_t v) -> uint64_t { return (v == 0) ? nat : (v & (~v + 1ULL)); };
+    if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ptr)) {
+      if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(gep->getPointerOperand())) {
+        const llvm::DataLayout& dl = mod_->getDataLayout();
+        llvm::APInt off(dl.getIndexSizeInBits(ai->getType()->getPointerAddressSpace()), 0);
+        if (gep->accumulateConstantOffset(dl, off)) {
+          const uint64_t off_a = low_pow2(off.getZExtValue());
+          return llvm::Align(std::min<uint64_t>({nat, ai->getAlign().value(), off_a}));
+        }
+      }
+    }
+    if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(ptr)) {
+      return llvm::Align(std::min<uint64_t>(nat, ai->getAlign().value()));
+    }
+    // Only derive alignment from target VAs / `inttoptr` when `ptr` actually resides in target
+    // `addrspace(1)`; `addrspace(0)` caller-stack (`@llvm.addressofreturnaddress`) and segment
+    // pointers must never inherit alignment from synthetic target VAs.
+    if (ptr->getType()->getPointerAddressSpace() != kTargetAS) {
+      return llvm::Align(1);
+    }
+    if (auto cva = graph_.constant_of(addr_id); cva && *cva != 0) {
+      return llvm::Align(std::min<uint64_t>(nat, low_pow2(*cva)));
+    }
+    if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr)) {
+      const unsigned tz = llvm::computeKnownBits(itp->getOperand(0), mod_->getDataLayout()).countMinTrailingZeros();
+      const uint64_t kb_a = uint64_t{1} << std::min<unsigned>(tz, 4u);
+      return llvm::Align(std::min<uint64_t>(nat, kb_a));
+    }
+    if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(ptr); ce && ce->getOpcode() == llvm::Instruction::IntToPtr) {
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0)); ci && !ci->isZero()) {
+        return llvm::Align(std::min<uint64_t>(nat, low_pow2(ci->getZExtValue())));
+      }
+    }
+    return llvm::Align(1);
+  }
+
   void stamp_va_if_needed(llvm::BasicBlock* bb, VA va) {
     if (!bb || va == 0) return;
     for (llvm::Instruction& I : *bb) {
@@ -1301,8 +1341,9 @@ class DirectSsaLifter {
           llvm::Value* ptr = emit_mem_ptr(eff.addr, eff.size, ir, local_cache, nullptr);
           llvm::Value* rv =
               coerce_pcode_int(ir, emit_value(eff.rhs, ir, local_cache, eff.val_is_stack_ptr), eff.size * 8u);
+          const llvm::Align align = proven_atomic_align(eff.addr, ptr, eff.size);
           llvm::Value* old_v =
-              ir.CreateAtomicRMW(eff.rmw_op, ptr, rv, llvm::Align(1), llvm::AtomicOrdering::SequentiallyConsistent);
+              ir.CreateAtomicRMW(eff.rmw_op, ptr, rv, align, llvm::AtomicOrdering::SequentiallyConsistent);
           if (eff.result != 0) global_emitted_[eff.result] = old_v;
           break;
         }
@@ -1311,7 +1352,8 @@ class DirectSsaLifter {
           llvm::Value* ev = coerce_pcode_int(ir, emit_value(eff.expected, ir, local_cache), eff.size * 8u);
           llvm::Value* dv =
               coerce_pcode_int(ir, emit_value(eff.desired, ir, local_cache, eff.val_is_stack_ptr), eff.size * 8u);
-          auto* cx = ir.CreateAtomicCmpXchg(ptr, ev, dv, llvm::Align(1), llvm::AtomicOrdering::SequentiallyConsistent,
+          const llvm::Align align = proven_atomic_align(eff.addr, ptr, eff.size);
+          auto* cx = ir.CreateAtomicCmpXchg(ptr, ev, dv, align, llvm::AtomicOrdering::SequentiallyConsistent,
                                             llvm::AtomicOrdering::SequentiallyConsistent);
           llvm::Value* old_v = ir.CreateExtractValue(cx, 0);
           if (eff.result != 0) global_emitted_[eff.result] = old_v;

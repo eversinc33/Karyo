@@ -2631,3 +2631,130 @@ TEST(MicroEmulatorTest, WatchReadRangesSizesRmwRegsCapOverlapAndCatchAll) {
   ASSERT_EQ(res32.mem_writes.size(), 1u);
   EXPECT_EQ(res32.mem_writes[0].value, 0xDDCCBBABULL);
 }
+
+TEST(Phase4VmDevirtTest, ResumeSkipsRedundantRawLiftCloneWhenResumeModuleAlreadyProbed) {
+  // Multi-block function with a genuinely symbolic parameter `%rcx` AND an opaque-predicate-folded
+  // constant `r12` (`0x140003000`) feeding an open `jmp rdx`.
+  // When `resume_module` retains live `"karyo.rsp"`/`"karyo.regs"` bundles and already collapsed
+  // `r12` to constant (leaving only symbolic `%rcx`), `resume()` MUST recover `r12` from
+  // `resume_module` and MUST NOT clone `last_raw_lift_` (verified via `max_refine_blocks = 1`
+  // leaving `hit_refine_block_cap == false`). Conversely, when `resume_module` has stripped bundles,
+  // fallback to `last_raw_lift_` MUST still run (setting `hit_refine_block_cap == true` under cap 1).
+  std::vector<uint8_t> code(0x100, 0x90);
+  size_t off = 0;
+  auto emit = [&](std::initializer_list<uint8_t> bs) {
+    for (uint8_t b : bs)
+      code[off++] = b;
+  };
+  // Create 3 distinct basic blocks before the open site so `last_raw_lift_` has > 1 block.
+  emit({0x48, 0x85, 0xC9});        // test rcx, rcx
+  emit({0x74, 0x05});              // je +5 (to off+5)
+  emit({0x48, 0x83, 0xC1, 0x01});  // add rcx, 1
+  emit({0xEB, 0x04});              // jmp +4
+  emit({0x48, 0x83, 0xC1, 0x02});  // add rcx, 2
+  // Opaque-predicate computation of r12 = 0x140003000 + ((rcx * (rcx + 1)) & 1):
+  // stays non-constant pure-SSA under `level=None` (must fall back!), folds to `0x140003000` under `Full`!
+  emit({0x49, 0xBC, 0x00, 0x30, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00});  // mov r12, 0x140003000
+  emit({0x48, 0x8D, 0x41, 0x01});                                      // lea rax, [rcx + 1]
+  emit({0x48, 0x0F, 0xAF, 0xC1});                                      // imul rax, rcx
+  emit({0x48, 0x83, 0xE0, 0x01});                                      // and rax, 1
+  emit({0x49, 0x01, 0xC4});                                            // add r12, rax
+  emit({0xFF, 0xE2});  // jmp rdx (open site; rcx stays genuinely symbolic!)
+  // Target 0x140001080: mov rax, r12; add rax, rcx; ret
+  off = 0x80;
+  emit({0x4C, 0x89, 0xE0});  // mov rax, r12
+  emit({0x48, 0x01, 0xC8});  // add rax, rcx
+  emit({0xC3});              // ret
+
+  const karyo::VA base = 0x140000000ULL;
+  const karyo::VA entry = 0x140001000ULL;
+  auto img = karyo::PEImage::from_raw_code(karyo::Arch::X86_64, base, entry, code, "skip_raw_clone.exe");
+  karyo::OverlayMap ov = img->base_overlay();
+  karyo::Disassembler disasm(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh(karyo::Arch::X86_64);
+  karyo::ConcolicExplorer ex(*img, disasm, sleigh);
+
+  auto run_case = [&](bool strip_resume_bundles, karyo::ConcolicOptLevel lvl = karyo::ConcolicOptLevel::Full,
+                      uint32_t refine_cap = 1) {
+    karyo::ConcolicOptions opts;
+    opts.entry_va = entry;
+    opts.num_args = 2;
+    opts.indirect.max_rounds = 0;
+    opts.indirect.recover_regs = true;
+    opts.indirect.recover_rsp_on_resume = true;
+    opts.indirect.max_refine_blocks = refine_cap;
+    opts.post_opt.level = lvl;
+    opts.post_opt.keep_site_bundles = !strip_resume_bundles;
+
+    auto r1 = ex.explore(ov, opts);
+    EXPECT_NE(r1.module, nullptr);
+    EXPECT_EQ(r1.jump_indirect_sites.size(), 2u);
+
+    karyo::ConcolicResumeOptions ro;
+    ro.resume_module = std::move(r1.module);
+    for (const auto& s : r1.jump_indirect_sites) {
+      ro.site_targets[s.site_id] = {entry + 0x80};
+    }
+    return ex.resume(ov, r1.session, ro);
+  };
+
+  // Case 1: `resume_module` retains bundles & already simplified `r12` -> skips `last_raw_lift_` clone!
+  auto r_fast = run_case(/*strip_resume_bundles=*/false);
+  ASSERT_NE(r_fast.module, nullptr);
+  EXPECT_NE(r_fast.walk_profile.budget_hit, "max_refine_blocks") << r_fast.module->to_ir_string();
+  EXPECT_NE(r_fast.module->to_ir_string().find("5368721410"), std::string::npos) << r_fast.module->to_ir_string();
+  EXPECT_NE(r_fast.module->to_ir_string().find("5368721409"), std::string::npos) << r_fast.module->to_ir_string();
+
+  // Case 2: `resume_module` stripped bundles -> must still fall back to `last_raw_lift_` (hitting cap=1).
+  auto r_fallback = run_case(/*strip_resume_bundles=*/true);
+  ASSERT_NE(r_fallback.module, nullptr);
+  EXPECT_EQ(r_fallback.walk_profile.budget_hit, "max_refine_blocks");
+
+  // Case 3: Unsimplified `resume_module` (`level = None`, where `r12 = 0x140003000 + ((rcx * (rcx + 1)) & 1)`)
+  //         is NOT provably irreducible -> must still fall back to `last_raw_lift_` cleanly!
+  auto r_unopt_cap = run_case(/*strip_resume_bundles=*/false, karyo::ConcolicOptLevel::None, /*refine_cap=*/1);
+  ASSERT_NE(r_unopt_cap.module, nullptr);
+  EXPECT_EQ(r_unopt_cap.walk_profile.budget_hit, "max_refine_blocks");
+
+  // Case 4: Dominating range constraints (`cmp rcx, 5; jb; ja; jmp rdx`) under `level = None` leave
+  //         bare `Argument` `%rcx` in `"karyo.regs"`; `resume()` MUST still fall back so
+  //         `correlated-propagation`/`gvn` folds `%rcx` -> `5`.
+  {
+    std::vector<uint8_t> code2(0x100, 0x90);
+    size_t o2 = 0;
+    auto e2 = [&](std::initializer_list<uint8_t> bs) {
+      for (uint8_t b : bs)
+        code2[o2++] = b;
+    };
+    e2({0x48, 0x83, 0xF9, 0x05});  // cmp rcx, 5
+    e2({0x72, 0x08});              // jb +8 (to ret)
+    e2({0x48, 0x83, 0xF9, 0x05});  // cmp rcx, 5
+    e2({0x77, 0x02});              // ja +2 (to ret)
+    e2({0xFF, 0xE2});              // jmp rdx (open site; rcx == 5 via range intersection)
+    e2({0x31, 0xC0, 0xC3});        // xor eax, eax; ret
+    o2 = 0x80;
+    e2({0x48, 0x89, 0xC8, 0xC3});  // mov rax, rcx; ret
+
+    auto img2 = karyo::PEImage::from_raw_code(karyo::Arch::X86_64, base, entry, code2, "range_arg_fold.exe");
+    karyo::OverlayMap ov2 = img2->base_overlay();
+    karyo::ConcolicExplorer ex2(*img2, disasm, sleigh);
+    karyo::ConcolicOptions opts2;
+    opts2.entry_va = entry;
+    opts2.num_args = 2;
+    opts2.indirect.max_rounds = 0;
+    opts2.indirect.recover_regs = true;
+    opts2.indirect.recover_rsp_on_resume = true;
+    opts2.post_opt.level = karyo::ConcolicOptLevel::None;
+    opts2.post_opt.keep_site_bundles = true;
+
+    auto s1 = ex2.explore(ov2, opts2);
+    ASSERT_NE(s1.module, nullptr);
+    ASSERT_EQ(s1.jump_indirect_sites.size(), 1u);
+    karyo::ConcolicResumeOptions ro2;
+    ro2.resume_module = std::move(s1.module);
+    ro2.site_targets[s1.jump_indirect_sites[0].site_id] = {entry + 0x80};
+    auto s2 = ex2.resume(ov2, s1.session, ro2);
+    ASSERT_NE(s2.module, nullptr);
+    EXPECT_NE(s2.module->to_ir_string().find("ret i64 5"), std::string::npos) << s2.module->to_ir_string();
+  }
+}

@@ -927,7 +927,7 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
                                 const std::unordered_map<std::string, uint64_t>& bname_to_sid,
                                 const std::unordered_set<uint64_t>* gpr_probe_sids,
                                 const std::unordered_map<uint64_t, std::vector<VA>>* planned_targets_by_sid,
-                                const FrozenSiteSnapshotMap* frozen_snapshots) {
+                                const FrozenSiteSnapshotMap* frozen_snapshots, SiteProbeStats* stats) {
   if (probe_sids.empty() || cfn.empty()) return;
 
   const llvm::DataLayout& cdl = cfn.getParent()->getDataLayout();
@@ -1045,6 +1045,44 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
     }
   };
 
+  // Strictly fail-closed check: returns `true` ONLY when `root` is provably an irreducible symbolic
+  // leaf (`Argument`, `Undef`/`Poison`, `@karyo.intrinsic.entry_reg`/`clobber_reg`, opaque external
+  // call) or a single-leaf bijection (`add`/`sub`/`xor` with a `ConstantInt`). Anything else
+  // (`xor %x, %x`, `LoadInst`, `PHINode`, `SelectInst`, LLVM intrinsics, etc.) returns `false` so
+  // `resume()` soundly falls back to `last_raw_lift_`.
+  auto is_provably_irreducible_sym = [](const llvm::Value* root) -> bool {
+    const llvm::Value* cur = root;
+    for (unsigned depth = 0; depth < 8 && cur != nullptr; ++depth) {
+      if (llvm::isa<llvm::Argument>(cur) || llvm::isa<llvm::UndefValue>(cur)) return true;
+      if (const auto* ci = llvm::dyn_cast<llvm::CallInst>(cur)) {
+        if (const llvm::Function* cf = ci->getCalledFunction()) {
+          const intrinsics::Kind k = intrinsics::classify(cf->getName());
+          if (k == intrinsics::Kind::EntryReg || k == intrinsics::Kind::ClobberReg) return true;
+          if (!cf->isIntrinsic() && cf->isDeclaration() && !cf->getName().starts_with(intrinsics::kKaryoPrefix)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
+        const auto opc = bo->getOpcode();
+        if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Xor) {
+          const bool c0 = llvm::isa<llvm::ConstantInt>(bo->getOperand(0));
+          const bool c1 = llvm::isa<llvm::ConstantInt>(bo->getOperand(1));
+          if (c0 != c1) {
+            cur = c0 ? bo->getOperand(1) : bo->getOperand(0);
+            continue;
+          }
+        }
+        return false;
+      }
+      return false;
+    }
+    return false;
+  };
+
+  std::unordered_map<uint64_t, uint32_t> rsp_bundle_instance_count;
+  std::unordered_map<uint64_t, uint32_t> regs_bundle_instance_count;
   std::optional<llvm::DominatorTree> cfn_dt;
   for (const llvm::BasicBlock& cbb : cfn) {
     for (const llvm::Instruction& I : cbb) {
@@ -1057,6 +1095,7 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
 
       const auto rsp_bundle = call->getOperandBundle(intrinsics::kBundleSiteRsp);
       if (rsp_bundle) {
+        ++rsp_bundle_instance_count[sid];
         ProbedVal& entry = probed_rsp[sid];
         if (entry.valid) {
           if (rsp_bundle->Inputs.size() != 1) {
@@ -1071,6 +1110,7 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
       const auto regs_bundle = call->getOperandBundle(intrinsics::kBundleSiteRegs);
       if (gpr_probe_sids && gpr_probe_sids->contains(sid)) {
         if (regs_bundle && (regs_bundle->Inputs.size() % 2) == 0) {
+          ++regs_bundle_instance_count[sid];
           std::unordered_set<uint32_t> seen_coffs_in_call;
           for (size_t idx = 0; idx + 1 < regs_bundle->Inputs.size(); idx += 2) {
             const auto* off_ci = llvm::dyn_cast<llvm::ConstantInt>(regs_bundle->Inputs[idx].get());
@@ -1082,7 +1122,11 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
               entry.val.reset();
               continue;
             }
-            record_probed(entry, eval_bundle_reg(regs_bundle->Inputs[idx + 1].get(), nullptr));
+            const auto res = eval_bundle_reg(regs_bundle->Inputs[idx + 1].get(), nullptr);
+            if (!res && stats && !is_provably_irreducible_sym(regs_bundle->Inputs[idx + 1].get())) {
+              stats->unrecovered_gpr_may_fold_in_raw.insert(sid);
+            }
+            record_probed(entry, res);
           }
         }
 
@@ -1135,6 +1179,27 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
             }
           }
         }
+      }
+    }
+  }
+
+  if (stats) {
+    for (const auto& [sid, total_insts] : site_instance_count) {
+      if (total_insts == 0) continue;
+      if (auto it = rsp_bundle_instance_count.find(sid);
+          it != rsp_bundle_instance_count.end() && it->second == total_insts) {
+        stats->sites_with_all_rsp_bundles.insert(sid);
+      }
+      if (auto it = regs_bundle_instance_count.find(sid);
+          it != regs_bundle_instance_count.end() && it->second == total_insts) {
+        stats->sites_with_all_regs_bundles.insert(sid);
+      }
+    }
+    for (const auto& [key, pv] : probed_regs) {
+      const uint64_t sid = key.first;
+      auto sit = site_instance_count.find(sid);
+      if (sit != site_instance_count.end() && pv.valid && pv.seen_count < sit->second) {
+        stats->unrecovered_gpr_may_fold_in_raw.insert(sid);
       }
     }
   }
@@ -1803,6 +1868,8 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
         if (!sn->term.open_site->state_snapshot.read_known_reg(sp_off, pb).has_value()) {
           walk.recover_site_rsp(sid, sp_it->second.first, sp_it->second.second);
         }
+      } else if (stats) {
+        stats->rsp_blocked_by_compat.insert(sid);
       }
     }
     if (auto rit = valid_site_regs.find(sid); rit != valid_site_regs.end()) {

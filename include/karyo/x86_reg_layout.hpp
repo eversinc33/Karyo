@@ -246,6 +246,8 @@ inline constexpr bool is_x86_flag_offset(uint64_t off) {
 
 /// Canonical SLEIGH register-space base & stride for AVX/SSE/AVX-512 vector & x87 FPU registers.
 struct X86SimdLayout {
+  static constexpr uint64_t kMmxBase = 0x1100;
+  static constexpr uint64_t kMmxStride = 0x10;
   static constexpr uint64_t kYmmBase = 0x1200;
   static constexpr uint64_t kYmmStride = 0x40;
   static constexpr uint32_t kMaxX86VecRegs = 8;

@@ -455,26 +455,40 @@ std::vector<uint8_t> LiftedModule::emit_coff_object(bool allow_preview) const {
             to_erase.push_back(si);
           }
         } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+          const uint64_t val_bytes = cloned->getDataLayout().getTypeStoreSize(rmw->getValOperand()->getType());
+          llvm::Align eff_align = rmw->getAlign();
+          if (val_bytes == 2 || val_bytes == 4 || val_bytes == 8) {
+            eff_align = std::max(eff_align, llvm::Align(val_bytes));
+          }
           if (rmw->getPointerAddressSpace() == kTargetAS) {
             llvm::IRBuilder<> B(rmw);
             llvm::Value* p = symbolizer.lower_target_ptr(B, rmw->getPointerOperand());
-            auto* new_rmw = B.CreateAtomicRMW(rmw->getOperation(), p, rmw->getValOperand(), rmw->getAlign(),
+            auto* new_rmw = B.CreateAtomicRMW(rmw->getOperation(), p, rmw->getValOperand(), eff_align,
                                               rmw->getOrdering(), rmw->getSyncScopeID());
             new_rmw->setVolatile(rmw->isVolatile());
             rmw->replaceAllUsesWith(new_rmw);
             to_erase.push_back(rmw);
+          } else if (eff_align > rmw->getAlign()) {
+            rmw->setAlignment(eff_align);
           }
         } else if (auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+          const uint64_t val_bytes = cloned->getDataLayout().getTypeStoreSize(cx->getNewValOperand()->getType());
+          llvm::Align eff_align = cx->getAlign();
+          if (val_bytes == 2 || val_bytes == 4 || val_bytes == 8) {
+            eff_align = std::max(eff_align, llvm::Align(val_bytes));
+          }
           if (cx->getPointerAddressSpace() == kTargetAS) {
             llvm::IRBuilder<> B(cx);
             llvm::Value* p = symbolizer.lower_target_ptr(B, cx->getPointerOperand());
             auto* new_cx =
-                B.CreateAtomicCmpXchg(p, cx->getCompareOperand(), cx->getNewValOperand(), cx->getAlign(),
+                B.CreateAtomicCmpXchg(p, cx->getCompareOperand(), cx->getNewValOperand(), eff_align,
                                       cx->getSuccessOrdering(), cx->getFailureOrdering(), cx->getSyncScopeID());
             new_cx->setVolatile(cx->isVolatile());
             new_cx->setWeak(cx->isWeak());
             cx->replaceAllUsesWith(new_cx);
             to_erase.push_back(cx);
+          } else if (eff_align > cx->getAlign()) {
+            cx->setAlignment(eff_align);
           }
         } else if (auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(&I)) {
           auto* mti = llvm::dyn_cast<llvm::MemTransferInst>(mi);

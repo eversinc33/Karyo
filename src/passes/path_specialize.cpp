@@ -1,3 +1,4 @@
+#include <karyo/alloca_analysis.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
 
@@ -71,6 +72,44 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
           cleanup_mpm, "function(mem2reg,simplifycfg,instcombine<max-iterations=8;no-verify-fixpoint>,adce)")) {
     llvm::consumeError(std::move(err));
   }
+
+  // Cap recursively suffixed local SSA/alloca/BB names (e.g. `.reg2mem`, `.reload`, `.spec.merge`)
+  // well below LLVM's 1024-byte ValueSymbolTable truncation limit so repeated specialization
+  // iterations never collide on IR text round-trips.
+  auto cap_local_names = [&](llvm::Function& F) {
+    constexpr size_t kMaxLocalNameLen = 96;
+    constexpr size_t kRootPrefixLen = 48;
+    std::string protected_alloca;
+    if (auto lfm = ir::get_local_frame_meta(F, &mod)) {
+      protected_alloca = lfm->alloca_name;
+    }
+    auto is_protected_bb = [&](llvm::StringRef nm) {
+      return std::any_of(opts.target_blocks.begin(), opts.target_blocks.end(),
+                         [&](const std::string& tb) { return nm == tb; });
+    };
+    auto is_protected_phi = [&](llvm::StringRef nm) {
+      return std::any_of(opts.state_phis.begin(), opts.state_phis.end(),
+                         [&](const std::string& sp) { return nm == sp; });
+    };
+    for (auto& BB : F) {
+      if (BB.getName().size() > kMaxLocalNameLen && !is_protected_bb(BB.getName())) {
+        llvm::StringRef root = BB.getName().split('.').first.take_front(kRootPrefixLen);
+        const std::string owned_root = root.empty() ? std::string("bb") : root.str();
+        BB.setName(owned_root);
+      }
+      for (auto& I : BB) {
+        if (I.getType()->isVoidTy() || I.getName().size() <= kMaxLocalNameLen) continue;
+        if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I);
+            ai && !protected_alloca.empty() && ai->getName() == protected_alloca) {
+          continue;
+        }
+        if (llvm::isa<llvm::PHINode>(&I) && is_protected_phi(I.getName())) continue;
+        llvm::StringRef root = I.getName().split('.').first.take_front(kRootPrefixLen);
+        const std::string owned_root = root.empty() ? std::string("v") : root.str();
+        I.setName(owned_root);
+      }
+    }
+  };
 
   auto ensure_names = [](llvm::Function& F) {
     uint32_t bb_idx = 0;
@@ -719,6 +758,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
       }
 
       if (opt_merge_pred && opt_sub_phi) {
+        cap_local_names(F);
         std::vector<llvm::PHINode*> to_demote;
         for (auto& bbb : F) {
           for (auto& p : bbb.phis()) {
@@ -811,6 +851,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
 
       if (plans.empty()) break;
 
+      cap_local_names(F);
       std::vector<llvm::PHINode*> all_phis;
       for (auto& BB : F) {
         for (auto& phi : BB.phis()) {
@@ -967,6 +1008,10 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
       LAM.clear();
       CGAM.clear();
       cleanup_mpm.run(mod, MAM);
+      cap_local_names(F);
+    }
+    if (fn_changed) {
+      cap_local_names(F);
     }
   }
 

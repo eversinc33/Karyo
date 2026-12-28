@@ -21327,3 +21327,136 @@ define i64 @f(i64 %x) {
     EXPECT_THROW((void)mod_like->emit_coff_object(false), std::runtime_error);
   }
 }
+
+TEST(Phase2PassesTest, PathSpecializeCapsLocalNamesForTextRoundTripAndAtomicCoffHasNoLibcall) {
+  // 1. Repeated `PathSpecialize` demotions/clones starting from long local SSA/BB names must cap
+  //    name lengths well below LLVM's 1024-byte cap so IR text round-trips cleanly without
+  //    `multiple definition of local value`, while preserving `!karyo.local_frame` alloca names.
+  {
+    const std::string long_pfx(110, 'a');
+    const std::string keep_alloca = "karyo_cstack_keep_" + std::string(90, 'k');
+    std::string ir =
+        "declare void @sink_ptr(ptr)\n"
+        "define i32 @cff_long_names(i32 %x) {\n"
+        "entry:\n"
+        "  %" +
+        keep_alloca +
+        " = alloca [64 x i8], align 16\n"
+        "  store i32 %x, ptr %" +
+        keep_alloca +
+        ", align 4\n"
+        "  call void @sink_ptr(ptr %" +
+        keep_alloca +
+        ")\n"
+        "  br label %disp_" +
+        long_pfx +
+        "\n"
+        "disp_" +
+        long_pfx +
+        ":\n"
+        "  %st_" +
+        long_pfx + " = phi i32 [ 1, %entry ], [ %next_" + long_pfx + ", %merge_" + long_pfx +
+        " ]\n"
+        "  %acc_" +
+        long_pfx + " = phi i32 [ %x, %entry ], [ %acc_m_" + long_pfx + ", %merge_" + long_pfx +
+        " ]\n"
+        "  switch i32 %st_" +
+        long_pfx +
+        ", label %exit [\n"
+        "    i32 1, label %case1\n"
+        "    i32 2, label %case2\n"
+        "    i32 3, label %case3\n"
+        "  ]\n"
+        "case1:\n"
+        "  %v1_" +
+        long_pfx + " = add i32 %acc_" + long_pfx +
+        ", 10\n"
+        "  br label %merge_" +
+        long_pfx +
+        "\n"
+        "case2:\n"
+        "  %v2_" +
+        long_pfx + " = add i32 %acc_" + long_pfx +
+        ", 20\n"
+        "  br label %merge_" +
+        long_pfx +
+        "\n"
+        "case3:\n"
+        "  %v3_" +
+        long_pfx + " = add i32 %acc_" + long_pfx +
+        ", 30\n"
+        "  br label %exit\n"
+        "merge_" +
+        long_pfx +
+        ":\n"
+        "  %next_" +
+        long_pfx +
+        " = phi i32 [ 2, %case1 ], [ 3, %case2 ]\n"
+        "  %acc_m_" +
+        long_pfx + " = phi i32 [ %v1_" + long_pfx + ", %case1 ], [ %v2_" + long_pfx +
+        ", %case2 ]\n"
+        "  br label %disp_" +
+        long_pfx +
+        "\n"
+        "exit:\n"
+        "  %res = phi i32 [ %acc_" +
+        long_pfx + ", %disp_" + long_pfx + " ], [ %v3_" + long_pfx +
+        ", %case3 ]\n"
+        "  ret i32 %res\n"
+        "}\n"
+        "!karyo.local_frame = !{!0}\n"
+        "!0 = !{i64 87960931205120, i64 87960931270656, i64 87960931270592, i64 87960931270656, !\"" +
+        keep_alloca + "\"}\n";
+
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::PathSpecializeOptions ps_opts;
+    ps_opts.max_iters = 64;
+    ps_opts.target_blocks = {"disp_" + long_pfx};
+    ps_opts.state_phis = {"st_" + long_pfx};
+    EXPECT_GT(karyo::passes::specialize_paths(lm->module(), karyo::Arch::X86_64, ps_opts), 0u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const llvm::Function* fn = lm->module().getFunction("cff_long_names");
+    ASSERT_NE(fn, nullptr);
+    for (const llvm::BasicBlock& bb : *fn) {
+      if (bb.getName() == "disp_" + long_pfx) continue;
+      EXPECT_LE(bb.getName().size(), 96u) << bb.getName().str();
+      for (const llvm::Instruction& I : bb) {
+        if (I.getName() == keep_alloca || I.getName() == "st_" + long_pfx) continue;
+        EXPECT_LE(I.getName().size(), 96u) << I.getName().str();
+      }
+    }
+    const std::string out_ir = lm->to_ir_string();
+    EXPECT_NE(out_ir.find("%" + keep_alloca + " = alloca"), std::string::npos) << out_ir;
+    auto reparsed = karyo::LiftedModule::from_ir(out_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(reparsed, nullptr) << out_ir;
+    ASSERT_TRUE(reparsed->verify(&err)) << err;
+  }
+
+  // 2. COFF codegen lowers align-1 `atomicrmw` and `cmpxchg` (both as(1) and as(0), x86-64 & x86-32)
+  //    to native x86 `lock` instructions without emitting unresolved `__atomic` libcalls.
+  for (karyo::Arch arch : {karyo::Arch::X86_64, karyo::Arch::X86}) {
+    const std::string pty = (arch == karyo::Arch::X86_64) ? "i64" : "i32";
+    const karyo::VA entry = (arch == karyo::Arch::X86_64) ? 0x140001000ULL : 0x00401000ULL;
+    const std::string ir = "define i32 @atomic_native(" + pty +
+                           " %addr, ptr %p0) {\n"
+                           "entry:\n"
+                           "  %p1 = inttoptr " +
+                           pty +
+                           " %addr to ptr addrspace(1)\n"
+                           "  %a = atomicrmw sub ptr addrspace(1) %p1, i32 1 seq_cst, align 1\n"
+                           "  %b = atomicrmw add ptr %p0, i32 2 seq_cst, align 1\n"
+                           "  %c = cmpxchg ptr addrspace(1) %p1, i32 %a, i32 %b seq_cst seq_cst, align 1\n"
+                           "  %cv = extractvalue { i32, i1 } %c, 0\n"
+                           "  %s = add i32 %cv, %b\n"
+                           "  ret i32 %s\n"
+                           "}\n";
+    auto lm = karyo::LiftedModule::from_ir(ir, arch, entry);
+    ASSERT_NE(lm, nullptr);
+    std::vector<uint8_t> coff = lm->emit_coff_object();
+    ASSERT_FALSE(coff.empty());
+    std::string coff_str(reinterpret_cast<const char*>(coff.data()), coff.size());
+    EXPECT_EQ(coff_str.find("__atomic"), std::string::npos);
+  }
+}
