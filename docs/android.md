@@ -79,9 +79,10 @@ IR 函数默认用前两个通用寄存器作形参：ARM/Thumb 为两个 `i32`�
 - `native=True` / `--native`：将提升后的 IR 交给 Karyo C++ 后端分析和简化。选中库的 `llvm_ir` 改为清理后的 IR，`native` 包含清理前后统计（`before`、`after`）、输入块（`input_blocks`）和调度器候选（`dispatcher_candidates`）。
 - `decompile=True` / `--decompile`：从最终的 `llvm_ir` 生成 `pseudocode`。Python 保留报告及这些字段。命令行的 `--decompile` 和 `--llvm` 互斥，分别只打印伪代码或 IR。省略两者则输出 JSON，可用 `--native` 查看统计。
 - `smt=True` / `--smt`：可选 `.[arm-smt]` 依赖（z3-solver），将已验证的 IR 编码为定宽位向量约束并枚举有界无环路径；报告中新增 `smt` 字段（`status`、`model`、`path`、`bits`）。`solve_projection(llvm_ir, constraints=..., timeout_ms=2000)` 支持 `x0 == 4`、`return == 12` 等约束；`find_input_for_return(llvm_ir, target)` 反向求 AAPCS 参数；`render_model(result)` 输出十六进制赋值。仅纯 SMT 约束求解，不执行样本或 IR；含环图、不支持指令、未知或超时结果报错。
+- `emulate_projection(llvm_ir, args=..., max_instructions=4096, stack_size=4096, stdin=())`：可选 `.[arm-emu]` 依赖（unicorn），对已验证的无环整数投影做离线定步数值验证。先由 `_karyo_native.emit_android_object` 离线发射已验证投影的 ELF `.text`，再在私有 4 KiB 映射中按 AAPCS 参数仿真，返回 `{'status': 'ok', 'return': ..., 'bits': ..., 'instructions': ...}`。只映射投影机器码和私有栈，拒绝未映射访问、外部调用、全局变量、含环图、超限指令和非法选项；默认不启用，不执行目标样本字节，不使用 JIT，也不修改 ABI 之外的机器状态。依赖 `.[arm-llvm]` 提供的 `llvmlite` 与匹配的 `_karyo_native` 发射绑定。
 - 全局 overlay：提升时从 ELF `PT_LOAD` 建立稀疏视图（含 `memsz` 范围内的 BSS 地址），并解析 `.rela`/`.rel`、`DT_RELA`/`DT_REL`/`DT_JMPREL` 重定位目标。不可写段的常量 load 折叠为常量；可写段在目标未被重定位且没有先前写入时读取 ELF 初始文件值（BSS 为 0），支持函数内 store 后 load 并按 SSA 合并。重定位目标、部分写入后读取、只读段写入、未映射地址、堆和运行时内存都拒绝；存在 packed RELR 时保守地把所有可写段视为重定位目标。该 overlay 是静态输入，不表示跨函数持久全局状态、动态重定位后的值或堆已被建模。
 
-只有 `native=True` / `--native` 要求从当前源码新构建的 `_karyo_native` 提供 `analyze_android_ir`，缺失或版本不匹配时报错；`smt=True` 要求 `.[arm-smt]` 的 `z3-solver`，缺失时报错。将构建目录下的 `python` 和源码目录 `python` 加入 `PYTHONPATH`。例如，构建目录为 `build` 时，Windows CMD 用 `set "PYTHONPATH=build\python;python"`，Linux 用 `export PYTHONPATH=build/python:python`。
+只有 `native=True` / `--native` 要求从当前源码新构建的 `_karyo_native` 提供 `analyze_android_ir`，缺失或版本不匹配时报错；`smt=True` 要求 `.[arm-smt]` 的 `z3-solver`，缺失时报错；`emulate_projection` 要求 `.[arm-emu]` 的 `unicorn` 与匹配的 `emit_android_object` 绑定，缺失时报错。将构建目录下的 `python` 和源码目录 `python` 加入 `PYTHONPATH`。例如，构建目录为 `build` 时，Windows CMD 用 `set "PYTHONPATH=build\python;python"`，Linux 用 `export PYTHONPATH=build/python:python`。
 
 ### 生成 ELF 目标文件
 

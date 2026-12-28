@@ -13,6 +13,8 @@ For the [tiny_vm fixture](../../examples/android/tiny_vm.S), use `analyze(path, 
 
 For a relocatable ELF object from a verified projection, use `from karyo_android import emit_android_object` and `emit_android_object(llvm_ir)`. It requires `_karyo_native.emit_android_object` and supports AArch64, ARM and Thumb triples; it does not link, repackage an APK or execute code.
 
+For optional offline constraint solving, use `solve_projection()` / `find_input_for_return()` with `.[arm-smt]`. For opt-in bounded numeric validation of the emitted projection machine code, use `emulate_projection()` with `.[arm-emu]`; it maps only offline-emitted `.text` plus a private stack and never executes target sample bytes or JIT.
+
 Karyo is a headless, standalone C++20/Python deobfuscation and devirtualization **framework** targeting **Windows PE32 / PE32+ (x86 / x86-64)** binaries. It uses a local transactional SQLite workspace (`target.karyo/`). Agents write concise Python scripts directly against `import karyo`.
 
 > **Important — Framework, Not an Out-of-the-Box (OOTB) Deobfuscator:**
