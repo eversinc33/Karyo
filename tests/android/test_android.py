@@ -192,6 +192,19 @@ def test_disassembly_member_needs_a_target(tmp_path):
         analyze(path, member=UNITY_LIB)
 
 
+def test_llvm_selection_before_optional_imports(tmp_path):
+    from karyo_android import analyze
+    path = tmp_path / 'test.so'
+    path.write_bytes(tiny_elf())
+    assert 'llvm_ir' not in analyze(path, va=0x2060)['libraries'][0]
+    with pytest.raises(ValueError, match='requires'):
+        analyze(path, lift=True)
+    with pytest.raises(ValueError, match='ARM'):
+        analyze(path, va=0x2060, lift=True)
+    result = cli(path, '--llvm')
+    assert result.returncode == 2 and 'requires' in result.stderr and not result.stdout
+
+
 def test_unsupported_abi_does_not_hide_dex(tmp_path):
     from karyo_android import analyze
     path = apk_fixture(tmp_path, [('lib/mips/other.so', b'ignored'), ('classes.dex', empty_dex())])

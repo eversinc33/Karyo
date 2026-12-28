@@ -5,7 +5,9 @@ description: Headless Windows PE (x86/x86-64) reverse engineering and deobfuscat
 
 # Karyo Agent Playbook
 
-For Android static inspection only, use `from karyo_android import analyze` and `analyze(path)` per [the Android guide](../../docs/android.md). Keep member paths and ABI labels, inspect `warnings`, and treat IL2CPP matches as header checks only. The rest of this playbook is specific to Windows PE and does not apply to APK, DEX or ELF.
+For Android static inspection only, use `from karyo_android import analyze` and `analyze(path)` per [the Android guide](../../docs/android.md). Keep member paths and ABI labels, inspect `warnings`, and treat IL2CPP matches as header checks only. Do not apply the Windows PE workflow below to APK, DEX or ELF.
+
+For optional ARM lifting, run `python -m pip install ".[arm-llvm]"`. Use `analyze(path, symbol="sum_two", lift=True)` and read `llvm_ir` from the selected library. Use `va` instead of `symbol` for a link-time address. For multi-library APKs, specify the exact `member`. CLI: `python -m karyo_android app.apk --member lib/arm64-v8a/libdemo.so --symbol sum_two --llvm > sum.ll` emits verified LLVM text instead of the default JSON. The two parameters are always the first two GPRs: R0/R1 (`i32`) for ARM/Thumb or X0/X1 (`i64`) for AArch64. Require complete, bounded, acyclic return paths. Treat IR as an integer return projection, not a recovered signature or replacement function. No execution or JIT.
 
 Karyo is a headless, standalone C++20/Python deobfuscation and devirtualization **framework** targeting **Windows PE32 / PE32+ (x86 / x86-64)** binaries. It uses a local transactional SQLite workspace (`target.karyo/`). Agents write concise Python scripts directly against `import karyo`.
 

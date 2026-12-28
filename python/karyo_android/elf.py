@@ -157,7 +157,7 @@ def _listing(data, loads, arch, decoder_mode, function, va, mode, count):
     return result
 
 
-def read_elf(data: bytes, *, symbol=None, va=None, mode=None, count=16) -> dict:
+def read_elf(data: bytes, *, symbol=None, va=None, mode=None, count=16, lift=False) -> dict:
     """Index a shared object and optionally decode one bounded linear sequence."""
     if not isinstance(data, bytes) or data[:4] != b'\x7fELF' or data[5:7] != b'\x01\x01':
         raise ValueError('expected little-endian ELF')
@@ -167,6 +167,8 @@ def read_elf(data: bytes, *, symbol=None, va=None, mode=None, count=16) -> dict:
         raise ValueError('select a nonempty symbol or a VA, not both')
     if va is not None and (type(va) is not int or va < 0):
         raise ValueError('expected a nonnegative integer VA')
+    if lift and symbol is None and va is None:
+        raise ValueError('LLVM lifting requires a symbol or VA')
     try:
         elf = ELFFile(BytesIO(data))
         target = _TARGETS.get(elf['e_machine'])
@@ -175,11 +177,18 @@ def read_elf(data: bytes, *, symbol=None, va=None, mode=None, count=16) -> dict:
         if elf['e_ehsize'] != elf.structs.Elf_Ehdr.sizeof() or elf['e_version'] != 'EV_CURRENT':
             raise ValueError('invalid ELF header')
         abi, bits, arch, decoder_mode = target
+        if lift and arch == cs.CS_ARCH_X86:
+            raise ValueError(f'LLVM lifting requires ARM, got {abi}')
         loads, dynamic = _segments(elf, len(data))
         needed = _needed(elf, data, loads, dynamic)
         imports, exports, function, has_dynsym = _symbols(elf, data, symbol)
         instructions = _listing(data, loads, arch, decoder_mode, function, va, mode, count)
-        return dict(abi=abi, bits=bits, segments=loads, needed=needed, imports=imports,
-                    exports=exports, has_dynsym=has_dynsym, instructions=instructions)
     except (ELFError, cs.CsError, KeyError, IndexError, OverflowError) as exc:
         raise ValueError(f'invalid ELF: {exc}') from exc
+
+    lib = dict(abi=abi, bits=bits, segments=loads, needed=needed, imports=imports,
+               exports=exports, has_dynsym=has_dynsym, instructions=instructions)
+    if lift:
+        from .arm_lift import lift_arm
+        lib['llvm_ir'] = lift_arm(data, abi, instructions)
+    return lib

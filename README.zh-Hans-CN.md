@@ -17,7 +17,9 @@
 
 ### Android 静态分析（本分支）
 
-Windows 运行 `karyo-android.cmd app.apk`。支持 APK、多 DEX、四种 ABI 的 ELF 共享库、指定函数反汇编及 IL2CPP 元数据文件关联。[安装、使用及限制](docs/android.md)。此入口不需要 `_karyo_native`，也不调用 Windows LLVM 后端。
+Windows 运行 `karyo-android.cmd app.apk`，默认输出 JSON。支持 APK、多 DEX、四种 ABI 的 ELF 共享库、指定函数反汇编及 IL2CPP 元数据文件关联。[安装、使用及限制](docs/android.md)。
+
+如需 ARM LLVM IR，先运行 `python -m pip install ".[arm-llvm]"`，再运行 `python -m karyo_android libdemo.so --symbol sum_two --llvm > sum.ll`。分析 APK 时将 `libdemo.so` 换成 `app.apk --member lib/arm64-v8a/libdemo.so`。验证后的 IR 固定接收两个形参（`i32` R0/R1 或 `i64` X0/X1），不推断 C 签名。只分析有限指令范围内无环路径的整数返回值，不执行目标代码，不使用 JIT 或 Windows PE 后端。
 
 ### 特性与架构
 

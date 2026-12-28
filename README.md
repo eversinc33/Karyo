@@ -17,7 +17,9 @@
 
 ### Optional Android static reader (this branch)
 
-Use [karyo_android](docs/android.md) for read-only APK, DEX and Android ELF indexing, bounded disassembly and IL2CPP metadata header checks. Install with `python -m pip install ".[android]"`, then run `python -m karyo_android app.apk`. It is independent of the Windows native extension, not an Android LLVM backend.
+Use [karyo_android](docs/android.md) for read-only APK, DEX and Android ELF indexing, bounded disassembly and IL2CPP metadata header checks. Install with `python -m pip install ".[android]"`, then run `python -m karyo_android app.apk` for the default JSON report.
+
+For ARM LLVM output, install `python -m pip install ".[arm-llvm]"` and run `python -m karyo_android libdemo.so --symbol sum_two --llvm > sum.ll`. For an APK, replace `libdemo.so` with `app.apk --member lib/arm64-v8a/libdemo.so`. The verified IR models only the integer return value over bounded, acyclic paths. Its two inputs are fixed (R0/R1 as `i32` or X0/X1 as `i64`), not an inferred C signature. This reader never executes or JIT-compiles code and is separate from the Windows PE backend.
 
 ### Features & Architecture
 
