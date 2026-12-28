@@ -153,6 +153,15 @@ void populate_iat_effect_base(const IATImportBinding& binding, Arch arch, CallEf
       }
     }
   }
+  if (auto typed = lookup_win32_api_typed_abi(arch, binding.name)) {
+    if (out_eff.param_kinds.empty()) {
+      out_eff.param_kinds = typed->param_kinds;
+      out_eff.arity = static_cast<int>(typed->param_kinds.size());
+    }
+    if (!out_eff.ret_kind.has_value()) {
+      out_eff.ret_kind = typed->ret_kind;
+    }
+  }
 }
 
 // ============================================================================
@@ -260,6 +269,15 @@ void apply_default_win32_abi_to_explicit_effect(Arch arch, CallEffect& eff) {
   const bool arity_unspecified = (eff.arity < 0 && eff.param_kinds.empty());
   std::optional<std::string> parsed_iat = parse_karyo_iat_symbol(eff.symbol_name, Arch::X86_64);
   const std::string_view api_name = parsed_iat ? std::string_view(*parsed_iat) : std::string_view(eff.symbol_name);
+  if (auto typed = lookup_win32_api_typed_abi(arch, api_name)) {
+    if (eff.param_kinds.empty() && (eff.arity < 0 || eff.arity == static_cast<int>(typed->param_kinds.size()))) {
+      eff.param_kinds = typed->param_kinds;
+      eff.arity = static_cast<int>(typed->param_kinds.size());
+    }
+    if (!eff.ret_kind.has_value()) {
+      eff.ret_kind = typed->ret_kind;
+    }
+  }
   if (auto sig = lookup_win32_api(api_name)) {
     if (arity_unspecified && sig->is_noreturn) {
       eff.is_noreturn = true;

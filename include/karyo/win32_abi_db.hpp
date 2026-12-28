@@ -1,5 +1,6 @@
 #pragma once
 
+#include <karyo/abi_spec.hpp>
 #include <karyo/types.hpp>
 
 #include <cstddef>
@@ -7,8 +8,14 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace karyo {
+
+struct Win32ApiTypedAbi {
+  std::vector<AbiValKind> param_kinds;
+  AbiValKind ret_kind = AbiValKind::Gpr;
+};
 
 struct Win32ApiSig {
   static constexpr uint8_t kUnknownArity = 0xFF;
@@ -36,11 +43,22 @@ struct Win32ApiSig {
 /// read-only table (tolerates optional `__imp_`, leading `_`/`@`, and `@N` decoration).
 std::optional<Win32ApiSig> lookup_win32_api(std::string_view raw_name);
 
+/// Returns typed parameter and return ABI kinds for Win32/CRT APIs with non-GPR register
+/// signatures (e.g., x64 CRT math functions taking/returning `f32`/`f64` in `XMM0..3`).
+/// Returns `std::nullopt` on `Arch::X86` for `cdecl` math functions (which use stack/x87)
+/// or when all arguments and returns use standard GPR slots.
+std::optional<Win32ApiTypedAbi> lookup_win32_api_typed_abi(Arch arch, std::string_view raw_name);
+
 /// Returns exact known byte write extent for pointer argument `arg_idx` of a Win32/WDK/NTDLL API:
 /// - `0`: argument is a scalar/handle or strictly read-only input buffer (never written by callee).
 /// - `N > 0`: fixed-size output scalar/struct pointer of `N` bytes (e.g., `LPDWORD` = 4, `OVERLAPPED` = 32/20).
 /// - `std::nullopt`: variable-size output buffer or unknown API (fail closed to caller policy).
 std::optional<uint64_t> win32_api_arg_write_bytes(Arch arch, std::string_view raw_name, uint32_t arg_idx);
+
+/// For variable-size output buffer arguments whose byte capacity is passed in another parameter
+/// (e.g., `ReadFile(h, lpBuffer, nNumberOfBytesToRead, ...)` -> arg 1 gets length from arg 2),
+/// returns the 0-based index of that byte-length argument, or `std::nullopt` if none applies.
+std::optional<uint32_t> win32_api_arg_write_len_arg(std::string_view raw_name, uint32_t ptr_arg_idx);
 
 /// Returns standard 32-bit Win32 callee stack-cleanup byte count for known `__stdcall`/`__fastcall`
 /// decorations or Windows API names, or 0 for `cdecl` / unknown exports.

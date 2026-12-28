@@ -71,6 +71,7 @@ class Function:
         extra_edges: Optional[Dict[int, List[int]]] = None,
         max_blocks: int = 4096,
         abi: Optional[FuncAbi] = None,
+        stack_param: bool = False,
     ) -> LiftedIR:
         ov_handle = overlay._handle if overlay is not None else None
         mod_handle = self._project._handle.lift_function(
@@ -84,6 +85,7 @@ class Function:
             extra_edges,
             max_blocks,
             abi,
+            stack_param,
         )
         return LiftedIR(mod_handle, project=self._project, va=self.va)
 

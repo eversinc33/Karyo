@@ -298,8 +298,11 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
   constexpr int kMaxTailDepth = 4;
   std::vector<std::pair<VA, int>> work;
   std::unordered_set<VA> visited_entries;
+  std::unordered_map<VA, uint8_t> tail_entry_def;
+  uint8_t read_before_write_mask = 0;
   work.emplace_back(entry_va, 0);
   visited_entries.insert(entry_va);
+  tail_entry_def[entry_va] = 0;
 
   for (size_t wi = 0; wi < work.size(); ++wi) {
     auto [cur_entry, depth] = work[wi];
@@ -354,6 +357,118 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
       }
     }
 
+    // Track volatile non-parameter GPRs read before being defined on entry-reachable paths
+    // (including across followed tail-jump thunks, implicit register reads, and width/CMOV guards).
+    auto non_abi_bit = [&](std::string_view canon) -> uint8_t {
+      if (arch == Arch::X86_64) {
+        if (canon == "RAX") return 1u << 0;
+        if (canon == "R10") return 1u << 1;
+        if (canon == "R11") return 1u << 2;
+      } else {
+        if (canon == "EAX") return 1u << 0;
+      }
+      return 0;
+    };
+    auto is_full_non_abi_reg = [&](const std::string& raw_reg) -> uint8_t {
+      const std::string u = to_upper(raw_reg);
+      if (arch == Arch::X86_64) {
+        if (u == "RAX" || u == "EAX") return 1u << 0;
+        if (u == "R10" || u == "R10D") return 1u << 1;
+        if (u == "R11" || u == "R11D") return 1u << 2;
+      } else {
+        if (u == "EAX") return 1u << 0;
+      }
+      return 0;
+    };
+    const uint8_t all_non_abi_mask = (arch == Arch::X86_64) ? 0x07u : 0x01u;
+    auto step_non_abi_writes = [&](const InstructionInfo& ins, const std::string& mn, uint8_t& cur_def) -> bool {
+      if (ins.is_call || mn == "SYSCALL" || mn == "SYSENTER" || mn == "INT") {
+        cur_def = all_non_abi_mask;
+        return true;
+      }
+      if (mn.rfind("CMOV", 0) == 0) {
+        return false;  // Conditional write does not unconditionally define the register.
+      }
+      for (const auto& op : ins.operands) {
+        if (op.type == "reg" && (op.access == "write" || op.access == "readwrite") && op.size_bits >= 32) {
+          cur_def |= is_full_non_abi_reg(op.reg);
+        }
+      }
+      for (const std::string& imp_reg : disasm.implicit_written_regs(ins.raw_bytes.data(), ins.raw_bytes.size())) {
+        cur_def |= is_full_non_abi_reg(imp_reg);
+      }
+      return false;
+    };
+
+    std::unordered_map<VA, uint8_t> entry_def;
+    std::unordered_map<VA, uint8_t> exit_def;
+    std::deque<VA> def_q;
+    const uint8_t init_def = tail_entry_def.contains(cur_entry) ? tail_entry_def[cur_entry] : 0;
+    entry_def[cur_entry] = init_def;
+    def_q.push_back(cur_entry);
+    while (!def_q.empty()) {
+      VA bva = def_q.front();
+      def_q.pop_front();
+      auto bit = cfg.blocks.find(bva);
+      if (bit == cfg.blocks.end()) continue;
+      uint8_t cur_def = entry_def[bva];
+      for (const auto& ins : bit->second.instructions) {
+        std::string mn = to_upper(ins.mnemonic);
+        if (step_non_abi_writes(ins, mn, cur_def)) break;
+      }
+      exit_def[bva] = cur_def;
+      for (VA succ : bit->second.successors) {
+        auto sit = entry_def.find(succ);
+        if (sit == entry_def.end()) {
+          entry_def[succ] = cur_def;
+          def_q.push_back(succ);
+        } else {
+          const uint8_t joined = static_cast<uint8_t>(sit->second & cur_def);
+          if (joined != sit->second) {
+            sit->second = joined;
+            def_q.push_back(succ);
+          }
+        }
+      }
+    }
+    for (const auto& [bva, def_in] : entry_def) {
+      auto bit = cfg.blocks.find(bva);
+      if (bit == cfg.blocks.end()) continue;
+      uint8_t cur_def = def_in;
+      for (const auto& ins : bit->second.instructions) {
+        std::string mn = to_upper(ins.mnemonic);
+        if (ins.is_ret || mn == "RET" || mn == "RETN" || mn == "RETF" || mn == "RETFD" || mn == "RETFQ") {
+          break;
+        }
+        const bool self_zero = (mn == "XOR" || mn == "SUB" || mn == "PXOR" || mn == "XORPS" || mn == "XORPD") &&
+                               ins.operands.size() == 2 && ins.operands[0].type == "reg" &&
+                               ins.operands[1].type == "reg" &&
+                               to_upper(ins.operands[0].reg) == to_upper(ins.operands[1].reg);
+        if (!self_zero) {
+          for (const auto& op : ins.operands) {
+            if (op.type == "reg" && (op.access == "read" || op.access == "readwrite")) {
+              const uint8_t b = non_abi_bit(canonical_gpr(op.reg, arch));
+              if (b && !(cur_def & b)) read_before_write_mask |= b;
+            } else if (op.type == "mem") {
+              if (!op.base_reg.empty()) {
+                const uint8_t b = non_abi_bit(canonical_gpr(op.base_reg, arch));
+                if (b && !(cur_def & b)) read_before_write_mask |= b;
+              }
+              if (!op.index_reg.empty()) {
+                const uint8_t b = non_abi_bit(canonical_gpr(op.index_reg, arch));
+                if (b && !(cur_def & b)) read_before_write_mask |= b;
+              }
+            }
+          }
+          for (const std::string& imp_r : disasm.implicit_read_regs(ins.raw_bytes.data(), ins.raw_bytes.size())) {
+            const uint8_t b = non_abi_bit(canonical_gpr(imp_r, arch));
+            if (b && !(cur_def & b)) read_before_write_mask |= b;
+          }
+        }
+        if (step_non_abi_writes(ins, mn, cur_def)) break;
+      }
+    }
+
     for (const auto& [bva, bb] : cfg.blocks) {
       bool resolved_tail_jmp = false;
       if (!bb.instructions.empty() && bb.successors.empty() && !bb.is_return_block && depth < kMaxTailDepth) {
@@ -364,7 +479,9 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
           if (!cfg.blocks.contains(*tail_tgt)) {
             if (sp_clean) {
               resolved_tail_jmp = true;
+              const uint8_t out_def = exit_def.contains(bva) ? exit_def[bva] : 0;
               if (visited_entries.insert(*tail_tgt).second) {
+                tail_entry_def[*tail_tgt] = out_def;
                 work.emplace_back(*tail_tgt, depth + 1);
               }
             } else {
@@ -600,6 +717,14 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
         step_sp_delta(disasm, ins, arch, inst_sp);
       }
     }
+  }
+
+  if (arch == Arch::X86_64) {
+    if (read_before_write_mask & (1u << 0)) sum.non_abi_input_regs.emplace_back("RAX");
+    if (read_before_write_mask & (1u << 1)) sum.non_abi_input_regs.emplace_back("R10");
+    if (read_before_write_mask & (1u << 2)) sum.non_abi_input_regs.emplace_back("R11");
+  } else {
+    if (read_before_write_mask & (1u << 0)) sum.non_abi_input_regs.emplace_back("EAX");
   }
 
   const bool incomplete = any_truncated || has_unresolved_ind || has_unfollowed_exit;

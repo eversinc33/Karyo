@@ -276,6 +276,21 @@ ValueId ValueGraph::simplified(uint32_t opcode, ValueId a, ValueId b, unsigned o
   const bool same_w = (a_bits == out_bits) && (b == 0 || b_bits == out_bits);
   const uint64_t all_ones = (out_bits <= 64) ? mask_bits(~uint64_t{0}, out_bits) : 0;
 
+  if (same_w && out_bits > 64 && out_bits <= 128) {
+    switch (opc) {
+      case ghidra::CPUI_INT_XOR:
+      case ghidra::CPUI_INT_SUB:
+        if (a == b) return wide_constant({0, 0}, out_bits);
+        break;
+      case ghidra::CPUI_INT_AND:
+      case ghidra::CPUI_INT_OR:
+        if (a == b) return a;
+        break;
+      default:
+        break;
+    }
+  }
+
   if (same_w && out_bits <= 64) {
     switch (opc) {
       case ghidra::CPUI_INT_ADD: {

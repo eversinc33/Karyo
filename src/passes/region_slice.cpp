@@ -883,6 +883,25 @@ RegionSliceResult extract_block_region(const llvm::Function& src_fn, Arch arch, 
     auto* nmd = tmp_mod->getOrInsertNamedMetadata(intrinsics::kMdTraceSlice);
     nmd->addOperand(llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "single_trace")}));
   }
+  if (const auto* src_reloc = src_mod->getNamedMetadata(intrinsics::kMdRelocVas)) {
+    auto* i64_ty = llvm::Type::getInt64Ty(ctx);
+    llvm::SmallVector<llvm::Metadata*, 16> ops;
+    for (unsigned i = 0; i < src_reloc->getNumOperands(); ++i) {
+      if (const auto* md = src_reloc->getOperand(i)) {
+        for (unsigned j = 0; j < md->getNumOperands(); ++j) {
+          if (const auto* cm = llvm::dyn_cast<llvm::ConstantAsMetadata>(md->getOperand(j))) {
+            if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cm->getValue())) {
+              ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, ci->getZExtValue())));
+            }
+          }
+        }
+      }
+    }
+    if (!ops.empty()) {
+      auto* nmd = tmp_mod->getOrInsertNamedMetadata(intrinsics::kMdRelocVas);
+      nmd->addOperand(llvm::MDNode::get(ctx, ops));
+    }
+  }
   copy_matching_extern_syms(*src_mod, *tmp_mod);
 
   std::string verify_err;

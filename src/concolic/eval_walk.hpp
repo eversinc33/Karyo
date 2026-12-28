@@ -229,24 +229,25 @@ class EvalWalkEnv {
                                                 uint32_t size) const;
 
   const CachedBlock& get_or_lift_block(VA start_va);
-
   bool is_security_check_cookie(VA target) const;
   bool is_auto_inline_leaf(VA target);
   void populate_iat_call_effect(const IATImportBinding& binding, CallEffect& out_eff,
                                 bool record_diagnostic = false) const;
   void record_unknown_iat_if_needed(const IATImportBinding& binding) const;
   const std::vector<UnknownApiDiagnostic>& unknown_apis() const { return unknown_apis_; }
-
+  const std::unordered_set<VA>& observed_reloc_vas() const { return observed_reloc_vas_; }
+  void record_reloc_va(VA va) const {
+    if (image_hi_ > image_lo_ && va >= image_lo_ && va < image_hi_) observed_reloc_vas_.insert(va);
+  }
   WalkTargetKind classify_transfer(const EvalState& state, const WalkPathMeta& meta, bool has_target, VA target,
                                    bool is_call_or_jmp_out, CallEffect& out_eff, VA site_pc = 0,
                                    bool record_auto_bound = true, bool bypass_defer = false,
-                                   std::optional<bool> record_unknown_api = std::nullopt, bool is_fallthrough = false);
-
+                                   std::optional<bool> record_unknown_api = std::nullopt, bool is_fallthrough = false,
+                                   std::vector<std::string>* out_non_abi_inputs = nullptr);
   VA eval_vpc(const EvalState& state, const WalkPathMeta& meta) const;
   uint64_t track_rsp_for(VA next_addr, const EvalState& state) const;
   ConcolicNodeKey make_node_key(const EvalState& state, const WalkPathMeta& meta, VA next_addr, VA cur_vpc,
                                 uint64_t rsp_key, uint32_t split_id, VA from_addr = 0) const;
-
   int infer_stack_arity(const EvalState& state, VA sp_at_call, int min_arity,
                         std::optional<int> max_stack_args = std::nullopt, bool allow_opaque_slots = false) const;
   std::optional<int> x64_max_stack_args_for(VA target) const;
@@ -273,8 +274,8 @@ class EvalWalkEnv {
  private:
   void init_arenas();
   void init_iat_and_bounds();
-  void apply_func_summary(VA target, CallEffect& eff);
-
+  void apply_func_summary(VA target, CallEffect& eff, bool record_diagnostic = false,
+                          std::vector<std::string>* out_non_abi_inputs = nullptr);
   const PEImage& image_;
   Disassembler& disasm_;
   SleighEngine* sleigh_ = nullptr;
@@ -285,23 +286,21 @@ class EvalWalkEnv {
   uint32_t ptr_bytes_ = 8;
   uint32_t ptr_bits_ = 64;
   EvalRegLayout layout_;
-
   std::unordered_map<VA, IATImportBinding> synth_imports_;
   std::unordered_map<VA, IATImportBinding> iat_imports_;
   VA image_lo_ = 0;
   VA image_hi_ = 0;
   std::vector<std::pair<VA, VA>> exec_ranges_;
-
   std::vector<MemoryArenaSpec> arenas_;
   int stack_alloca_idx_ = -1;
   VA stack_arena_end_ = 0;
-
   BlockCacheMap* block_cache_ = nullptr;
   std::unordered_map<VA, FunctionSummary> summary_cache_;
   std::unordered_map<VA, bool> leaf_inline_cache_;
   std::unordered_map<std::string, VA> auto_bound_syms_;
   mutable std::vector<UnknownApiDiagnostic> unknown_apis_;
   mutable std::unordered_set<VA> unknown_api_vas_;
+  mutable std::unordered_set<VA> observed_reloc_vas_;
 };
 
 inline constexpr uint32_t kMaxWayPhiArms = 64;
@@ -471,6 +470,7 @@ struct WalkCall {
   bool escaped_stack_arg = false;
   bool clobber_writable_image = false;
   bool clobber_constant_memory = false;
+  std::vector<std::string> non_abi_input_regs;
   std::vector<std::pair<VA, uint64_t>> clobber_ranges;  // (lo, hi) exclusive
 };
 
@@ -1003,7 +1003,8 @@ class EvalWalk {
                                            WalkPathMeta& meta, WalkCall& wcall);
   void apply_external_call(uint32_t node_id, const CallEffect& eff, VA target_va, VA site_pc, VA call_next_va,
                            bool is_call, EvalState& st, WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
-                           const ValueFacts::Constraints& constraints);
+                           const ValueFacts::Constraints& constraints,
+                           std::vector<std::string> non_abi_input_regs = {});
   void apply_indirect_call(uint32_t node_id, ValueId target_val, int arity, VA site_pc, VA call_next_va,
                            bool is_tail_sentinel, const CallEffect* eff_override, bool is_call,
                            const std::optional<WalkRetMeta>& ret_meta, EvalState& st, WalkPathMeta& meta,

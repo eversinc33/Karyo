@@ -24,6 +24,9 @@ class Disassembler {
   /// Returns lowercase register names implicitly written (or readwrite) by `raw_bytes`.
   std::vector<std::string> implicit_written_regs(const uint8_t* raw_bytes, size_t len) const;
 
+  /// Returns lowercase register names implicitly read (or readwrite) by `raw_bytes`.
+  std::vector<std::string> implicit_read_regs(const uint8_t* raw_bytes, size_t len) const;
+
   /// Builds an intraprocedural CFG starting at `entry_va`.
   /// `extra_edges` allows feeding resolved indirect branch targets back into CFG recovery.
   CFG build_cfg(const OverlayMap& mem, VA entry_va, const std::unordered_map<VA, std::vector<VA>>& extra_edges = {},

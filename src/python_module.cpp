@@ -2880,12 +2880,13 @@ NB_MODULE(_karyo_native, m) {
           [](karyo::Project& p, karyo::VA va, const karyo::OverlayMap* ov, bool elim_dead_flags, bool promote_regs,
              bool fold_overlay, bool raw_state_abi, std::string opt_pipe,
              std::optional<std::unordered_map<karyo::VA, std::vector<karyo::VA>>> extra_edges, size_t max_blocks,
-             nb::object abi_obj) {
+             nb::object abi_obj, bool stack_param) {
             karyo::LiftOptions opts;
             opts.eliminate_dead_flags = elim_dead_flags;
             opts.promote_registers = promote_regs;
             opts.fold_overlay_constants = fold_overlay;
             opts.raw_state_abi = raw_state_abi;
+            opts.raw_state_stack_param = stack_param;
             opts.opt_pipeline = std::move(opt_pipe);
             if (!abi_obj.is_none()) {
               opts.abi = parse_func_abi_py(abi_obj);
@@ -2897,7 +2898,7 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("va"), nb::arg("overlay").none() = nullptr, nb::arg("eliminate_dead_flags") = true,
           nb::arg("promote_registers") = true, nb::arg("fold_overlay") = true, nb::arg("raw_state_abi") = false,
           nb::arg("opt_pipeline") = karyo::LiftOptions{}.opt_pipeline, nb::arg("extra_edges") = std::nullopt,
-          nb::arg("max_blocks") = 4096, nb::arg("abi") = nb::none())
+          nb::arg("max_blocks") = 4096, nb::arg("abi") = nb::none(), nb::arg("stack_param") = false)
       .def(
           "resolve_indirect_jumps",
           [](karyo::Project& p, karyo::VA va, const karyo::OverlayMap* ov, std::string opt_pipe, uint32_t max_iters,

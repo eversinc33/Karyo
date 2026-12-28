@@ -620,17 +620,24 @@ void LiftedModule::link(const LiftedModule& other, bool internalize, bool always
   materialize_local_frame_metadata(*mod_);
   materialize_local_frame_metadata(*src_mod);
 
-  // Preserve preview-stubbed and trace-slice taint whenever either source or destination carries them.
+  // Preserve preview-stubbed, trace-slice, and relocatable image-VA metadata across linking.
   const bool merged_preview_stubbed = (mod_->getNamedMetadata(intrinsics::kMdPreviewStubbed) != nullptr) ||
                                       (src_mod->getNamedMetadata(intrinsics::kMdPreviewStubbed) != nullptr);
   const bool merged_trace_slice = (mod_->getNamedMetadata(intrinsics::kMdTraceSlice) != nullptr) ||
                                   (src_mod->getNamedMetadata(intrinsics::kMdTraceSlice) != nullptr);
+  std::vector<VA> merged_reloc_vas = reloc_vas();
+  {
+    auto other_relocs = other.reloc_vas();
+    merged_reloc_vas.insert(merged_reloc_vas.end(), other_relocs.begin(), other_relocs.end());
+  }
 
   // Clear named metadata that will be re-emitted deduplicated after linking.
   if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdExternSyms)) mod_->eraseNamedMetadata(nmd);
   if (auto* nmd = src_mod->getNamedMetadata(intrinsics::kMdExternSyms)) src_mod->eraseNamedMetadata(nmd);
   if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdImageBounds)) mod_->eraseNamedMetadata(nmd);
   if (auto* nmd = src_mod->getNamedMetadata(intrinsics::kMdImageBounds)) src_mod->eraseNamedMetadata(nmd);
+  if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdRelocVas)) mod_->eraseNamedMetadata(nmd);
+  if (auto* nmd = src_mod->getNamedMetadata(intrinsics::kMdRelocVas)) src_mod->eraseNamedMetadata(nmd);
   if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdPreviewStubbed)) mod_->eraseNamedMetadata(nmd);
   if (auto* nmd = src_mod->getNamedMetadata(intrinsics::kMdPreviewStubbed)) src_mod->eraseNamedMetadata(nmd);
   if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdTraceSlice)) mod_->eraseNamedMetadata(nmd);
@@ -733,6 +740,9 @@ void LiftedModule::link(const LiftedModule& other, bool internalize, bool always
     image_base_ = 0;
     image_end_ = 0;
   }
+  if (!merged_reloc_vas.empty()) {
+    add_reloc_vas(merged_reloc_vas);
+  }
 
   std::string verify_err;
   if (!verify(&verify_err)) {
@@ -798,7 +808,50 @@ std::unique_ptr<LiftedModule> LiftedModule::from_ir_like(const LiftedModule& ori
     auto* nmd = mod->mod_->getOrInsertNamedMetadata(intrinsics::kMdTraceSlice);
     nmd->addOperand(llvm::MDNode::get(*mod->ctx_, {llvm::MDString::get(*mod->ctx_, "single_trace")}));
   }
+  if (auto rvas = orig.reloc_vas(); !rvas.empty()) {
+    mod->add_reloc_vas(rvas);
+  }
   return mod;
+}
+
+void LiftedModule::add_reloc_vas(const std::vector<VA>& vas) {
+  if (!mod_ || vas.empty()) return;
+  std::vector<VA> merged = reloc_vas();
+  merged.insert(merged.end(), vas.begin(), vas.end());
+  std::sort(merged.begin(), merged.end());
+  merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
+  if (auto* old = mod_->getNamedMetadata(intrinsics::kMdRelocVas)) {
+    mod_->eraseNamedMetadata(old);
+  }
+  auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
+  llvm::SmallVector<llvm::Metadata*, 16> ops;
+  ops.reserve(merged.size());
+  for (VA va : merged) {
+    ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, va)));
+  }
+  auto* nmd = mod_->getOrInsertNamedMetadata(intrinsics::kMdRelocVas);
+  nmd->addOperand(llvm::MDNode::get(*ctx_, ops));
+}
+
+std::vector<VA> LiftedModule::reloc_vas() const {
+  std::vector<VA> out;
+  if (!mod_) return out;
+  const auto* nmd = mod_->getNamedMetadata(intrinsics::kMdRelocVas);
+  if (!nmd) return out;
+  for (unsigned i = 0; i < nmd->getNumOperands(); ++i) {
+    const llvm::MDNode* md = nmd->getOperand(i);
+    if (!md) continue;
+    for (unsigned j = 0; j < md->getNumOperands(); ++j) {
+      if (const auto* cm = llvm::dyn_cast<llvm::ConstantAsMetadata>(md->getOperand(j))) {
+        if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cm->getValue())) {
+          out.push_back(ci->getZExtValue());
+        }
+      }
+    }
+  }
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
 }
 
 bool LiftedModule::is_trace_slice() const {

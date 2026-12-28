@@ -46,6 +46,13 @@ void validate_raw_state_abi_match(const LiftedModule& mod, VA va, bool use_raw_s
         << " but use_raw_state_shim=" << (use_raw_state_shim ? "true" : "false");
     throw std::invalid_argument(oss.str());
   }
+  if (use_raw_state_shim && fn->arg_size() != 1) {
+    std::ostringstream oss;
+    oss << caller_name << ": raw_state_abi function '" << fn->getName().str() << "' at VA 0x" << std::hex << va
+        << " takes " << std::dec << fn->arg_size()
+        << " argument(s) (stack_param=True), which is incompatible with the 1-arg PEPatcher raw_state_shim";
+    throw std::invalid_argument(oss.str());
+  }
 }
 
 std::string format_sub_name(VA va) {
@@ -279,6 +286,9 @@ std::unique_ptr<LiftedModule> Project::lift_function(VA va, const OverlayMap* ov
     full_opts.image_base = image_->image_base();
     full_opts.image_end = image_->image_end();
   }
+  if (!full_opts.reloc_image) {
+    full_opts.reloc_image = image_.get();
+  }
   auto mod = lifter_->lift_cfg(cfg, mem, name, full_opts);
   workspace_->save_function_ir(va, mod->to_bitcode(), mod->metrics());
   if (overlay) {
@@ -306,6 +316,9 @@ IndirectResolveReport Project::resolve_indirect_jumps(VA va, const OverlayMap* o
   if (final_opts.image_end <= final_opts.image_base) {
     final_opts.image_base = image_->image_base();
     final_opts.image_end = image_->image_end();
+  }
+  if (!final_opts.reloc_image) {
+    final_opts.reloc_image = image_.get();
   }
   LiftOptions probe_opts = final_opts;
   probe_opts.emit_indirect_fallback_intrinsic = true;
@@ -794,9 +807,15 @@ std::unordered_map<VA, CallEffect> Project::iat_callee_effects(const std::unorde
     populate_iat_effect_base(binding, arch, ce);
     if (auto it = arities.find(binding.name); it != arities.end()) {
       ce.arity = it->second;
+      if (!ce.param_kinds.empty() && ce.arity != static_cast<int>(ce.param_kinds.size())) {
+        ce.param_kinds.clear();
+      }
     } else if (!binding.dll.empty()) {
       if (auto it2 = arities.find(binding.dll + "!" + binding.name); it2 != arities.end()) {
         ce.arity = it2->second;
+        if (!ce.param_kinds.empty() && ce.arity != static_cast<int>(ce.param_kinds.size())) {
+          ce.param_kinds.clear();
+        }
       }
     }
     return ce;

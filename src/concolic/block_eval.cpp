@@ -276,6 +276,20 @@ BlockEvaluator::EvalVal BlockEvaluator::eval_pure_op(uint32_t opcode, const Eval
   const ValueId b_id = (b.id == 0 || fold_concrete) ? b.id : materialize_for_symbolic(b);
   const ValueId res = ctx_.graph.op(opcode, a_id, b_id, out_bits, aux);
 
+  if (fold_concrete && !any_stk_const && out_bits == pbits &&
+      (opc == ghidra::CPUI_INT_ADD || opc == ghidra::CPUI_INT_SUB)) {
+    const auto& rvas = ctx_.env.observed_reloc_vas();
+    if (!rvas.empty()) {
+      const bool ra = rvas.contains(ca_v);
+      const bool rb = rvas.contains(cb_v);
+      if (ra != rb && (opc == ghidra::CPUI_INT_ADD || ra)) {
+        if (auto cr = ctx_.graph.constant_of(res)) {
+          ctx_.env.record_reloc_va(*cr);
+        }
+      }
+    }
+  }
+
   std::optional<VA> out_iat;
   if (out_bits == pbits && a.iat_slot_va &&
       (opc == ghidra::CPUI_INT_ZEXT || (opc == ghidra::CPUI_SUBPIECE && aux == 0))) {

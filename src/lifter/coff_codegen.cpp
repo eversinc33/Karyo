@@ -90,9 +90,33 @@ std::vector<uint8_t> LiftedModule::emit_coff_object(bool allow_preview) const {
         intrinsics::kMdTraceSlice.str() + "; pass allow_preview=true for decompiler preview only)");
   }
 
-  // Refuse to compile incomplete IR containing live intrinsics forbidden in COFF codegen.
+  // Refuse to compile incomplete IR containing live intrinsics forbidden in COFF codegen,
+  // or calls to kept internal callees whose custom register ABI cannot be marshaled.
   if (!allow_preview) {
     reject_forbidden_intrinsics(*mod_);
+    const unsigned custom_abi_md = mod_->getContext().getMDKindID(intrinsics::kMdCustomAbiCall);
+    for (const llvm::Function& F : *mod_) {
+      if (F.isDeclaration()) continue;
+      for (const llvm::BasicBlock& BB : F) {
+        for (const llvm::Instruction& I : BB) {
+          const auto* cb = llvm::dyn_cast<llvm::CallBase>(&I);
+          if (!cb) continue;
+          const llvm::MDNode* md = cb->getMetadata(custom_abi_md);
+          if (!md) continue;
+          std::string regs;
+          for (unsigned i = 0; i < md->getNumOperands(); ++i) {
+            if (const auto* ms = llvm::dyn_cast<llvm::MDString>(md->getOperand(i))) {
+              if (!regs.empty()) regs += ", ";
+              regs += ms->getString().str();
+            }
+          }
+          std::string callee = cb->getCalledFunction() ? cb->getCalledFunction()->getName().str() : "<indirect>";
+          throw std::runtime_error("LiftedModule::emit_coff_object: refusing to compile IR with external call to `@" +
+                                   callee + "` reading non-ABI input register(s) [" + regs +
+                                   "] (inline the callee or pass allow_preview=true for preview only)");
+        }
+      }
+    }
   }
 
   lifter_detail::init_llvm_x86_once();
@@ -580,6 +604,126 @@ std::vector<uint8_t> LiftedModule::emit_coff_object(bool allow_preview) const {
         erased_ptr = true;
         for (auto* inst : dead_ptrs)
           inst->eraseFromParent();
+      }
+    }
+  }
+
+  // Symbolize proven ASLR-relocatable image addresses (`!karyo.reloc_vas`) used as integer
+  // values (returns, call args, stored pointers, comparisons, selects, PHIs, address arithmetic)
+  // via DSO-local `ptrtoint (ptr @__karyo_va_<hex> to i<ptr_bits>)` so LLVM emits RIP-relative
+  // `LEA` (x64) or `DIR32` + `HIGHLOW` base relocations (x86) instead of raw absolute immediates.
+  const std::vector<VA> reloc_va_list = reloc_vas();
+  llvm::DenseSet<VA> reloc_vas(reloc_va_list.begin(), reloc_va_list.end());
+  if (!reloc_vas.empty()) {
+    auto symbolize_reloc_val = [&](llvm::Value* v) -> llvm::Value* {
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v); ci && ci->getBitWidth() == ptr_bits) {
+        const VA va = ci->getZExtValue();
+        if (reloc_vas.contains(va) && symbolizer.is_strict_image_va(va)) {
+          auto* gv = llvm::cast<llvm::Constant>(symbolizer.get_or_create_va_global(va));
+          return llvm::ConstantExpr::getPtrToInt(gv, ci->getType());
+        }
+      } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v);
+                 ce && ce->getOpcode() == llvm::Instruction::IntToPtr && ce->getType()->isPointerTy() &&
+                 ce->getType()->getPointerAddressSpace() == 0) {
+        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0)); ci && ci->getBitWidth() == ptr_bits) {
+          const VA va = ci->getZExtValue();
+          if (reloc_vas.contains(va) && symbolizer.is_strict_image_va(va)) {
+            return symbolizer.get_or_create_va_global(va);
+          }
+        }
+      }
+      return nullptr;
+    };
+    auto rewrite_operand = [&](llvm::Instruction& I, unsigned idx) -> bool {
+      if (llvm::Value* sym = symbolize_reloc_val(I.getOperand(idx))) {
+        I.setOperand(idx, sym);
+        return true;
+      }
+      return false;
+    };
+    for (auto& F : *cloned) {
+      if (F.isDeclaration()) continue;
+      std::vector<llvm::Instruction*> to_erase_reloc;
+      for (auto& BB : F) {
+        for (auto& I : BB) {
+          if (auto* ri = llvm::dyn_cast<llvm::ReturnInst>(&I)) {
+            if (ri->getReturnValue()) rewrite_operand(I, 0);
+          } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+            rewrite_operand(*si, 0);
+          } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+            rewrite_operand(*rmw, 1);
+          } else if (auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+            rewrite_operand(*cx, 1);
+            rewrite_operand(*cx, 2);
+          } else if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+            bool skip = false;
+            if (const auto* cf = cb->getCalledFunction()) {
+              llvm::StringRef nm = cf->getName();
+              if (cf->isIntrinsic() || (nm.starts_with(intrinsics::kKaryoPrefix) && nm != intrinsics::kCallIndirect)) {
+                skip = true;
+              }
+            }
+            if (!skip) {
+              for (unsigned a = 0; a < cb->arg_size(); ++a) {
+                if (llvm::Value* sym = symbolize_reloc_val(cb->getArgOperand(a))) {
+                  cb->setArgOperand(a, sym);
+                }
+              }
+            }
+          } else if (auto* icmp = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+            rewrite_operand(*icmp, 0);
+            rewrite_operand(*icmp, 1);
+          } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+            rewrite_operand(*sel, 1);
+            rewrite_operand(*sel, 2);
+          } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(&I)) {
+            for (unsigned p = 0; p < phi->getNumIncomingValues(); ++p) {
+              if (llvm::Value* sym = symbolize_reloc_val(phi->getIncomingValue(p))) {
+                phi->setIncomingValue(p, sym);
+              }
+            }
+          } else if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(&I);
+                     itp && itp->getType()->getPointerAddressSpace() == 0) {
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(itp->getOperand(0)); ci && ci->getBitWidth() == ptr_bits) {
+              const VA va = ci->getZExtValue();
+              if (reloc_vas.contains(va) && symbolizer.is_strict_image_va(va)) {
+                itp->replaceAllUsesWith(symbolizer.get_or_create_va_global(va));
+                to_erase_reloc.push_back(itp);
+              }
+            }
+          } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+            const auto opc = bo->getOpcode();
+            const bool is_disjoint_or =
+                (opc == llvm::Instruction::Or) &&
+                (llvm::isa<llvm::PossiblyDisjointInst>(bo) && llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint());
+            if (is_disjoint_or) {
+              llvm::Value* s0 = symbolize_reloc_val(bo->getOperand(0));
+              llvm::Value* s1 = symbolize_reloc_val(bo->getOperand(1));
+              if (s0 || s1) {
+                // `or disjoint` relies on fixed bit positions of the pre-ASLR constant; replace
+                // with a wrap-safe `add` (no `nuw`/`nsw`) so rebasing never yields wrong bits or UB.
+                llvm::IRBuilder<> B(bo);
+                llvm::Value* new_add = B.CreateAdd(s0 ? s0 : bo->getOperand(0), s1 ? s1 : bo->getOperand(1));
+                bo->replaceAllUsesWith(new_add);
+                to_erase_reloc.push_back(bo);
+              }
+            } else if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub) {
+              const bool ch0 = rewrite_operand(*bo, 0);
+              const bool ch1 = rewrite_operand(*bo, 1);
+              if (ch0 || ch1) {
+                bo->setHasNoUnsignedWrap(false);
+                bo->setHasNoSignedWrap(false);
+              }
+            }
+          } else if (auto* iv = llvm::dyn_cast<llvm::InsertValueInst>(&I)) {
+            rewrite_operand(*iv, 1);
+          } else if (auto* ie = llvm::dyn_cast<llvm::InsertElementInst>(&I)) {
+            rewrite_operand(*ie, 1);
+          }
+        }
+      }
+      for (llvm::Instruction* inst : to_erase_reloc) {
+        inst->eraseFromParent();
       }
     }
   }

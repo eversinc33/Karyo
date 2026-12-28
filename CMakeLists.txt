@@ -375,6 +375,7 @@ if(KARYO_BUILD_TESTS)
     tests/cpp/test_trace_lifter.cpp
     tests/cpp/test_xmm_abi.cpp
     tests/cpp/test_general_pass_upgrades.cpp
+    tests/cpp/test_report_fixes.cpp
   )
   add_dependencies(karyo_tests karyo_test_pass_plugin)
   target_compile_definitions(karyo_tests PRIVATE

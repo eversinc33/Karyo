@@ -7,6 +7,7 @@
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/pcode_lowering.hpp>
+#include <karyo/pe_image.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
 
@@ -322,10 +323,18 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
   if (opts.raw_state_abi && opts.abi.is_custom()) {
     throw std::invalid_argument("LiftOptions: raw_state_abi cannot be combined with custom FuncAbiSpec");
   }
+  if (opts.raw_state_stack_param && !opts.raw_state_abi) {
+    throw std::invalid_argument("LiftOptions: raw_state_stack_param requires raw_state_abi=true");
+  }
   std::optional<ResolvedAbiLayout> custom_abi;
   llvm::FunctionType* fty = nullptr;
   if (opts.raw_state_abi) {
-    fty = llvm::FunctionType::get(iptr_ty, {llvm::PointerType::get(ctx, kLocalAS)}, false);
+    auto* local_ptr_ty = llvm::PointerType::get(ctx, kLocalAS);
+    if (opts.raw_state_stack_param) {
+      fty = llvm::FunctionType::get(iptr_ty, {local_ptr_ty, local_ptr_ty}, false);
+    } else {
+      fty = llvm::FunctionType::get(iptr_ty, {local_ptr_ty}, false);
+    }
   } else if (opts.abi.is_custom()) {
     custom_abi =
         resolve_abi_layout(arch_, opts.abi.calling_conv, opts.abi.params, opts.abi.ret.value_or(AbiValKind::Gpr));
@@ -369,6 +378,10 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
   } else {
     fn->addFnAttr(intrinsics::kAttrRawStateAbi);
     fn->getArg(0)->setName("state");
+    if (opts.raw_state_stack_param) {
+      fn->addParamAttr(0, llvm::Attribute::NoAlias);
+      fn->getArg(1)->setName("karyo_stack");
+    }
   }
 
   // Gather canonical x86 / x86-64 architectural registers from SLEIGH
@@ -526,14 +539,21 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
     builder.CreateStore(llvm::ConstantInt::get(rty, 0), cr.alloca);
   }
 
-  // Local stack frame buffer (64 KB) for RSP/ESP so both negative stack allocations
-  // and positive caller stack offsets remain in-bounds & promotable via StackPromotionPass.
-  auto* stack_arr_ty = llvm::ArrayType::get(i8_ty, kLiftedStackBufSize);
-  auto* stack_alloca = builder.CreateAlloca(stack_arr_ty, nullptr, intrinsics::kStackAllocaPrefix);
-  auto* stack_top_ptr = builder.CreateInBoundsGEP(
-      stack_arr_ty, stack_alloca,
-      {llvm::ConstantInt::get(iptr_ty, 0), llvm::ConstantInt::get(iptr_ty, kLiftedEntryStackOff)});
-  auto* stack_top_int = builder.CreatePtrToInt(stack_top_ptr, iptr_ty);
+  // Local stack frame buffer (64 KB) for RSP/ESP unless `raw_state_stack_param` supplies
+  // caller-owned `ptr %karyo_stack` directly (preventing uninitialized-alloca folding on VM handlers).
+  llvm::ArrayType* stack_arr_ty = nullptr;
+  llvm::AllocaInst* stack_alloca = nullptr;
+  llvm::Value* stack_top_int = nullptr;
+  if (opts.raw_state_abi && opts.raw_state_stack_param) {
+    stack_top_int = builder.CreatePtrToInt(fn->getArg(1), iptr_ty);
+  } else {
+    stack_arr_ty = llvm::ArrayType::get(i8_ty, kLiftedStackBufSize);
+    stack_alloca = builder.CreateAlloca(stack_arr_ty, nullptr, intrinsics::kStackAllocaPrefix);
+    auto* stack_top_ptr = builder.CreateInBoundsGEP(
+        stack_arr_ty, stack_alloca,
+        {llvm::ConstantInt::get(iptr_ty, 0), llvm::ConstantInt::get(iptr_ty, kLiftedEntryStackOff)});
+    stack_top_int = builder.CreatePtrToInt(stack_top_ptr, iptr_ty);
+  }
 
   // Map register name -> CanonicalReg*
   std::unordered_map<std::string, CanonicalReg*> reg_by_name;
@@ -1673,20 +1693,108 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
     }
   };
 
-  if (opts.promote_registers && !opts.opt_pipeline.empty()) {
-    std::string pipe =
-        "mem2reg,partial_reg_cleanup,instcombine<max-iterations=8;no-verify-fixpoint>,stack_promote,sroa,"
-        "instcombine<max-iterations=8;no-verify-fixpoint>";
-    if (opts.fold_overlay_constants) {
-      pipe += ",overlay_fold";
+  // Collect proven relocatable image-address VAs from decoded instructions (x64 RIP-relative LEA
+  // and PE `.reloc`-covered immediates), constant `.reloc`-backed pointer loads, and constant
+  // `add`/`sub` offsets derived from them before optimization folds them into bare integers.
+  const VA eff_reloc_base =
+      (opts.image_end > opts.image_base) ? opts.image_base : (opts.reloc_image ? opts.reloc_image->image_base() : 0);
+  const VA eff_reloc_end =
+      (opts.image_end > opts.image_base) ? opts.image_end : (opts.reloc_image ? opts.reloc_image->image_end() : 0);
+  std::vector<VA> proven_relocs;
+  for (const auto& [_, bb] : cfg.blocks) {
+    for (const auto& ins : bb.instructions) {
+      collect_insn_reloc_vas(ins, opts.reloc_image, eff_reloc_base, eff_reloc_end, proven_relocs);
     }
-    lm->run_passes(pipe, &mem);
+  }
+  auto harvest_reloc_loads_and_offsets = [&]() {
+    if (eff_reloc_end <= eff_reloc_base) return;
+    std::unordered_set<VA> rset(proven_relocs.begin(), proven_relocs.end());
+    const uint32_t pbytes = arch_ptr_size(arch_);
+    const unsigned pbits = pbytes * 8u;
+    const VA ptr_mask = (pbits == 32) ? 0xFFFFFFFFULL : ~VA{0};
+    // Propagate `(const_va, is_reloc)` across SSA chains (`LoadInst` from `.reloc` slots +
+    // chained `Add`/`Sub`) so multi-step offsets (`lea; add 4; add 8`) and `.reloc` loads +
+    // offsets (`mov rax, [rip+g_ptr]; add rax, 4`) are harvested before instcombine folds them.
+    llvm::DenseMap<const llvm::Value*, std::pair<VA, bool>> tracked;
+    auto eval_op = [&](const llvm::Value* v) -> std::optional<std::pair<VA, bool>> {
+      if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v); ci && ci->getBitWidth() == pbits) {
+        const VA val = ci->getZExtValue();
+        return std::make_pair(val, rset.contains(val));
+      }
+      if (auto it = tracked.find(v); it != tracked.end()) {
+        return it->second;
+      }
+      return std::nullopt;
+    };
+    bool changed = true;
+    for (int iter = 0; changed && iter < 12; ++iter) {
+      changed = false;
+      for (const llvm::BasicBlock& BB : *fn) {
+        for (const llvm::Instruction& I : BB) {
+          if (const auto* li = llvm::dyn_cast<llvm::LoadInst>(&I);
+              li && li->getPointerAddressSpace() == kTargetAS && li->getType()->isIntegerTy(pbits) &&
+              opts.reloc_image && !opts.reloc_image->base_relocations().empty()) {
+            if (const llvm::Value* iv = ir::unwrap_inttoptr_operand(li->getPointerOperand())) {
+              if (auto addr_info = eval_op(iv)) {
+                if (auto target = opts.reloc_image->read_relocated_va_at(addr_info->first, pbytes)) {
+                  if (rset.insert(*target).second) {
+                    proven_relocs.push_back(*target);
+                    changed = true;
+                  }
+                  if (tracked.try_emplace(li, std::make_pair(*target, true)).second) {
+                    changed = true;
+                  }
+                }
+              }
+            }
+          } else if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(&I);
+                     bo && bo->getType()->isIntegerTy(pbits) &&
+                     (bo->getOpcode() == llvm::Instruction::Add || bo->getOpcode() == llvm::Instruction::Sub)) {
+            auto o0 = eval_op(bo->getOperand(0));
+            auto o1 = eval_op(bo->getOperand(1));
+            if (!o0 || !o1) continue;
+            const VA res =
+                ((bo->getOpcode() == llvm::Instruction::Add) ? (o0->first + o1->first) : (o0->first - o1->first)) &
+                ptr_mask;
+            const bool is_reloc = (o0->second != o1->second) &&
+                                  (bo->getOpcode() == llvm::Instruction::Add || o0->second) && res >= eff_reloc_base &&
+                                  res < eff_reloc_end;
+            if (is_reloc && rset.insert(res).second) {
+              proven_relocs.push_back(res);
+              changed = true;
+            }
+            if (tracked.try_emplace(bo, std::make_pair(res, is_reloc)).second) {
+              changed = true;
+            }
+          }
+        }
+      }
+    }
+    if (!proven_relocs.empty()) {
+      lm->add_reloc_vas(proven_relocs);
+    }
+  };
+  harvest_reloc_loads_and_offsets();
+
+  if (opts.promote_registers && !opts.opt_pipeline.empty()) {
+    lm->run_passes("mem2reg", &mem);
+    harvest_reloc_loads_and_offsets();
+    lm->run_passes(
+        "partial_reg_cleanup,instcombine<max-iterations=8;no-verify-fixpoint>,stack_promote,sroa,"
+        "instcombine<max-iterations=8;no-verify-fixpoint>",
+        &mem);
+    harvest_reloc_loads_and_offsets();
+    if (opts.fold_overlay_constants) {
+      lm->run_passes("overlay_fold", &mem);
+      harvest_reloc_loads_and_offsets();
+    }
     rewrite_iat_calls();
     lm->run_passes(opts.opt_pipeline, &mem);
     rewrite_iat_calls();
   } else {
     if (opts.fold_overlay_constants) {
       passes::fold_overlay_constants(lm->module(), arch_, mem);
+      harvest_reloc_loads_and_offsets();
     }
     rewrite_iat_calls();
   }

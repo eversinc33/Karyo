@@ -222,7 +222,7 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
     }
   }
 
-  bool has_as0_ptr_arg = false;
+  bool has_as0_ptr_arg = (raw_abi && F.arg_size() == 2);
   if (!raw_abi) {
     for (unsigned i = 0; i < F.arg_size(); ++i) {
       const auto* ty = F.getArg(i)->getType();
@@ -348,6 +348,12 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
   SymState init_state(ctx_, ctx_.bool_val(true), frame0, local0, ram_seeded);
   if (raw_abi) {
     init_state.env.emplace(F.getArg(0), ctx_.bv_val(kStatePtrVal, ptr_bits_));
+    if (F.arg_size() == 2) {
+      smt::Expr stk_e = ctx_.bv_const("karyo_stack", ptr_bits_);
+      init_state.env.emplace(F.getArg(1), stk_e);
+      input_args_.try_emplace("karyo_stack", stk_e);
+      as0_ptr_arg_vals.push_back(stk_e);
+    }
     for (size_t i = 0; i < rnames.size(); ++i) {
       init_state.local_mem = write_array_le(init_state.local_mem, ctx_.bv_val(kStatePtrVal + i * ptr_bytes_, ptr_bits_),
                                             input_regs_.at(rnames[i]));

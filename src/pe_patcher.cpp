@@ -1618,21 +1618,17 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
         }
         pe->add_relocation(block);
       }
-      // Remove the stale original `.reloc` section so LIEF Builder emits one merged `.reloc`
-      // section instead of appending a duplicate `.reloc` section.
+      // Remove the stale original `.reloc` section and clear its data directory so LIEF Builder
+      // allocates one fresh merged `.reloc` section instead of attempting to patch the deleted RVA.
       while (pe->get_section(".reloc") != nullptr) {
         pe->remove_section(".reloc", false);
       }
-      report.base_relocations_added = static_cast<uint32_t>(new_base_relocs.size());
-      if (by_page.empty()) {
-        if (auto* dd = pe->data_directory(LIEF::PE::DataDirectory::TYPES::BASE_RELOCATION_TABLE)) {
-          dd->RVA(0);
-          dd->size(0);
-        }
-        bcfg.relocations = false;
-      } else {
-        bcfg.relocations = true;
+      if (auto* dd = pe->data_directory(LIEF::PE::DataDirectory::TYPES::BASE_RELOCATION_TABLE)) {
+        dd->RVA(0);
+        dd->size(0);
       }
+      report.base_relocations_added = static_cast<uint32_t>(new_base_relocs.size());
+      bcfg.relocations = !by_page.empty();
     }
   }
 

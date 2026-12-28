@@ -251,6 +251,29 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes, 
     }
   }
 
+  // 6. Base relocation table (`.reloc`) — records exact relocated pointer/immediate slots so
+  //    static and concolic lifters distinguish true ASLR-relocatable image addresses from plain integers.
+  if (pe->has_relocations()) {
+    for (const auto& blk : pe->relocations()) {
+      const uint64_t page_rva = blk.virtual_address();
+      for (const auto& ent : blk.entries()) {
+        uint8_t width = 0;
+        if (ent.type() == LIEF::PE::RelocationEntry::BASE_TYPES::DIR64) {
+          width = 8;
+        } else if (ent.type() == LIEF::PE::RelocationEntry::BASE_TYPES::HIGHLOW) {
+          width = 4;
+        } else {
+          continue;
+        }
+        const VA slot_va = img->image_base_ + page_rva + ent.position();
+        img->base_relocs_.emplace_back(slot_va, width);
+        img->base_reloc_map_[slot_va] = width;
+      }
+    }
+    std::sort(img->base_relocs_.begin(), img->base_relocs_.end());
+    img->base_relocs_.erase(std::unique(img->base_relocs_.begin(), img->base_relocs_.end()), img->base_relocs_.end());
+  }
+
   return img;
 }
 
@@ -418,6 +441,50 @@ std::optional<ExportInfo> PEImage::lookup_export(VA va) const {
   auto it = export_index_.find(va);
   if (it == export_index_.end()) return std::nullopt;
   return exports_[it->second];
+}
+
+std::optional<VA> PEImage::read_relocated_va_at(VA slot_va, uint32_t expected_size) const {
+  auto it = base_reloc_map_.find(slot_va);
+  if (it == base_reloc_map_.end()) return std::nullopt;
+  const uint8_t width = it->second;
+  if (expected_size != 0 && expected_size != width) return std::nullopt;
+  auto val = base_overlay_.read_uint(slot_va, width);
+  if (!val) return std::nullopt;
+  const VA img_end = image_end();
+  if (img_end <= image_base_ || *val < image_base_ || *val >= img_end) return std::nullopt;
+  return *val;
+}
+
+void PEImage::collect_reloc_targets_in_range(VA lo, VA hi, std::vector<VA>& out) const {
+  if (base_relocs_.empty() || lo >= hi) return;
+  const VA search_lo = (lo > 8) ? (lo - 8) : 0;
+  auto it = std::lower_bound(base_relocs_.begin(), base_relocs_.end(), std::make_pair(search_lo, uint8_t{0}));
+  for (; it != base_relocs_.end() && it->first < hi; ++it) {
+    const VA slot_lo = it->first;
+    const VA slot_hi = slot_lo + it->second;
+    if (slot_hi <= lo) continue;
+    if (auto target = read_relocated_va_at(slot_lo, it->second)) {
+      out.push_back(*target);
+    }
+  }
+}
+
+void collect_insn_reloc_vas(const InstructionInfo& ins, const PEImage* image, VA image_base, VA image_end,
+                            std::vector<VA>& out) {
+  const VA eff_base = (image_end > image_base) ? image_base : (image ? image->image_base() : 0);
+  const VA eff_end = (image_end > image_base) ? image_end : (image ? image->image_end() : 0);
+  if (eff_end > eff_base && ins.mnemonic == "lea" && ins.operands.size() >= 2 && ins.operands[1].type == "mem" &&
+      (ins.operands[1].base_reg == "rip" || ins.operands[1].base_reg == "eip") && ins.operands[1].index_reg.empty()) {
+    const VA target = ins.mem_target
+                          ? *ins.mem_target
+                          : static_cast<VA>(static_cast<int64_t>(ins.va + ins.length) + ins.operands[1].disp);
+    if (target >= eff_base && target < eff_end) {
+      out.push_back(target);
+    }
+  }
+  if (image && ins.length > 0) {
+    image->collect_reloc_targets_in_range(ins.va, ins.va + ins.length, out);
+  }
 }
 
 }  // namespace karyo

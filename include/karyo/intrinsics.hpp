@@ -81,10 +81,12 @@ inline constexpr llvm::StringLiteral kBundleSiteMem("karyo.mem");
 
 inline constexpr llvm::StringLiteral kMdLocalFrame("karyo.local_frame");
 inline constexpr llvm::StringLiteral kMdImageBounds("karyo.image_bounds");
+inline constexpr llvm::StringLiteral kMdRelocVas("karyo.reloc_vas");
 inline constexpr llvm::StringLiteral kMdExternSyms("karyo.extern_syms");
 inline constexpr llvm::StringLiteral kMdSite("karyo.site");
 inline constexpr llvm::StringLiteral kMdPreviewStubbed("karyo.preview_stubbed");
 inline constexpr llvm::StringLiteral kMdTraceSlice("karyo.trace_slice");
+inline constexpr llvm::StringLiteral kMdCustomAbiCall("karyo.custom_abi_call");
 inline constexpr llvm::StringLiteral kMdCallSp("karyo.call_sp");
 inline constexpr llvm::StringLiteral kMdVa("karyo.va");
 inline constexpr llvm::StringLiteral kAttrRawStateAbi("karyo.raw_state_abi");

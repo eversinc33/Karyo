@@ -321,6 +321,19 @@ void EvalWalk::seed_entry_state(EvalState& out_state, WalkPathMeta& out_meta) {
         seed_entry_sym_reg(fl);
       }
     }
+    // Seed undeclared volatile/parameter XMM registers (`XMM0..XMM5`) as `EntryReg` so functions
+    // reading floating-point/vector parameters without a declared `FuncAbi` fail closed at COFF
+    // emission instead of silently folding `XMM0..3` to concrete `0.0`.
+    const uint32_t vol_xmms = X86SimdLayout::volatile_vec_count(env_.arch());
+    for (uint32_t i = 0; i < vol_xmms; ++i) {
+      const std::string xmm = "XMM" + std::to_string(i);
+      const std::string ymm = "YMM" + std::to_string(i);
+      const std::string zmm = "ZMM" + std::to_string(i);
+      if (!explicit_init_or_arg.contains(xmm) && !explicit_init_or_arg.contains(ymm) &&
+          !explicit_init_or_arg.contains(zmm)) {
+        seed_entry_sym_reg(xmm);
+      }
+    }
   }
 }
 

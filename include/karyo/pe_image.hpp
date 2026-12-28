@@ -39,6 +39,13 @@ class PEImage {
   const std::vector<FunctionInfo>& pdata_functions() const { return pdata_functions_; }
   const std::vector<PDataEntry>& pdata_entries() const { return pdata_entries_; }
   std::optional<VA> security_cookie_va() const { return security_cookie_va_; }
+  /// Sorted `(slot_va, byte_width)` entries parsed from the PE base relocation table (`.reloc`).
+  const std::vector<std::pair<VA, uint8_t>>& base_relocations() const { return base_relocs_; }
+  /// If `slot_va` is covered by a PE base relocation entry (matching `expected_size` when non-zero),
+  /// reads and returns the relocated target VA if it lies in `[image_base(), image_end())`.
+  std::optional<VA> read_relocated_va_at(VA slot_va, uint32_t expected_size = 0) const;
+  /// Appends all target VAs referenced by PE base relocation entries whose slot overlaps `[lo, hi)`.
+  void collect_reloc_targets_in_range(VA lo, VA hi, std::vector<VA>& out) const;
 
   const OverlayMap& base_overlay() const { return base_overlay_; }
   OverlayMap clone_overlay() const { return base_overlay_.clone(); }
@@ -68,10 +75,17 @@ class PEImage {
   std::vector<FunctionInfo> pdata_functions_;
   std::vector<PDataEntry> pdata_entries_;
   std::optional<VA> security_cookie_va_;
+  std::vector<std::pair<VA, uint8_t>> base_relocs_;
+  std::unordered_map<VA, uint8_t> base_reloc_map_;
   std::unordered_map<VA, size_t> iat_index_;
   std::unordered_map<VA, size_t> export_index_;
 
   OverlayMap base_overlay_;
 };
+
+/// Collects proven relocatable image-address VAs formed by `ins` (x64 RIP-relative `LEA` and
+/// PE `.reloc`-covered immediates overlapping `[ins.va, ins.va + ins.length)`).
+void collect_insn_reloc_vas(const InstructionInfo& ins, const PEImage* image, VA image_base, VA image_end,
+                            std::vector<VA>& out);
 
 }  // namespace karyo

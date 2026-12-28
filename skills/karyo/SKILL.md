@@ -446,7 +446,9 @@ print(report.to_dict())
 
 # For internal/obfuscated functions with non-standard register calling conventions
 # (`patch_binary` and `verify_by_emulation` fail closed if `use_raw_state_shim` mismatches `karyo.raw_state_abi`,
-# and `import_rewrites` preserves `FF 15` indirect calls via Zydis decoding):
+# and `import_rewrites` preserves `FF 15` indirect calls via Zydis decoding; pass `stack_param=True` alongside
+# `raw_state_abi=True` to lift VM handlers as `define i64 @hdl(ptr noalias %state, ptr %karyo_stack)` so
+# caller-stack loads/stores through `%rsp`/`%esp` are never folded as an uninitialized local `alloca`):
 with proj.experiment("custom_abi_fn") as exp:
     fn_custom.lift(raw_state_abi=True, opt_pipeline=passes.DEOBF_STANDARD_PIPELINE)
     exp.commit("Lifted with raw GPR state ABI")

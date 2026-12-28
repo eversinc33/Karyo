@@ -60,6 +60,36 @@ std::string_view normalize_win32_api_name(std::string_view raw_name) {
   return trimmed;
 }
 
+std::optional<Win32ApiSig> lookup_runtime_gap(std::string_view key) {
+  auto make_cdecl = [](uint8_t n, bool x64_only = false, bool noreturn = false) -> Win32ApiSig {
+    Win32ApiSig sig;
+    sig.num_args = n;
+    sig.is_stdcall = false;
+    sig.is_x64_only = x64_only;
+    sig.is_noreturn = noreturn;
+    return sig;
+  };
+  // UCRT `__stdio_common_*` takes 64-bit `unsigned __int64 _Options` as parameter 0 (2 stack dwords on x86-32),
+  // so parameter count alone only matches register/slot count on x86-64.
+  if (key == "__stdio_common_vfprintf" || key == "__stdio_common_vfwprintf" || key == "__stdio_common_vfscanf" ||
+      key == "__stdio_common_vfwscanf" || key == "__stdio_common_vfprintf_s" || key == "__stdio_common_vfwprintf_s" ||
+      key == "__stdio_common_vfprintf_p" || key == "__stdio_common_vfwprintf_p") {
+    return make_cdecl(5, /*x64_only=*/true);
+  }
+  if (key == "__stdio_common_vsprintf" || key == "__stdio_common_vswprintf" || key == "__stdio_common_vsscanf" ||
+      key == "__stdio_common_vswscanf" || key == "__stdio_common_vsprintf_s" || key == "__stdio_common_vswprintf_s" ||
+      key == "__stdio_common_vsprintf_p" || key == "__stdio_common_vswprintf_p") {
+    return make_cdecl(6, /*x64_only=*/true);
+  }
+  if (key == "__stdio_common_vsnprintf_s" || key == "__stdio_common_vsnwprintf_s") {
+    return make_cdecl(7, /*x64_only=*/true);
+  }
+  if (key == "__acrt_iob_func") {
+    return make_cdecl(1, /*x64_only=*/false);
+  }
+  return std::nullopt;
+}
+
 }  // namespace
 
 std::optional<Win32ApiSig> lookup_win32_api(std::string_view raw_name) {
@@ -69,12 +99,96 @@ std::optional<Win32ApiSig> lookup_win32_api(std::string_view raw_name) {
   if (auto sig = lookup_exact(trimmed)) {
     return sig;
   }
+  if (auto sig = lookup_runtime_gap(trimmed)) {
+    return sig;
+  }
 
   const std::string norm = demangle_coff_symbol(raw_name, Arch::X86).base_name;
   if (norm != trimmed) {
     if (auto sig = lookup_exact(norm)) {
       return sig;
     }
+    if (auto sig = lookup_runtime_gap(norm)) {
+      return sig;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<Win32ApiTypedAbi> lookup_win32_api_typed_abi(Arch arch, std::string_view raw_name) {
+  // Standard C/CRT math functions use XMM0..3 / XMM0 on Windows x86-64, whereas x86-32 `cdecl`
+  // passes `double`/`float` on the stack and returns in x87 `ST(0)`.
+  if (arch != Arch::X86_64) return std::nullopt;
+
+  std::string_view key = normalize_win32_api_name(raw_name);
+  if (key.empty()) return std::nullopt;
+
+  using K = AbiValKind;
+  // 1-arg `double(double)`
+  if (key == "sin" || key == "cos" || key == "tan" || key == "asin" || key == "acos" || key == "atan" ||
+      key == "sinh" || key == "cosh" || key == "tanh" || key == "asinh" || key == "acosh" || key == "atanh" ||
+      key == "exp" || key == "exp2" || key == "expm1" || key == "log" || key == "log10" || key == "log2" ||
+      key == "log1p" || key == "logb" || key == "sqrt" || key == "cbrt" || key == "ceil" || key == "floor" ||
+      key == "trunc" || key == "round" || key == "rint" || key == "nearbyint" || key == "fabs" || key == "erf" ||
+      key == "erfc" || key == "tgamma" || key == "lgamma") {
+    return Win32ApiTypedAbi{{K::F64}, K::F64};
+  }
+  // 2-arg `double(double, double)`
+  if (key == "pow" || key == "atan2" || key == "hypot" || key == "fmod" || key == "remainder" || key == "copysign" ||
+      key == "fmin" || key == "fmax" || key == "fdim" || key == "nextafter" || key == "nexttoward") {
+    return Win32ApiTypedAbi{{K::F64, K::F64}, K::F64};
+  }
+  // 3-arg `double(double, double, double)`
+  if (key == "fma") {
+    return Win32ApiTypedAbi{{K::F64, K::F64, K::F64}, K::F64};
+  }
+  // Mixed `double` / integer-or-pointer math helpers
+  if (key == "ldexp" || key == "scalbn" || key == "scalbln" || key == "frexp" || key == "modf") {
+    return Win32ApiTypedAbi{{K::F64, K::Gpr}, K::F64};
+  }
+  if (key == "remquo") {
+    return Win32ApiTypedAbi{{K::F64, K::F64, K::Gpr}, K::F64};
+  }
+  if (key == "lround" || key == "llround" || key == "lrint" || key == "llrint" || key == "ilogb") {
+    return Win32ApiTypedAbi{{K::F64}, K::Gpr};
+  }
+  // 1-arg `float(float)`
+  if (key == "sinf" || key == "cosf" || key == "tanf" || key == "asinf" || key == "acosf" || key == "atanf" ||
+      key == "sinhf" || key == "coshf" || key == "tanhf" || key == "asinhf" || key == "acoshf" || key == "atanhf" ||
+      key == "expf" || key == "exp2f" || key == "expm1f" || key == "logf" || key == "log10f" || key == "log2f" ||
+      key == "log1pf" || key == "logbf" || key == "sqrtf" || key == "cbrtf" || key == "ceilf" || key == "floorf" ||
+      key == "truncf" || key == "roundf" || key == "rintf" || key == "nearbyintf" || key == "fabsf" || key == "erff" ||
+      key == "erfcf" || key == "tgammaf" || key == "lgammaf") {
+    return Win32ApiTypedAbi{{K::F32}, K::F32};
+  }
+  // 2-arg `float(float, float)`
+  if (key == "powf" || key == "atan2f" || key == "hypotf" || key == "fmodf" || key == "remainderf" ||
+      key == "copysignf" || key == "fminf" || key == "fmaxf" || key == "fdimf" || key == "nextafterf") {
+    return Win32ApiTypedAbi{{K::F32, K::F32}, K::F32};
+  }
+  // 3-arg `float(float, float, float)`
+  if (key == "fmaf") {
+    return Win32ApiTypedAbi{{K::F32, K::F32, K::F32}, K::F32};
+  }
+  // Mixed `float` / integer-or-pointer math helpers
+  if (key == "ldexpf" || key == "scalbnf" || key == "scalblnf" || key == "frexpf" || key == "modff") {
+    return Win32ApiTypedAbi{{K::F32, K::Gpr}, K::F32};
+  }
+  if (key == "remquof") {
+    return Win32ApiTypedAbi{{K::F32, K::F32, K::Gpr}, K::F32};
+  }
+  if (key == "lroundf" || key == "llroundf" || key == "lrintf" || key == "llrintf" || key == "ilogbf") {
+    return Win32ApiTypedAbi{{K::F32}, K::Gpr};
+  }
+  // String-to-float CRT conversions
+  if (key == "atof") {
+    return Win32ApiTypedAbi{{K::Gpr}, K::F64};
+  }
+  if (key == "strtod" || key == "wcstod") {
+    return Win32ApiTypedAbi{{K::Gpr, K::Gpr}, K::F64};
+  }
+  if (key == "strtof" || key == "wcstof") {
+    return Win32ApiTypedAbi{{K::Gpr, K::Gpr}, K::F32};
   }
   return std::nullopt;
 }
@@ -159,6 +273,52 @@ std::optional<uint64_t> win32_api_arg_write_bytes(Arch arch, std::string_view ra
     if (arg_idx == 6) return 4ULL;          // LPDWORD lpBytesReturned
     if (arg_idx == 7) return overlapped_sz;
     return std::nullopt;
+  }
+  if (key == "ReadProcessMemory") {
+    if (arg_idx <= 1 || arg_idx == 3) return 0ULL;
+    if (arg_idx == 2) return std::nullopt;  // variable-size lpBuffer
+    if (arg_idx == 4) return ptr_sz;        // SIZE_T* lpNumberOfBytesRead
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+std::optional<uint32_t> win32_api_arg_write_len_arg(std::string_view raw_name, uint32_t ptr_arg_idx) {
+  std::string_view key = normalize_win32_api_name(raw_name);
+  if (key.empty()) return std::nullopt;
+  if (!lookup_exact(key).has_value() && key.front() == '_') {
+    key.remove_prefix(1);
+  }
+  if (key == "ReadFile" || key == "ReadConsoleA" || key == "recv" || key == "recvfrom" || key == "GetModuleFileNameA" ||
+      key == "GetWindowTextA") {
+    return (ptr_arg_idx == 1) ? std::optional<uint32_t>(2u) : std::nullopt;
+  }
+  if (key == "ReadProcessMemory") {
+    return (ptr_arg_idx == 2) ? std::optional<uint32_t>(3u) : std::nullopt;
+  }
+  if (key == "DeviceIoControl") {
+    return (ptr_arg_idx == 4) ? std::optional<uint32_t>(5u) : std::nullopt;
+  }
+  if (key == "memcpy" || key == "memmove" || key == "memset" || key == "strncpy" || key == "RtlCopyMemory" ||
+      key == "RtlMoveMemory") {
+    return (ptr_arg_idx == 0) ? std::optional<uint32_t>(2u) : std::nullopt;
+  }
+  // Note: `RtlFillMemory(Destination, Length, Fill)` takes Length as arg 1 (unlike C `memset`).
+  if (key == "RtlZeroMemory" || key == "RtlFillMemory" || key == "snprintf" || key == "_snprintf" ||
+      key == "vsnprintf" || key == "_vsnprintf") {
+    return (ptr_arg_idx == 0) ? std::optional<uint32_t>(1u) : std::nullopt;
+  }
+  if (key == "GetCurrentDirectoryA") {
+    return (ptr_arg_idx == 1) ? std::optional<uint32_t>(0u) : std::nullopt;
+  }
+  if (key == "WideCharToMultiByte") {
+    return (ptr_arg_idx == 4) ? std::optional<uint32_t>(5u) : std::nullopt;
+  }
+  if (key == "CryptGenRandom") {
+    return (ptr_arg_idx == 2) ? std::optional<uint32_t>(1u) : std::nullopt;
+  }
+  if (key == "BCryptGenRandom") {
+    return (ptr_arg_idx == 1) ? std::optional<uint32_t>(2u) : std::nullopt;
   }
   return std::nullopt;
 }

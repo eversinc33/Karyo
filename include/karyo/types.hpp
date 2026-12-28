@@ -111,6 +111,7 @@ struct FunctionInfo {
 };
 
 struct InstructionInfo;
+class PEImage;
 
 struct OperandInfo {
   std::string type;        // "reg", "mem", "imm", "ptr"
@@ -207,6 +208,11 @@ struct LiftOptions {
   /// Authoritative PE image bounds `[image_base, image_end)` for COFF VA symbolization (0 = unset).
   VA image_base = 0;
   VA image_end = 0;
+  /// Optional non-owning PE image pointer for `.reloc`-backed image-address provenance.
+  const PEImage* reloc_image = nullptr;
+  /// When `raw_state_abi` is true, accept caller stack buffer as a second pointer argument
+  /// `ptr %karyo_stack` instead of allocating an uninitialized local 64 KB stack alloca.
+  bool raw_state_stack_param = false;
   /// Optional declarative entry-function ABI (calling convention, parameter & return classes).
   FuncAbiSpec abi;
 };

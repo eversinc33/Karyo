@@ -807,12 +807,25 @@ std::optional<uint64_t> EvalWalkEnv::read_constant_image(VA va, unsigned bytes) 
     if (!b || mut != MemoryMutability::Constant) return std::nullopt;
     val |= static_cast<uint64_t>(*b) << (i * 8u);
   }
+  if (bytes == ptr_bytes_) {
+    if (auto reloc_tgt = image_.read_relocated_va_at(va, bytes); reloc_tgt && *reloc_tgt == val) {
+      record_reloc_va(*reloc_tgt);
+    }
+  }
   return val;
 }
 
 std::optional<uint8_t> EvalWalkEnv::read_base_image_byte(VA va, bool writable_invalidated,
                                                          bool constant_invalidated) const {
-  return read_base_overlay_byte(overlay_, opts_, arenas_, va, writable_invalidated, constant_invalidated);
+  auto b = read_base_overlay_byte(overlay_, opts_, arenas_, va, writable_invalidated, constant_invalidated);
+  if (b) {
+    if (auto reloc_tgt = image_.read_relocated_va_at(va, ptr_bytes_)) {
+      if (auto cur_val = overlay_.read_uint(va, ptr_bytes_); cur_val && *cur_val == *reloc_tgt) {
+        record_reloc_va(*reloc_tgt);
+      }
+    }
+  }
+  return b;
 }
 
 std::optional<uint64_t> EvalWalkEnv::read_concrete_mem_u64(const EvalState& state, const WalkPathMeta& meta, VA va,
@@ -855,6 +868,13 @@ const CachedBlock& EvalWalkEnv::get_or_lift_block(VA start_va) {
 
     CachedInsn ci;
     ci.dis = *di;
+    {
+      std::vector<VA> insn_relocs;
+      collect_insn_reloc_vas(ci.dis, &image_, image_lo_, image_hi_, insn_relocs);
+      for (VA rva : insn_relocs) {
+        record_reloc_va(rva);
+      }
+    }
     ci.special = classify_special_insn(*di);
     if (ci.special == SpecialInsnKind::Trap || ci.special == SpecialInsnKind::FastFail) {
       cb.insns.push_back(std::move(ci));
@@ -997,7 +1017,8 @@ void EvalWalkEnv::populate_iat_call_effect(const IATImportBinding& binding, Call
   }
 }
 
-void EvalWalkEnv::apply_func_summary(VA target, CallEffect& eff) {
+void EvalWalkEnv::apply_func_summary(VA target, CallEffect& eff, bool record_diagnostic,
+                                     std::vector<std::string>* out_non_abi_inputs) {
   if (!overlay_.is_mapped(target, 1)) {
     eff.clobber_writable_image = true;
     return;
@@ -1016,12 +1037,33 @@ void EvalWalkEnv::apply_func_summary(VA target, CallEffect& eff) {
   if (arch_ == Arch::X86 && eff.stdcall_pop_bytes == 0 && fs.stdcall_pop_bytes > 0) {
     eff.stdcall_pop_bytes = fs.stdcall_pop_bytes;
   }
+  if (!fs.non_abi_input_regs.empty()) {
+    if (out_non_abi_inputs) {
+      *out_non_abi_inputs = fs.non_abi_input_regs;
+    }
+    if (record_diagnostic && unknown_api_vas_.insert(target).second) {
+      std::ostringstream regs_ss;
+      for (size_t i = 0; i < fs.non_abi_input_regs.size(); ++i) {
+        if (i > 0) regs_ss << ", ";
+        regs_ss << fs.non_abi_input_regs[i];
+      }
+      std::ostringstream msg;
+      msg << "Kept internal callee 'sub_" << std::hex << target << std::dec << "' reads non-ABI input register(s) ["
+          << regs_ss.str()
+          << "] before writing; standard Win64/x86 call ABI cannot pass them. Inline this callee (widen "
+             "internal_ranges / remove from external_ranges) or provide an explicit CallEffect override.";
+      std::ostringstream nm;
+      nm << "sub_" << std::hex << target;
+      unknown_apis_.push_back(UnknownApiDiagnostic{target, 0, "", nm.str(), msg.str()});
+    }
+  }
 }
 
 WalkTargetKind EvalWalkEnv::classify_transfer(const EvalState& state, const WalkPathMeta& meta, bool has_target,
                                               VA target, bool is_call_or_jmp_out, CallEffect& out_eff, VA site_pc,
                                               bool record_auto_bound, bool bypass_defer,
-                                              std::optional<bool> record_unknown_api, bool is_fallthrough) {
+                                              std::optional<bool> record_unknown_api, bool is_fallthrough,
+                                              std::vector<std::string>* out_non_abi_inputs) {
   out_eff = CallEffect{};
   out_eff.arity = (arch_ == Arch::X86_64) ? 4 : 2;
 
@@ -1171,7 +1213,7 @@ WalkTargetKind EvalWalkEnv::classify_transfer(const EvalState& state, const Walk
     ss << intrinsics::kSymVaPrefix.data() << std::hex << target;
     out_eff.symbol_name = ss.str();
     out_eff.arity = -1;
-    apply_func_summary(target, out_eff);
+    apply_func_summary(target, out_eff, record_unknown_api.value_or(record_auto_bound), out_non_abi_inputs);
     return WalkTargetKind::ExternalCall;
   }
 
@@ -1184,7 +1226,7 @@ WalkTargetKind EvalWalkEnv::classify_transfer(const EvalState& state, const Walk
       ss << intrinsics::kSymVaPrefix.data() << std::hex << target;
       out_eff.symbol_name = ss.str();
       out_eff.arity = -1;
-      apply_func_summary(target, out_eff);
+      apply_func_summary(target, out_eff, record_unknown_api.value_or(record_auto_bound), out_non_abi_inputs);
       return WalkTargetKind::ExternalCall;
     }
     return WalkTargetKind::InternalCode;

@@ -24,6 +24,9 @@ struct FunctionSummary {
   std::optional<int> x64_max_stack_args;
   std::vector<std::string> regs_written;
   std::vector<std::string> regs_preserved;
+  /// Volatile non-parameter GPRs read before being written on an entry path (e.g., `RAX`, `R10`, `R11` on x64;
+  /// `EAX` on x86), indicating a custom non-standard register calling convention.
+  std::vector<std::string> non_abi_input_regs;
 };
 
 /// Compute a fast static Mod/Ref, noreturn, and stdcall stack-delta summary for `entry_va`

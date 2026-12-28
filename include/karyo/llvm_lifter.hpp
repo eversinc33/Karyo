@@ -120,6 +120,10 @@ class LiftedModule {
   VA image_base() const { return image_base_; }
   VA image_end() const { return image_end_; }
   void set_image_bounds(VA image_base, VA image_end);
+  /// Records proven ASLR-relocatable image-address VAs in `!karyo.reloc_vas` metadata.
+  void add_reloc_vas(const std::vector<VA>& vas);
+  /// Returns sorted unique VAs recorded in `!karyo.reloc_vas`.
+  std::vector<VA> reloc_vas() const;
   const std::string& func_name() const { return func_name_; }
 
   llvm::LLVMContext& context() { return *ctx_; }

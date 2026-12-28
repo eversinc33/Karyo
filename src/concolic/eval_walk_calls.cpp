@@ -341,8 +341,10 @@ void EvalWalk::handle_control_transfer(uint32_t node_id, VA site_pc, VA call_nex
   }
 
   CallEffect eff;
+  std::vector<std::string> non_abi_inputs;
   const WalkTargetKind kind = env_.classify_transfer(st, meta, has_target, target, /*is_call_or_jmp_out=*/true, eff,
-                                                     site_pc, /*record_auto_bound=*/true, bypass_defer);
+                                                     site_pc, /*record_auto_bound=*/true, bypass_defer, std::nullopt,
+                                                     /*is_fallthrough=*/false, &non_abi_inputs);
 
   // Pop matching return frame from `call_stack` on concrete returns.
   if (is_ret && has_target && target != opts.sentinel_va && kind != WalkTargetKind::Deferred &&
@@ -393,7 +395,8 @@ void EvalWalk::handle_control_transfer(uint32_t node_id, VA site_pc, VA call_nex
             WalkRetSite{node_id, 0, site_pc, from_vpc, *ret_meta,
                         env_.overlay().is_mapped(target, 1) ? "internal_ret" : "unmapped", target, 0});
       }
-      apply_external_call(node_id, eff, target, site_pc, call_next_va, is_call, st, meta, known, constraints);
+      apply_external_call(node_id, eff, target, site_pc, call_next_va, is_call, st, meta, known, constraints,
+                          std::move(non_abi_inputs));
       return;
     }
 
@@ -829,43 +832,47 @@ void EvalWalk::clobber_call_memory(VA sp_at_call, const std::vector<CallPtrArg>&
                                    EvalState& st, WalkPathMeta& meta, WalkCall& wcall) {
   const auto& opts = env_.opts();
   const uint32_t pb = env_.ptr_bytes();
-  const uint64_t stack_sync_win =
-      (opts.call_boundary.stack_out_param_sync_bytes > 0) ? opts.call_boundary.stack_out_param_sync_bytes : 0x100ULL;
+  const uint64_t explicit_stack_win = opts.call_boundary.stack_out_param_sync_bytes;
+  auto clamp_hi = [](VA base, uint64_t win, VA limit) -> VA {
+    return (UINT64_MAX - base < win) ? limit : std::min<VA>(base + win, limit);
+  };
 
   // Clobber memory reachable through pointer arguments.
   for (const CallPtrArg& pa : ptr_args) {
     const VA p = pa.va;
     if (p == 0 || p == opts.sentinel_va) continue;
-    const std::optional<uint64_t> abi_write_bytes =
-        (eff && !eff->symbol_name.empty()) ? win32_api_arg_write_bytes(env_.arch(), eff->symbol_name, pa.arg_idx)
-                                           : std::nullopt;
+    std::optional<uint64_t> abi_write_bytes = (eff && !eff->symbol_name.empty())
+                                                  ? win32_api_arg_write_bytes(env_.arch(), eff->symbol_name, pa.arg_idx)
+                                                  : std::nullopt;
+    if (!abi_write_bytes && eff && !eff->symbol_name.empty()) {
+      if (auto len_idx = win32_api_arg_write_len_arg(eff->symbol_name, pa.arg_idx);
+          len_idx && *len_idx < wcall.arguments.size()) {
+        abi_write_bytes = graph_.constant_of(wcall.arguments[*len_idx]);
+      }
+    }
     if (abi_write_bytes && *abi_write_bytes == 0) continue;
 
     VA lo = p;
     VA hi = p;
     const int aidx = env_.find_arena_index(p, 1);
     if (aidx >= 0) {
-      const uint64_t win =
-          abi_write_bytes ? *abi_write_bytes : ((aidx == env_.stack_alloca_idx()) ? stack_sync_win : 0x100ULL);
       const auto& ar = env_.arenas()[static_cast<size_t>(aidx)];
       uint64_t arena_hi = (UINT64_MAX - ar.base_va < ar.size) ? UINT64_MAX : (ar.base_va + ar.size);
-      if (aidx == env_.stack_alloca_idx() && opts.fresh_stack) {
-        arena_hi = std::min<uint64_t>(arena_hi, opts.stack_top);
-      }
+      if (aidx == env_.stack_alloca_idx() && opts.fresh_stack) arena_hi = std::min<uint64_t>(arena_hi, opts.stack_top);
       lo = std::max<VA>(p, ar.base_va);
-      hi = (UINT64_MAX - p < win) ? arena_hi : std::min<VA>(p + win, arena_hi);
+      if (abi_write_bytes) hi = clamp_hi(p, *abi_write_bytes, arena_hi);
+      else if (aidx == env_.stack_alloca_idx())
+        hi = explicit_stack_win ? clamp_hi(p, explicit_stack_win, arena_hi) : arena_hi;
+      else hi = clamp_hi(p, 0x100ULL, arena_hi);
     } else if (env_.is_caller_stack_va(p, 1)) {
-      const uint64_t win = abi_write_bytes ? *abi_write_bytes : stack_sync_win;
       const VA frame_hi = env_.stack_frame_end();
-      lo = p;
-      hi = (UINT64_MAX - p < win) ? frame_hi : std::min<VA>(p + win, frame_hi);
+      hi = abi_write_bytes ? clamp_hi(p, *abi_write_bytes, frame_hi)
+                           : (explicit_stack_win ? clamp_hi(p, explicit_stack_win, frame_hi) : frame_hi);
     } else {
       const SectionInfo* sec = env_.image().section_at(p);
       if (!sec || (!wcall.clobber_constant_memory && env_.image().is_readonly(p))) continue;
-      const uint64_t win = abi_write_bytes ? *abi_write_bytes : 0x400ULL;
-      lo = p;
       const VA sec_end = (UINT64_MAX - sec->va < sec->virtual_size) ? UINT64_MAX : (sec->va + sec->virtual_size);
-      hi = (UINT64_MAX - p < win) ? sec_end : std::min<VA>(p + win, sec_end);
+      hi = clamp_hi(p, abi_write_bytes.value_or(0x400ULL), sec_end);
     }
     if (sp_at_call != 0 && lo < sp_at_call && sp_at_call < hi) hi = sp_at_call;
     if (lo >= hi) continue;
@@ -1073,8 +1080,8 @@ void EvalWalk::clobber_call_regs_and_record_return(uint32_t node_id, const EvalW
 
 void EvalWalk::apply_external_call(uint32_t node_id, const CallEffect& eff, VA target_va, VA site_pc, VA call_next_va,
                                    bool is_call, EvalState& st, WalkPathMeta& meta,
-                                   const std::map<ValueId, uint64_t>& known,
-                                   const ValueFacts::Constraints& constraints) {
+                                   const std::map<ValueId, uint64_t>& known, const ValueFacts::Constraints& constraints,
+                                   std::vector<std::string> non_abi_input_regs) {
   ++external_calls_;
   const uint32_t pb = env_.ptr_bytes();
   const VA sp_at_call = st.read_known_reg(env_.layout().sp_off(), pb).value_or(0);
@@ -1108,6 +1115,7 @@ void EvalWalk::apply_external_call(uint32_t node_id, const CallEffect& eff, VA t
   wcall.clobber_site_id = next_clobber_site_id_++;
   wcall.clobber_writable_image = eff.clobber_writable_image;
   wcall.clobber_constant_memory = eff.clobber_constant_memory || is_const_memory_clobbering_api(eff.symbol_name);
+  wcall.non_abi_input_regs = std::move(non_abi_input_regs);
 
   const size_t pre_call_effs = nodes_[node_id].effects.size();
   std::vector<CallPtrArg> ptr_args;

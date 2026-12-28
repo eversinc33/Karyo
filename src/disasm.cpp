@@ -221,6 +221,24 @@ std::vector<std::string> Disassembler::implicit_written_regs(const uint8_t* raw_
   return out;
 }
 
+std::vector<std::string> Disassembler::implicit_read_regs(const uint8_t* raw_bytes, size_t len) const {
+  std::vector<std::string> out;
+  if (!raw_bytes || len == 0) return out;
+  ZydisDecodedInstruction zinsn;
+  ZydisDecodedOperand zops[ZYDIS_MAX_OPERAND_COUNT];
+  if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&impl_->decoder, raw_bytes, len, &zinsn, zops))) {
+    return out;
+  }
+  for (int i = zinsn.operand_count_visible; i < zinsn.operand_count; ++i) {
+    const auto& op = zops[i];
+    if (op.type == ZYDIS_OPERAND_TYPE_REGISTER && (op.actions & ZYDIS_OPERAND_ACTION_MASK_READ) != 0) {
+      std::string r = zydis_reg_lower(op.reg.value);
+      if (!r.empty()) out.push_back(std::move(r));
+    }
+  }
+  return out;
+}
+
 std::vector<InstructionInfo> Disassembler::disassemble_range(const OverlayMap& mem, VA va, size_t max_insns) const {
   std::vector<InstructionInfo> out;
   out.reserve(max_insns);

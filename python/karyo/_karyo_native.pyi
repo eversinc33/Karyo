@@ -1159,6 +1159,7 @@ class Project:
         extra_edges: Optional[Dict[int, List[int]]] = None,
         max_blocks: int = 4096,
         abi: Optional[FuncAbi] = None,
+        stack_param: bool = False,
     ) -> LiftedModule: ...
     def resolve_indirect_jumps(
         self,

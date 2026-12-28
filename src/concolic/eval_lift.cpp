@@ -1535,6 +1535,13 @@ class DirectSsaLifter {
                       llvm::MDNode::get(*ctx_, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
                                                    llvm::Type::getInt64Ty(*ctx_), wc.sp_at_call))));
     }
+    if (!wc.non_abi_input_regs.empty()) {
+      llvm::SmallVector<llvm::Metadata*, 4> reg_mds;
+      for (const std::string& rn : wc.non_abi_input_regs) {
+        reg_mds.push_back(llvm::MDString::get(*ctx_, rn));
+      }
+      ci->setMetadata(intrinsics::kMdCustomAbiCall, llvm::MDNode::get(*ctx_, reg_mds));
+    }
     if (wc.is_tail_sentinel && wc.tail_site_id != 0) {
       const std::string bname = ir.GetInsertBlock()->getName().str();
       ci->setMetadata(intrinsics::kMdSite, llvm::MDNode::get(*ctx_, llvm::MDString::get(*ctx_, bname)));
@@ -1892,6 +1899,10 @@ class DirectSsaLifter {
                                   llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, va))};
         nmd->addOperand(llvm::MDNode::get(*ctx_, ops));
       }
+    }
+    if (!env_.observed_reloc_vas().empty()) {
+      std::vector<VA> rvas(env_.observed_reloc_vas().begin(), env_.observed_reloc_vas().end());
+      lm_->add_reloc_vas(rvas);
     }
     if (auto* unexp = mod_->getFunction(intrinsics::kUnexplored); unexp && unexp->use_empty()) {
       unexp->eraseFromParent();

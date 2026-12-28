@@ -145,12 +145,16 @@ std::pair<const llvm::Function*, const llvm::Function*> select_entry_pair(const 
 }
 
 bool is_raw_state_func(const llvm::Function& F, Arch arch) {
-  if (F.arg_size() != 1) return false;
+  if (F.arg_size() != 1 && F.arg_size() != 2) return false;
   const llvm::Argument* arg0 = F.getArg(0);
-  if (!arg0->getType()->isPointerTy()) return false;
-  if (arg0->getType()->getPointerAddressSpace() != 0) return false;
+  if (!arg0->getType()->isPointerTy() || arg0->getType()->getPointerAddressSpace() != 0) return false;
   const uint32_t ptr_bits = arch_ptr_size(arch) * 8;
   if (!F.getReturnType()->isIntegerTy(ptr_bits) && !F.getReturnType()->isVoidTy()) return false;
+  if (F.arg_size() == 2) {
+    const llvm::Argument* arg1 = F.getArg(1);
+    return F.hasFnAttribute(intrinsics::kAttrRawStateAbi) && arg1->getType()->isPointerTy() &&
+           arg1->getType()->getPointerAddressSpace() == 0;
+  }
   if (F.hasFnAttribute(intrinsics::kAttrRawStateAbi)) return true;
   llvm::StringRef aname = arg0->getName();
   return aname == "state" || aname == "regs";
@@ -227,6 +231,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
   const bool raw_abi = is_raw_state_func(F, arch);
   auto rnames = state_reg_names(arch);
   if (raw_abi) {
+    if (F.arg_size() == 2) return res;
     env[F.getArg(0)] = llvm::APInt(ptr_bits, kStateBase);
     for (size_t i = 0; i < rnames.size(); ++i) {
       uint64_t v = inputs.contains(rnames[i]) ? inputs.at(rnames[i]) : 0;
