@@ -78,6 +78,11 @@ std::string col_text(sqlite3_stmt* stmt, int col) {
   return txt ? std::string(reinterpret_cast<const char*>(txt)) : std::string();
 }
 
+std::string path_utf8(const std::filesystem::path& path) {
+  const auto bytes = path.u8string();
+  return {bytes.begin(), bytes.end()};
+}
+
 struct StmtGuard {
   sqlite3_stmt* stmt = nullptr;
   ~StmtGuard() {
@@ -93,6 +98,24 @@ struct Workspace::Impl {
 
   ~Impl() {
     if (db) sqlite3_close(db);
+  }
+
+  void connect(const std::string& workspace_dir, bool create) {
+    // Python and SQLite use UTF-8, while native Windows paths use UTF-16.
+    const std::filesystem::path dir{std::u8string(workspace_dir.begin(), workspace_dir.end())};
+    const auto db_path = dir / "state.sqlite";
+    const auto filename = path_utf8(db_path);
+    if (!create && !std::filesystem::exists(db_path)) {
+      throw std::runtime_error("Workspace not found: " + filename);
+    }
+    objects_dir = dir / "objects";
+    std::filesystem::create_directories(objects_dir);
+    const int flags = SQLITE_OPEN_READWRITE | (create ? SQLITE_OPEN_CREATE : 0);
+    if (sqlite3_open_v2(filename.c_str(), &db, flags, nullptr) != SQLITE_OK) {
+      throw std::runtime_error("Failed to open SQLite DB: " + filename);
+    }
+    sqlite3_busy_timeout(db, 5000);
+    exec_sql(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
   }
 
   void set_meta(const std::string& key, const std::string& val) {
@@ -199,20 +222,10 @@ CREATE TABLE IF NOT EXISTS working_states (
 
 std::unique_ptr<Workspace> Workspace::create(const std::string& workspace_dir, const std::string& binary_path,
                                              Arch arch, VA image_base, VA entry_point, const std::string& sha256) {
-  std::filesystem::path dir(workspace_dir);
-  std::filesystem::create_directories(dir / "objects");
-
   auto ws = std::unique_ptr<Workspace>(new Workspace());
-  ws->dir_ = dir.string();
+  ws->dir_ = workspace_dir;
   ws->impl_ = std::make_unique<Impl>();
-  ws->impl_->objects_dir = dir / "objects";
-
-  std::filesystem::path db_path = dir / "state.sqlite";
-  if (sqlite3_open(db_path.c_str(), &ws->impl_->db) != SQLITE_OK) {
-    throw std::runtime_error("Failed to open SQLite DB: " + db_path.string());
-  }
-  sqlite3_busy_timeout(ws->impl_->db, 5000);
-  exec_sql(ws->impl_->db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+  ws->impl_->connect(workspace_dir, /*create=*/true);
   exec_sql(ws->impl_->db, kSchemaSQL);
 
   ws->impl_->set_meta("binary_path", binary_path);
@@ -258,23 +271,10 @@ std::unique_ptr<Workspace> Workspace::create(const std::string& workspace_dir, c
 }
 
 std::unique_ptr<Workspace> Workspace::open(const std::string& workspace_dir) {
-  std::filesystem::path dir(workspace_dir);
-  std::filesystem::path db_path = dir / "state.sqlite";
-  if (!std::filesystem::exists(db_path)) {
-    throw std::runtime_error("Workspace not found: " + db_path.string());
-  }
-
   auto ws = std::unique_ptr<Workspace>(new Workspace());
-  ws->dir_ = dir.string();
+  ws->dir_ = workspace_dir;
   ws->impl_ = std::make_unique<Impl>();
-  ws->impl_->objects_dir = dir / "objects";
-  std::filesystem::create_directories(ws->impl_->objects_dir);
-
-  if (sqlite3_open(db_path.c_str(), &ws->impl_->db) != SQLITE_OK) {
-    throw std::runtime_error("Failed to open SQLite DB: " + db_path.string());
-  }
-  sqlite3_busy_timeout(ws->impl_->db, 5000);
-  exec_sql(ws->impl_->db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+  ws->impl_->connect(workspace_dir, /*create=*/false);
   return ws;
 }
 
@@ -318,7 +318,7 @@ std::string Workspace::put_blob(const std::vector<uint8_t>& raw) {
   {
     std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
     if (!ofs) {
-      throw std::runtime_error("Failed to create temp blob file: " + tmp_path.string());
+      throw std::runtime_error("Failed to create temp blob file: " + path_utf8(tmp_path));
     }
     if (!compressed.empty()) {
       ofs.write(reinterpret_cast<const char*>(compressed.data()), static_cast<std::streamsize>(compressed.size()));
@@ -327,7 +327,7 @@ std::string Workspace::put_blob(const std::vector<uint8_t>& raw) {
     if (!ofs) {
       std::error_code ec;
       std::filesystem::remove(tmp_path, ec);
-      throw std::runtime_error("Failed writing blob file: " + tmp_path.string());
+      throw std::runtime_error("Failed writing blob file: " + path_utf8(tmp_path));
     }
   }
   std::error_code rename_ec;

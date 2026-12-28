@@ -254,6 +254,7 @@ target.karyo/
 ├── state.sqlite   # Metadata, functions, CFGs, experiment DAG, metrics, audit log
 └── objects/       # Content-addressed zstd blobs (LLVM .bc, overlays, .obj)
 ```
+- **Workspace paths:** The Python and C++ APIs pass the workspace directory as UTF-8. `state.sqlite` and `objects/` must resolve under the same native directory, including on Windows. Opening a missing workspace must not create a database.
 - **Operations:** `checkpoint`, `experiment()`, `commit`, `rollback`, `branch`, `checkout`, `diff`.
 - **Metrics per commit:** `blocks`, `ir_insns`, `unresolved_indirect_jmps`, `mba_score`, `cyclomatic_complexity`, `equiv_status`.
 

@@ -191,6 +191,31 @@ def test_patch_raw_shim(tmp_path: Path) -> None:
     assert emu.final_regs["rbx"] == 0x1122334455667788
 
 
+def test_workspace_unicode_path_roundtrip(tmp_path: Path) -> None:
+    ws_dir = tmp_path / "静态分析 Δ" / "📂.karyo"
+    with pytest.raises(RuntimeError, match="Workspace not found") as exc:
+        karyo.open(ws_dir)
+    assert str(ws_dir) in str(exc.value)
+    assert not ws_dir.exists()
+
+    ws_dir.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="Workspace not found"):
+        karyo.open(ws_dir)
+    assert not any(ws_dir.iterdir())
+    ws_dir.rmdir()
+
+    data = b"workspace bytes"
+    project = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, data, ws_dir)
+    assert project.workspace_dir == str(ws_dir)
+    del project
+    assert (ws_dir / "state.sqlite").is_file()
+    assert any((ws_dir / "objects").glob("*.zst"))
+
+    reopened = karyo.open(ws_dir)
+    assert reopened.workspace_dir == str(ws_dir)
+    assert reopened.read_bytes(0x140001000, len(data)) == data
+
+
 def test_from_raw_code_reopen_roundtrip(tmp_path: Path) -> None:
     """Verify projects created with `karyo.from_raw_code()` reopen cleanly via `karyo.open()`."""
     code = bytes([0x48, 0x8D, 0x41, 0x05, 0xC3])  # lea rax, [rcx+5]; ret
