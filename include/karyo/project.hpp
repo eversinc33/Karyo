@@ -7,6 +7,7 @@
 #include <karyo/overlay.hpp>
 #include <karyo/pe_image.hpp>
 #include <karyo/pe_patcher.hpp>
+#include <karyo/trace_lifter.hpp>
 #include <karyo/types.hpp>
 #include <karyo/workspace.hpp>
 #include <karyo/smt_engine.hpp>
@@ -130,6 +131,22 @@ class Project {
   EmulationResult emulate_function(VA va, const OverlayMap* overlay = nullptr, const EmulationOptions& opts = {},
                                    const EmulationInputCase* input_case = nullptr) const;
 
+  /// Fast-forwards concrete execution via `MicroEmulator` (`fast_forward=true`) and captures a
+  /// `TraceSnapshot` (registers + active stack + writable sections + optional extra ranges).
+  TraceSnapshot capture_trace_snapshot(VA va, const OverlayMap* overlay = nullptr, const EmulationOptions& opts = {},
+                                       const EmulationInputCase* input_case = nullptr) const;
+
+  /// Runs concrete P-Code observation on `snap` using the project's shared `PCodeTraceCache`.
+  TraceObservationReport trace_observe(const TraceSnapshot& snap, const TraceStopSpec& stop,
+                                       const TraceObserverSpec& observer = {}, bool collect_builtins = true,
+                                       const std::vector<InjectSpec>& perturbations = {});
+
+  /// Runs lazy-taint symbolic trace slicing on `snap`, returning a `!karyo.trace_slice` `LiftedModule`.
+  TraceLiftResult lift_trace(const TraceSnapshot& snap, const TraceLiftOptions& opts);
+
+  /// Creates a copy-on-write `ConcreteForkOracle` bound to `snap` and the project's shared `PCodeTraceCache`.
+  std::unique_ptr<ConcreteForkOracle> create_concrete_oracle(const TraceSnapshot& snap);
+
   /// Runs VPC-sensitive concolic CFG exploration & specialization starting at `opts.entry_va`.
   ConcolicReport explore_concolic(const ConcolicOptions& opts, const OverlayMap* overlay = nullptr);
 
@@ -197,6 +214,7 @@ class Project {
   std::unique_ptr<Disassembler> disasm_;
   std::unique_ptr<LLVMLifter> lifter_;
   std::unique_ptr<ConcolicExplorer> concolic_explorer_;
+  std::shared_ptr<PCodeTraceCache> trace_cache_;
   std::unique_ptr<Workspace> workspace_;
 };
 

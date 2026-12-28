@@ -84,6 +84,11 @@ std::vector<uint8_t> LiftedModule::emit_coff_object(bool allow_preview) const {
         "LiftedModule::emit_coff_object: refusing to emit production COFF from preview-stubbed IR "
         "(pass allow_preview=true for decompiler preview only)");
   }
+  if (!allow_preview && mod_->getNamedMetadata(intrinsics::kMdTraceSlice) != nullptr) {
+    throw std::runtime_error(
+        "LiftedModule::emit_coff_object: refusing to emit production COFF from single-trace symbolic slice IR (!" +
+        intrinsics::kMdTraceSlice.str() + "; pass allow_preview=true for decompiler preview only)");
+  }
 
   // Refuse to compile incomplete IR containing live intrinsics forbidden in COFF codegen.
   if (!allow_preview) {

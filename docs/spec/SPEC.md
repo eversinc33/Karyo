@@ -71,7 +71,8 @@ karyo_base
  └── karyo_ir_analysis (read-only IR analysis)
       └── karyo_smt    (read-only Bitwuzla SMT)
            └── karyo_passes (lifter, COFF, 27 passes, CoBRA, ir_verbs)
-                └── karyo_concolic (+ karyo_emulator)
+                ├── karyo_concolic (+ karyo_emulator)
+                └── karyo_trace_lifter (+ karyo_emulator)
                      └── karyo_project (+ patcher, workspace, emulator)
 ```
 
@@ -84,6 +85,7 @@ karyo_base
   - `src/passes/`: `overlay_fold.cpp`, `stack_arena_promote.cpp`, `forward_alloca_loads.cpp`, `dead_alloca_stores.cpp`, `dead_alloca.cpp`, `fold_luts.cpp`, `fold_luts_analysis.cpp`, `fold_luts_fusion.cpp`, `localize_stack_frame.cpp`, `attach_provenance_allocas.cpp`, `compact_stack_frame.cpp`, `scalarize_allocas.cpp`.
   - `src/passes/` (cont.): `branch_cond_prop.cpp`, `branch_cond_prop_{cones,cfg}.cpp`, `mba_simplify.cpp`, `mba_split_limbs_and_ivs.cpp`, `reg_phi_passes.cpp`, `path_specialize.cpp`, `finite_set_prop.cpp`, `cone_eval.cpp`, `flag_compare_fold.cpp`, `ir_cleanup_passes.cpp`, `cfg_rewrite.cpp`, `indirect_branch_pass.cpp`, `opaque_predicate_pass.cpp`, `branch_comparison_pass.cpp`, `region_slice.cpp`, `loop_invariants.cpp`.
 - **`karyo_concolic` (`src/concolic/`):** `value_graph`, `eval_state`, `value_facts`, `eval_walk_env`, `block_eval`, `block_eval_mem`, `eval_walk`, `eval_walk_{join,calls}`, `eval_lift`, `state`, `post_opt`, `site_probe`, `explorer`.
+- **`karyo_trace_lifter` (`src/trace/`):** `pcode_cache`, `stepper`, `observers`, `taint_lift`, `concrete_oracle` — cached flat-POD SLEIGH P-Code concrete observer, lazy-taint straight-line LLVM trace slicer (`!karyo.trace_slice`), and COW 4KB-page perturbation oracle (`ConcreteForkOracle`).
 
 ---
 
@@ -197,8 +199,14 @@ Single semantic source of truth: **SLEIGH P-Code → Pre-LLVM Normalization → 
 
 #### `MicroEmulator` (Unicorn JIT)
 - Coalesced W^X mapping with ordered last-writer-wins `protect_ranges` (`"rwx"|"r-x"|"rw-"|"r--"|"---"`), 32-bit GDT `FS` TEB, `map_teb_peb`, and `noreturn` IAT halting via `lookup_win32_api`.
-- `break_on_pcs`, non-stopping `watch_pcs` (`BreakpointHit` GPR/`XMM` snapshots), `watch_write_ranges` (`mem_writes`), `watch_read_ranges` (`mem_reads`), `stop_after_indirect_jumps`, and `CpuidMap` parity with concolic.
-- `trace_truncated` signals the 250,000-entry `executed_pcs` cap; `record_trace=False` gives `<0.2s` VM layout discovery.
+- `break_on_pcs`, hit-counted `break_on_pc_hits` (`BreakpointHitSpec`), non-stopping `watch_pcs` (`BreakpointHit` GPR/`XMM` snapshots), `watch_write_ranges` (`mem_writes`), `watch_read_ranges` (`mem_reads`), `stop_after_indirect_jumps`, and `CpuidMap` parity with concolic.
+- `trace_truncated` signals the 250,000-entry `executed_pcs` cap; `fast_forward=True` skips global `UC_HOOK_BLOCK` and relies on Unicorn's native instruction-count limit for maximum JIT fast-forwarding into `TraceSnapshot`.
+
+#### `TraceLifter` & `ConcreteForkOracle` (`src/trace/`)
+- **Shared flat P-Code cache (`PCodeTraceCache`):** Lazily lifts, normalizes, and block-DCEs (`eliminate_dead_pcode_ops`) straight-line blocks into flat POD `FlatOp` arrays, sharing `eval_pure_pcode_op`/`eval_pure_pcode_op_apint` and `lower_pure_pcode_op` as the single semantic source of truth.
+- **Concrete observer (`TraceLifter::observe`):** Pure concrete stepping (~3.5M x86 insns/s warm) with zero LLVM allocation, built-in `ShiftSample` (including source operand `src`) / `MulCluster` / `pc_hit_counts` / `MemAccessSummary` aggregation, optional `perturbations` for differential observation, and event-masked `TraceObserverSpec` callbacks.
+- **Lazy-taint trace slicer (`TraceLifter::lift_trace`):** Emits straight-line LLVM IR only on tainted dataflow cones (byte-granular register/unique/memory taint composition, branchless `select` for tainted intra-instruction `CMOVcc`, immediate or delayed `at_step`/`at_pc` `Reg`/`Mem` injections, end-of-trace or mid-trace `RegAtPc`/`MemAtPc` captures, `BranchPolicy::{FreezeConcrete,AssertGuard,WarnAndFreeze,StopOnSymBranch}`, `MemoryTaintPolicy::{ConcreteAddrOnly,TrackByteRange}`), optionally optimized via `instcombine<max-iterations=8;no-verify-fixpoint>,simplifycfg,dce,adce`, and tagged with `!karyo.trace_slice`.
+- **COW concrete oracle & slice verifier (`ConcreteForkOracle`, `eval_trace_slice`, `verify_trace_slice_against_oracle`):** 4KB copy-on-write paged working memory with in-RAM `advance_to`/`snapshot` checkpointing and $O(|\text{dirty pages}|)$ rollback across `eval` / `eval_batch` differential probes (`xor_delta`, `RegAtPc`/`MemAtPc`), plus concrete LLVM slice evaluation reusing `ir_semantics` to detect symbolic-branch drift.
 
 #### IR Forensics & Project Discovery
 - **`karyo_ir_analysis` (`ir_diagnostics.hpp`, `const llvm::Module&`):**
@@ -215,7 +223,7 @@ Single semantic source of truth: **SLEIGH P-Code → Pre-LLVM Normalization → 
 
 ### 4.6 COFF Emission & PE Binary Patching
 - **COFF Codegen (`coff_codegen.cpp`):** Relocatable `.obj` with `__chkstk`/`_chkstk`, symbolizing `addrspace(1)` constants across `inttoptr`/`GEP`/arith/`select`/atomics/`MemIntrinsic`s to `__karyo_va_<hex>` / `__karyo_iat_<name>` globals for true COFF relocations.
-- **Preview Firewall:** `emit_coff_object(allow_preview=false)` (enforced by `patch_binary` and `verify_by_emulation`) refuses `!karyo.preview_stubbed` and forbidden intrinsics (`jump_indirect`, `unexplored`, `clobber_reg.*`, `entry_reg`, `sys_insn`, `userop.*`). Opt-in `allow_preview=true` clones, runs `strip_site_bundles` + `stub_open_sites_for_preview(zero_clobber_regs=true)`, verifies, and emits preview COFF.
+- **Preview & Trace-Slice Firewall:** `emit_coff_object(allow_preview=false)` (enforced by `patch_binary` and `verify_by_emulation`) refuses `!karyo.preview_stubbed`, `!karyo.trace_slice` (both propagated across `link`, `from_ir_like`, and `extract_region`), and forbidden intrinsics (`jump_indirect`, `unexplored`, `clobber_reg.*`, `entry_reg`, `sys_insn`, `userop.*`). Opt-in `allow_preview=true` clones, runs `strip_site_bundles` + `stub_open_sites_for_preview(zero_clobber_regs=true)`, verifies, and emits preview COFF.
 - **Shims & Stubs (`pe_runtime_stubs.cpp`):** Zydis ABI adapters (`.pdata`/`UNWIND_INFO` on x64, `ret N` on x86), `__chkstk`/`memcpy`/`memmove`/`memset`/`call_indirect`/`fastfail` stubs, and `karyo.raw_state_abi` alignment with `use_raw_state_shim`.
 - **Mini-Linker & Detours (`pe_patcher.cpp`):** Injects `.karyo` section or fills `wipe_ranges` (dead VM/dispatcher bodies minus detour/patch/import slots), prioritizes `global_syms` over `__karyo_va_<hex>`, resolves `REL32`/`ADDR64`/`DIR32`, preserves `FF 15` `import_rewrites` via Zydis, emits `.reloc` only for in-image targets, and patches entry detours.
 
@@ -236,7 +244,8 @@ target.karyo/
 ## 6. Agent-First Interface (OOP Python API + `SKILL.md`)
 
 No MCP, no CLI—agents use `import karyo` (`python/karyo/`):
-- **`project.py` (`Project`):** `create(..., discover_functions=...)`, `imports` (`stub_va`), `iat_callee_effects`, `pdata_callees_in_range`, `external_ranges_from_pdata`, `call_graph`, `func_containing`, `emulate(..., input_case=..., protect_ranges=..., cpuid=...)`.
+- **`project.py` (`Project`):** `create(..., discover_functions=...)`, `imports` (`stub_va`), `iat_callee_effects`, `pdata_callees_in_range`, `external_ranges_from_pdata`, `call_graph`, `func_containing`, `emulate(..., input_case=..., protect_ranges=..., cpuid=..., fast_forward=..., break_on_pc_hits=...)`, `capture_trace_snapshot`, `trace_observe`, `lift_trace`, `concrete_oracle`.
+- **`trace.py`:** `TraceSnapshot` (`find_value`), `InjectSpec` (`.reg`/`.mem`, `at_step`/`at_pc`/`xor_delta`), `CaptureSpec` (`.reg`/`.mem`/`.reg_at_pc`/`.mem_at_pc`), `TraceStopSpec`, `TraceObservationReport`, `TraceLiftResult` (`eval_concrete`, `verify_against_oracle`), `ConcreteForkOracle` (`advance_to`, `snapshot`, `eval`, `eval_batch`), `BreakpointHitSpec`.
 - **`function.py` (`Function`):** Lifting, isolated `replace_ir`, `compile_coff(out_path=None, *, allow_preview=False)`, `emulate`, `verify_by_emulation` (`VectorDiffResult`).
 - **`ir.py` (`LiftedIR`):**
   - Composition & queries: `clone()`, `link(..., internalize=, always_inline=)` (rollback-safe, metadata/taint-preserving), `image_bounds`, `external_call_targets`, metadata-only `inspect_blocks()`, forensic helpers, cached `ir.graph()` (`IRGraph`), `dominates`, `eval_boolean_cone`.

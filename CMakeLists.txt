@@ -252,12 +252,29 @@ target_link_libraries(karyo_concolic
 )
 karyo_configure_lib(karyo_concolic)
 
+add_library(karyo_trace_lifter STATIC
+  src/trace/pcode_cache.cpp
+  src/trace/stepper.cpp
+  src/trace/observers.cpp
+  src/trace/taint_lift.cpp
+  src/trace/concrete_oracle.cpp
+)
+target_link_libraries(karyo_trace_lifter
+  PUBLIC
+    karyo_passes
+    karyo_ir_analysis
+    karyo_emulator
+    karyo_base
+)
+karyo_configure_lib(karyo_trace_lifter)
+
 add_library(karyo_project STATIC
   src/project.cpp
 )
 target_link_libraries(karyo_project
   PUBLIC
     karyo_concolic
+    karyo_trace_lifter
     karyo_patcher
     karyo_emulator
     karyo_workspace
@@ -351,6 +368,7 @@ if(KARYO_BUILD_TESTS)
     tests/cpp/test_ir_diag_loads.cpp
     tests/cpp/test_project_discovery.cpp
     tests/cpp/test_region_slice_and_loop_invariants.cpp
+    tests/cpp/test_trace_lifter.cpp
     tests/cpp/test_general_pass_upgrades.cpp
   )
   add_dependencies(karyo_tests karyo_test_pass_plugin)

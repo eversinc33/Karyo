@@ -41,7 +41,7 @@ Prefer running Karyo inside Docker so LLVM 19, LIEF, Zydis, Unicorn, Bitwuzla, a
 ## 1. Progressive Disclosure Workflow (Save Context Tokens)
 
 Never dump raw disassembly or full LLVM IR for an entire binary. Follow this ladder, unless the user mentioned a specific function target to investigate:
-1. **Initialize / Open Workspace:** `proj = karyo.create("target.exe", "target.karyo")` (or `karyo.open("target.karyo")`).
+1. **Initialize / Open Workspace:** `proj = karyo.create("target.exe", "target.karyo")` (or `karyo.open("target.karyo")`). If initial load time is slow (e.g., multi-MB packed/VM binaries such as VMProtect, CodeVirtualizer, or Enigma where upfront static function discovery scans large obfuscated sections), disable function discovery with `karyo.create("target.exe", "target.karyo", discover_functions=False)` — `proj.entry_point`, `proj.pdata_entries`, `proj.add_function(va)`, `proj.emulate(...)`, and `proj.explore_concolic(...)` all work without upfront discovery.
 2. **Triage First:** Call `proj.triage(limit=10)` to rank functions by `obfuscation_score` (cyclomatic complexity, indirect branches, dispatcher fan-in, bitwise/MBA ratio).
 3. **Inspect Structure & Prologues:** Call `proj.show_disassembly(va, mode="linear"|"cfg")` and `proj.find_bytes(b"\xf0\x0f\xb1", section=".text")` to inspect function prologues, `VMENTER` thunks, dispatchers, and VM handlers.
 4. **Inspect Structure Before IR:** Call `fn.cfg().outline()` for compact block/edge JSON before lifting.
@@ -53,6 +53,7 @@ Never dump raw disassembly or full LLVM IR for an entire binary. Follow this lad
 
 | Symptom | Likely Cause | Karyo Primitive / Next Step |
 | --- | --- | --- |
+| Slow `karyo.create(...)` load time on large/VM binaries | Upfront static function discovery scans multi-MB VM/protector sections | Pass `discover_functions=False` to `karyo.create("target.exe", "target.karyo", discover_functions=False)` and target functions directly via `proj.entry_point`, `proj.pdata_entries`, `proj.add_function(va)`, `proj.emulate(...)`, or `proj.explore_concolic(...)` |
 | Exploration stops on an early indirect jump/call (`target_kind="symbolic"`) | Expression exceeds fast pre-LLVM P-Code `ValueFacts` budget (e.g., large MBA/hash/table cone) | Lift with `ConcolicPostOptSpec(level="minimal", keep_site_bundles=True)`, simplify `dev.ir` with LLVM passes (`mba_simplify`, `fold_luts`, `O3`, or a custom pass / `load_pass_plugin`), then continue via `dev.resume(resume_ir=ir, ...)` (do **not** guess constants via random sampling) |
 | Multi-way / obfuscated comparison cone stays symbolic on a site | Multiple predicates or a small-domain input feed a complex arithmetic/table/hash mixing cone | Evaluate bounded boolean/predicate cones on lifted IR via `ir.eval_boolean_cone(...)`, `passes.FiniteSetProp`, `passes.FoldLuts`, or a custom IR pass, then pass resolved targets via `dev.resume(site_targets=..., ...)` |
 | Hash-obfuscated equality compares block branch or loop folding | Bounded-domain hash checks, redundant implied hash guards, or 64-bit one-way hash compares against constant digests | Let `passes.BranchCondProp` (exhaustive narrow-domain `icmp` inversion, equality-conditioned `select`-arm folding, and implied-equality logic collapse) handle bounded and redundant hash checks first; if 64-bit one-way hash compares against unknown constants remain, write a small target-specific LLVM pass plugin (`karyo.load_pass_plugin(...)`) with an analyst-supplied constant dictionary and compose it in `ir.run_passes(...)` or `ir.prove_loop_invariants(pipeline=...)` |
@@ -68,8 +69,9 @@ Never dump raw disassembly or full LLVM IR for an entire binary. Follow this lad
 import karyo
 from karyo import passes
 
-# Open or create workspace
+# Open or create workspace (pass `discover_functions=False` if load time is slow on large/VM binaries)
 proj = karyo.create("sample.exe", "sample.karyo")
+# proj = karyo.create("sample.exe", "sample.karyo", discover_functions=False)
 # proj = karyo.open("sample.karyo")
 
 # Triage obfuscated functions
@@ -256,9 +258,48 @@ emu = proj.emulate(
     max_write_events=30000,
     max_read_events=30000,
     capture_read_regs=False,  # set True to populate `regs` on each `MemReadEvent` (mirrors `capture_write_regs`)
+    fast_forward=False,       # set True (with record_trace=False) to skip global UC_HOOK_BLOCK for maximum JIT speed
+    break_on_pc_hits=[karyo.BreakpointHitSpec(target_va, stop_on_hit=5)],  # stop on Nth hit of target_va
     max_insns=50000,
 )
 # Read deobfuscated registers from `emu.bp_hits[0].regs`, write events from `emu.mem_writes`, and pre-read events (`addr`, `pc`, `size`, `value`, `step`, `regs`) from `emu.mem_reads`!
+
+# 2b. Fast Trace Slicing & Perturbation (`capture_trace_snapshot` -> `trace_observe` / `lift_trace` / `concrete_oracle`)
+# Use when a VM / crypto loop executes millions of instructions on fixed bytecode and static CFG devirtualization is overkill:
+snap = proj.capture_trace_snapshot(
+    entry_va,
+    regs={"rcx": in_va, "rdx": out_va},
+    break_on_pc_hits=[karyo.BreakpointHitSpec(round_header_va, stop_on_hit=1)],
+    max_insns=20_000_000,
+    stub_iat=True,
+)
+obs = proj.trace_observe(snap, karyo.TraceStopSpec(max_steps=5_000_000, stop_pcs=[round_end_va]), collect_builtins=True)
+# Built-in `obs.shifts` (with `.src`), `obs.mul_clusters`, `obs.pc_hit_counts`, `obs.mem_summary`, plus optional
+# `perturbations=[InjectSpec.reg(..., xor_delta=True, at_pc=...)]` for differential blinding/sensitivity checks.
+res = proj.lift_trace(
+    snap,
+    injects=[
+        karyo.InjectSpec.reg("x", "rax", bit_width=64),
+        karyo.InjectSpec.mem("k", key_va, bit_width=64, at_step=inj_step),
+    ],
+    captures=[
+        karyo.CaptureSpec.reg("out", "rdx", bit_width=64),
+        karyo.CaptureSpec.reg_at_pc("mid_s0", pc0, "r10", min_step=cap_min),
+    ],
+    stop=karyo.TraceStopSpec(max_steps=5_000_000, stop_pcs=[round_end_va]),
+    branch_policy="warn_and_freeze",  # or "freeze_concrete" | "assert_guard" | "stop_on_sym_branch"
+    optimize_ir=True,
+)
+# `res.ir` is a straight-line `!karyo.trace_slice` LiftedIR (`res.ir.is_trace_slice == True`):
+# compatible with `SmtEngine`, LLVM passes, `res.eval_concrete(args)`, `res.verify_against_oracle(...)`, and
+# `res.ir.emit_coff(allow_preview=True)`, while production COFF/patching refuse it!
+oracle = proj.concrete_oracle(snap)
+oracle.advance_to(karyo.TraceStopSpec(max_steps=inj_step))  # advance once in RAM; `oracle.snapshot()` inspects checkpoint
+outs = oracle.eval_batch(
+    [[karyo.InjectSpec.reg("dx", "rax", concrete_value=1 << b, xor_delta=True)] for b in range(64)],
+    [karyo.CaptureSpec.reg_at_pc("s0", pc0, "r10"), karyo.CaptureSpec.reg_at_pc("s1", pc1, "r15")],
+    karyo.TraceStopSpec(max_steps=window_steps),
+)  # 4KB COW dirty-page rollback reuses one snapshot & shared P-Code cache across all probes!
 
 # 3. VPC-Sensitive Concolic Devirtualization (`explore_concolic` or shared-cache `explore_concolic_batch`)
 with proj.experiment("concolic_devirt") as exp:

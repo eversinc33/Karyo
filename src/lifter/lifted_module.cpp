@@ -620,9 +620,11 @@ void LiftedModule::link(const LiftedModule& other, bool internalize, bool always
   materialize_local_frame_metadata(*mod_);
   materialize_local_frame_metadata(*src_mod);
 
-  // Preserve preview-stubbed taint whenever either source or destination carries `!karyo.preview_stubbed`.
+  // Preserve preview-stubbed and trace-slice taint whenever either source or destination carries them.
   const bool merged_preview_stubbed = (mod_->getNamedMetadata(intrinsics::kMdPreviewStubbed) != nullptr) ||
                                       (src_mod->getNamedMetadata(intrinsics::kMdPreviewStubbed) != nullptr);
+  const bool merged_trace_slice = (mod_->getNamedMetadata(intrinsics::kMdTraceSlice) != nullptr) ||
+                                  (src_mod->getNamedMetadata(intrinsics::kMdTraceSlice) != nullptr);
 
   // Clear named metadata that will be re-emitted deduplicated after linking.
   if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdExternSyms)) mod_->eraseNamedMetadata(nmd);
@@ -631,6 +633,8 @@ void LiftedModule::link(const LiftedModule& other, bool internalize, bool always
   if (auto* nmd = src_mod->getNamedMetadata(intrinsics::kMdImageBounds)) src_mod->eraseNamedMetadata(nmd);
   if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdPreviewStubbed)) mod_->eraseNamedMetadata(nmd);
   if (auto* nmd = src_mod->getNamedMetadata(intrinsics::kMdPreviewStubbed)) src_mod->eraseNamedMetadata(nmd);
+  if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdTraceSlice)) mod_->eraseNamedMetadata(nmd);
+  if (auto* nmd = src_mod->getNamedMetadata(intrinsics::kMdTraceSlice)) src_mod->eraseNamedMetadata(nmd);
 
   // Keep destination's primary entry function uniquely marked when destination already has definitions.
   if (!dst_defined_names.empty()) {
@@ -718,6 +722,10 @@ void LiftedModule::link(const LiftedModule& other, bool internalize, bool always
     auto* nmd = mod_->getOrInsertNamedMetadata(intrinsics::kMdPreviewStubbed);
     nmd->addOperand(llvm::MDNode::get(*ctx_, {llvm::MDString::get(*ctx_, "preview_only")}));
   }
+  if (merged_trace_slice) {
+    auto* nmd = mod_->getOrInsertNamedMetadata(intrinsics::kMdTraceSlice);
+    nmd->addOperand(llvm::MDNode::get(*ctx_, {llvm::MDString::get(*ctx_, "single_trace")}));
+  }
 
   if (merged_hi > merged_lo) {
     set_image_bounds(merged_lo, merged_hi);
@@ -785,7 +793,16 @@ std::unique_ptr<LiftedModule> LiftedModule::from_ir_like(const LiftedModule& ori
     auto* nmd = mod->mod_->getOrInsertNamedMetadata(intrinsics::kMdPreviewStubbed);
     nmd->addOperand(llvm::MDNode::get(*mod->ctx_, {llvm::MDString::get(*mod->ctx_, "preview_only")}));
   }
+  if (orig.mod_ && orig.mod_->getNamedMetadata(intrinsics::kMdTraceSlice) != nullptr &&
+      mod->mod_->getNamedMetadata(intrinsics::kMdTraceSlice) == nullptr) {
+    auto* nmd = mod->mod_->getOrInsertNamedMetadata(intrinsics::kMdTraceSlice);
+    nmd->addOperand(llvm::MDNode::get(*mod->ctx_, {llvm::MDString::get(*mod->ctx_, "single_trace")}));
+  }
   return mod;
+}
+
+bool LiftedModule::is_trace_slice() const {
+  return mod_ && mod_->getNamedMetadata(intrinsics::kMdTraceSlice) != nullptr;
 }
 
 IRMetrics LiftedModule::metrics() const {

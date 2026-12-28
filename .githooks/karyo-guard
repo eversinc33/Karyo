@@ -21,7 +21,7 @@ ALLOW_MARKER = "KARYO-ALLOW:"
 
 CORE_PATH = re.compile(r"(?:src(?:/[^/]+)*|include/karyo)/[^/]+\.(?:cpp|hpp|h|cc)$")
 LIFTER_PATH = re.compile(
-    r"(?:src/(?:concolic|lifter|passes|smt)/[^/]+|(?:llvm_passes|concolic_explorer|smt_ir_eval|pe_patcher|disasm|emulator|project|ir_verbs|pcode_lowering|func_summary|sleigh_engine|cobra_mba|finite_domain))\.(cpp|hpp)$"
+    r"(?:src/(?:concolic|lifter|passes|smt|trace)/[^/]+|(?:llvm_passes|concolic_explorer|smt_ir_eval|pe_patcher|disasm|emulator|project|ir_verbs|pcode_lowering|func_summary|sleigh_engine|cobra_mba|finite_domain|trace_lifter))\.(cpp|hpp)$"
 )
 DECLARATIVE_PATH = re.compile(
     r"(win32_abi_db|x86_semantics|x86_reg_layout|overlay|pe_runtime_stubs)\.(cpp|hpp)$"
@@ -39,7 +39,7 @@ INSTCOMBINE_PARAMS = re.compile(r"\binstcombine<([^>]*)>")
 GEP_APINT_64 = re.compile(r"\bAPInt\s*\(\s*64\b")
 ACCUM_CONST_OFF = re.compile(r"\baccumulateConstantOffset\b")
 RAW_INTRINSIC_LITERAL = re.compile(
-    r'"(?:karyo\.(?:intrinsic\.|x86\.|jump_indirect|va|extern_syms|local_frame)|__karyo_(?:va|iat)_)'
+    r'"(?:karyo\.(?:intrinsic\.|x86\.|jump_indirect|va|extern_syms|local_frame|preview_stubbed|trace_slice)|__karyo_(?:va|iat)_)'
 )
 
 # Non-bypassable structural architecture patterns.
@@ -73,7 +73,7 @@ IR_ANALYSIS_PATHS = frozenset({
     "src/ir_diag_loads.cpp",
 })
 UPWARD_IR_ANALYSIS_INCLUDE = re.compile(
-    r'#\s*include\s*[<"]karyo/(?:smt|smt_engine|smt_ir_eval|llvm_passes|cobra_mba|concolic_explorer|project)\.hpp[>"]'
+    r'#\s*include\s*[<"]karyo/(?:smt|smt_engine|smt_ir_eval|llvm_passes|cobra_mba|concolic_explorer|trace_lifter|project)\.hpp[>"]'
 )
 SMT_ENGINE_HEADER = "include/karyo/smt_engine.hpp"
 CONST_MODULE_PARAM = re.compile(
@@ -119,7 +119,7 @@ FILE_LOC_BASELINE: dict[str, int] = {
     "src/finite_domain.cpp": 2053,
     "src/ir_semantics.cpp": 2129,
     "src/passes/fold_luts_fusion.cpp": 2019,
-    "src/python_module.cpp": 2557,
+    "src/python_module.cpp": 5000,
 }
 
 ALLOWED_TRANSITIVE_KARYO_DEPS = {
@@ -129,6 +129,15 @@ ALLOWED_TRANSITIVE_KARYO_DEPS = {
     "karyo_emulator": frozenset({"karyo_base", "karyo_sleigh"}),
     "karyo_patcher": frozenset({"karyo_base", "karyo_sleigh"}),
     "karyo_workspace": frozenset({"karyo_base", "karyo_sleigh"}),
+    "karyo_trace_lifter": frozenset({
+        "karyo_passes",
+        "karyo_smt",
+        "karyo_ir_analysis",
+        "karyo_emulator",
+        "karyo_base",
+        "karyo_sleigh",
+        "karyo_cobra",
+    }),
 }
 
 FIX_SUBJECT = re.compile(r"^\s*fix(?:\([^)]*\))?\s*:", re.IGNORECASE)

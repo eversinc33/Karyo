@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Union
 import warnings
 
 from ._native_loader import _native
@@ -11,6 +11,20 @@ from .experiment import Experiment
 from .function import Function
 from .ir import LiftedIR
 from .overlay import OverlayMap
+from .trace import (
+    CaptureSpec,
+    ConcreteForkOracle,
+    InjectSpec,
+    TraceLiftResult,
+    TraceObservationReport,
+    TraceSnapshot,
+    TraceStopSpec,
+    _to_native_branch_policy,
+    _to_native_capture,
+    _to_native_inject,
+    _to_native_mem_policy,
+    _to_native_stop,
+)
 from .types import (
     CallEffect,
     ConcolicConfig,
@@ -314,6 +328,8 @@ class Project:
         watch_read_ranges: Optional[Sequence[tuple[int, int]]] = None,
         max_read_events: int = 4096,
         capture_read_regs: bool = False,
+        fast_forward: bool = False,
+        break_on_pc_hits: Optional[Sequence[Any]] = None,
     ) -> EmulationResult:
         va = self._resolve_va(va_or_fn)
         ov_handle = overlay._handle if overlay is not None else None
@@ -342,7 +358,126 @@ class Project:
             list(watch_read_ranges) if watch_read_ranges is not None else None,
             max_read_events,
             bool(capture_read_regs),
+            bool(fast_forward),
+            list(break_on_pc_hits) if break_on_pc_hits is not None else None,
         )
+
+    def capture_trace_snapshot(
+        self,
+        va_or_fn: Union[int, str, Function],
+        *,
+        regs: Optional[Dict[str, int]] = None,
+        stop_va: Optional[int] = None,
+        max_insns: int = 100000,
+        snapshot_ranges: Optional[Sequence[tuple[int, int]]] = None,
+        overlay: Optional[OverlayMap] = None,
+        stack_args: Optional[Sequence[int]] = None,
+        stub_iat: bool = False,
+        map_teb_peb: bool = True,
+        stack_base_override: Optional[int] = None,
+        break_on_pcs: Optional[Sequence[int]] = None,
+        break_on_pc_hits: Optional[Sequence[Any]] = None,
+        watch_pcs: Optional[Sequence[int]] = None,
+        max_bp_hits: int = 256,
+        input_case: Optional[InputCase] = None,
+        cpuid: Optional[Dict[Union[int, tuple[int, int]], Sequence[int]]] = None,
+        protect_ranges: Optional[Sequence[tuple[int, int, str]]] = None,
+    ) -> TraceSnapshot:
+        """Fast-forward concrete execution and capture a `TraceSnapshot` (regs + stack + writable sections)."""
+        va = self._resolve_va(va_or_fn)
+        ov_handle = overlay._handle if overlay is not None else None
+        native_snap = self._handle.capture_trace_snapshot(
+            va,
+            ov_handle,
+            regs,
+            stop_va,
+            max_insns,
+            list(snapshot_ranges) if snapshot_ranges is not None else None,
+            stack_args,
+            stub_iat,
+            bool(map_teb_peb),
+            stack_base_override,
+            list(break_on_pcs) if break_on_pcs is not None else None,
+            list(break_on_pc_hits) if break_on_pc_hits is not None else None,
+            list(watch_pcs) if watch_pcs is not None else None,
+            max_bp_hits,
+            input_case,
+            cpuid,
+            protect_ranges,
+            None,
+        )
+        return TraceSnapshot(native_snap)
+
+    def trace_observe(
+        self,
+        snapshot: TraceSnapshot,
+        stop: Optional[TraceStopSpec] = None,
+        *,
+        collect_builtins: bool = True,
+        event_mask: int = 0,
+        watch_pcs: Optional[Sequence[int]] = None,
+        on_event: Optional[Callable[[Any], None]] = None,
+        perturbations: Sequence[Any] = (),
+    ) -> TraceObservationReport:
+        """Run concrete P-Code observation on `snapshot` using the project's shared P-Code cache."""
+        snap_handle = snapshot._handle if isinstance(snapshot, TraceSnapshot) else snapshot
+        native_stop = _to_native_stop(stop)
+        obs = None
+        if event_mask != 0 or watch_pcs is not None:
+            obs = _native.TraceObserverSpec()
+            obs.event_mask = int(event_mask)
+            if watch_pcs is not None:
+                obs.watch_pcs = [int(pc) for pc in watch_pcs]
+        native_perts = [_to_native_inject(p) for p in perturbations]
+        return self._handle.trace_observe(
+            snap_handle,
+            native_stop,
+            obs,
+            bool(collect_builtins),
+            on_event,
+            native_perts,
+        )
+
+    def lift_trace(
+        self,
+        snapshot: TraceSnapshot,
+        injects: Sequence[InjectSpec] = (),
+        captures: Sequence[CaptureSpec] = (),
+        stop: Optional[TraceStopSpec] = None,
+        *,
+        branch_policy: Union[str, Any] = "warn_and_freeze",
+        mem_policy: Union[str, Any] = "track_byte_range",
+        optimize_ir: bool = True,
+        function_name: str = "trace_slice",
+        collect_builtin_observers: bool = False,
+        event_mask: int = 0,
+        watch_pcs: Optional[Sequence[int]] = None,
+        on_event: Optional[Callable[[Any], None]] = None,
+    ) -> TraceLiftResult:
+        """Run lazy-taint symbolic trace slicing on `snapshot`, returning a `!karyo.trace_slice` `LiftedIR`."""
+        snap_handle = snapshot._handle if isinstance(snapshot, TraceSnapshot) else snapshot
+        opts = _native.TraceLiftOptions()
+        opts.injects = [_to_native_inject(x) for x in injects]
+        opts.captures = [_to_native_capture(x) for x in captures]
+        opts.stop = _to_native_stop(stop)
+        opts.branch_policy = _to_native_branch_policy(branch_policy)
+        opts.mem_policy = _to_native_mem_policy(mem_policy)
+        opts.optimize_ir = bool(optimize_ir)
+        opts.function_name = str(function_name)
+        opts.collect_builtin_observers = bool(collect_builtin_observers)
+        if event_mask != 0 or watch_pcs is not None:
+            obs = _native.TraceObserverSpec()
+            obs.event_mask = int(event_mask)
+            if watch_pcs is not None:
+                obs.watch_pcs = [int(pc) for pc in watch_pcs]
+            opts.observer = obs
+        native_res = self._handle.lift_trace(snap_handle, opts, on_event)
+        return TraceLiftResult._from_native(native_res)
+
+    def concrete_oracle(self, snapshot: TraceSnapshot) -> ConcreteForkOracle:
+        """Create a copy-on-write `ConcreteForkOracle` bound to `snapshot` and the shared P-Code cache."""
+        snap_handle = snapshot._handle if isinstance(snapshot, TraceSnapshot) else snapshot
+        return ConcreteForkOracle(self._handle.create_concrete_oracle(snap_handle))
 
     def _build_concolic_result(
         self,

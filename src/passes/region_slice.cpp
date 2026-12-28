@@ -874,10 +874,14 @@ RegionSliceResult extract_block_region(const llvm::Function& src_fn, Arch arch, 
     cloned_ret->eraseFromParent();
   }
 
-  // Propagate `!karyo.preview_stubbed` taint and matching `!karyo.extern_syms` entries.
+  // Propagate `!karyo.preview_stubbed` and `!karyo.trace_slice` taint and matching `!karyo.extern_syms` entries.
   if (src_mod->getNamedMetadata(intrinsics::kMdPreviewStubbed) != nullptr) {
     auto* nmd = tmp_mod->getOrInsertNamedMetadata(intrinsics::kMdPreviewStubbed);
     nmd->addOperand(llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "preview_only")}));
+  }
+  if (src_mod->getNamedMetadata(intrinsics::kMdTraceSlice) != nullptr) {
+    auto* nmd = tmp_mod->getOrInsertNamedMetadata(intrinsics::kMdTraceSlice);
+    nmd->addOperand(llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "single_trace")}));
   }
   copy_matching_extern_syms(*src_mod, *tmp_mod);
 

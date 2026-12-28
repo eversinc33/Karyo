@@ -424,6 +424,11 @@ class LiftedIR:
         """Returns sorted unique target VAs called via `@__karyo_va_<hex>` or custom external symbols."""
         return self._handle.external_call_targets()
 
+    @property
+    def is_trace_slice(self) -> bool:
+        """True iff this module carries `!karyo.trace_slice` metadata (single-trace symbolic slice)."""
+        return bool(self._handle.is_trace_slice)
+
     def verify(self) -> tuple[bool, str]:
         return self._handle.verify()
 

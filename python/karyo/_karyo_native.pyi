@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Final, Iterable, List, Optional, Sequence, Tuple, Union
+from enum import Enum
+from typing import Any, Callable, Dict, Final, Iterable, List, Optional, Sequence, Tuple, Union
 
 
 class DispatcherInfo:
@@ -119,6 +120,40 @@ class BreakpointHit:
     step: Final[int]
     pc: Final[int]
     regs: Final[Dict[str, int]]
+
+
+class BreakpointHitSpec:
+    pc: int
+    stop_on_hit: int
+    def __init__(self, pc: int = 0, stop_on_hit: int = 1) -> None: ...
+
+
+class EmulationOptions:
+    initial_regs: Dict[str, int]
+    stack_args: List[int]
+    stop_va: Optional[int]
+    max_insns: int
+    record_trace: bool
+    count_insns: bool
+    fast_forward: bool
+    stub_iat: bool
+    snapshot_ranges: List[Tuple[int, int]]
+    map_teb_peb: bool
+    stack_base_override: Optional[int]
+    watch_write_ranges: List[Tuple[int, int]]
+    max_write_events: int
+    watch_read_ranges: List[Tuple[int, int]]
+    max_read_events: int
+    stop_after_indirect_jumps: int
+    break_on_pcs: List[int]
+    break_on_pc_hits: List[BreakpointHitSpec]
+    watch_pcs: List[int]
+    max_bp_hits: int
+    capture_write_regs: bool
+    capture_read_regs: bool
+    cpuid: Dict[Union[int, Tuple[int, int]], Tuple[int, int, int, int]]
+    protect_ranges: List[Tuple[int, int, str]]
+    def __init__(self) -> None: ...
 
 
 class EmulationResult:
@@ -628,6 +663,7 @@ class LiftedModule:
     def extern_symbols(self) -> Dict[str, int]: ...
     def verify(self) -> Tuple[bool, str]: ...
     def emit_coff(self, allow_preview: bool = False) -> bytes: ...
+    is_trace_slice: Final[bool]
     def inspect_blocks(self, ir_version: Optional[int] = None) -> List[IRBasicBlock]: ...
     def fold_load_const(self, bb_index: int, inst_index: int, value: int) -> bool: ...
     def fold_table_load(
@@ -739,6 +775,319 @@ class LiftedModule:
     def run_passes(self, pipeline: str, overlay: Optional[OverlayMap] = None) -> IRMetrics: ...
 
 
+class TraceEventKind(Enum):
+    Step: int
+    PcHit: int
+    Shift: int
+    Mul: int
+    MemRead: int
+    MemWrite: int
+    Branch: int
+    IndirectJump: int
+
+
+def trace_event_bit(kind: TraceEventKind) -> int: ...
+
+
+class InjectKind(Enum):
+    Reg: int
+    Mem: int
+
+
+class CaptureKind(Enum):
+    Reg: int
+    Mem: int
+    RegAtPc: int
+    MemAtPc: int
+
+
+class BranchPolicy(Enum):
+    FreezeConcrete: int
+    AssertGuard: int
+    WarnAndFreeze: int
+    StopOnSymBranch: int
+
+
+class MemoryTaintPolicy(Enum):
+    ConcreteAddrOnly: int
+    TrackByteRange: int
+
+
+class TraceEvent:
+    kind: Final[TraceEventKind]
+    step: Final[int]
+    pc: Final[int]
+    addr: Final[int]
+    val: Final[int]
+    aux: Final[int]
+    width_bytes: Final[int]
+    is_tainted: Final[bool]
+    branch_taken: Final[bool]
+    def __init__(self) -> None: ...
+
+
+class TraceObserverSpec:
+    event_mask: int
+    watch_pcs: List[int]
+    def __init__(self) -> None: ...
+
+
+class ShiftSample:
+    step: Final[int]
+    pc: Final[int]
+    amount: Final[int]
+    is_right: Final[bool]
+    is_signed: Final[bool]
+    src: Final[int]
+    width_bytes: Final[int]
+
+
+class MulCluster:
+    start_step: Final[int]
+    end_step: Final[int]
+    mul_count: Final[int]
+    first_pc: Final[int]
+
+
+class MemAccessSummary:
+    min_addr: Final[int]
+    max_addr: Final[int]
+    reads: Final[int]
+    writes: Final[int]
+
+
+class TraceObservationReport:
+    steps_executed: Final[int]
+    unique_pcs: Final[int]
+    final_pc: Final[int]
+    stop_reason: Final[str]
+    final_regs: Final[Dict[str, int]]
+    shifts: Final[List[ShiftSample]]
+    mul_clusters: Final[List[MulCluster]]
+    pc_hit_counts: Final[Dict[int, int]]
+    mem_summary: Final[MemAccessSummary]
+    custom_events: Final[List[TraceEvent]]
+
+
+class InjectSpec:
+    name: str
+    kind: InjectKind
+    reg_name: str
+    addr: int
+    bit_width: int
+    concrete_value: int
+    override_snapshot: bool
+    at_step: int
+    at_pc: Optional[int]
+    at_pc_hit: int
+    xor_delta: bool
+    def __init__(
+        self,
+        name: str = "",
+        kind: InjectKind = ...,
+        reg_name: str = "",
+        addr: int = 0,
+        bit_width: int = 64,
+        concrete_value: Optional[int] = None,
+        override_snapshot: bool = False,
+    ) -> None: ...
+    @staticmethod
+    def reg(
+        name: str, reg_name: str, bit_width: int = 64, concrete_value: Optional[int] = None
+    ) -> InjectSpec: ...
+    @staticmethod
+    def mem(
+        name: str, addr: int, bit_width: int = 64, concrete_value: Optional[int] = None
+    ) -> InjectSpec: ...
+
+
+class CaptureSpec:
+    name: str
+    kind: CaptureKind
+    reg_name: str
+    addr: int
+    bit_width: int
+    at_pc: int
+    at_pc_hit: int
+    min_step: int
+    def __init__(
+        self,
+        name: str = "",
+        kind: CaptureKind = ...,
+        reg_name: str = "",
+        addr: int = 0,
+        bit_width: int = 64,
+    ) -> None: ...
+    @staticmethod
+    def reg(name: str, reg_name: str, bit_width: int = 64) -> CaptureSpec: ...
+    @staticmethod
+    def mem(name: str, addr: int, bit_width: int = 64) -> CaptureSpec: ...
+
+
+class TraceStopSpec:
+    max_steps: int
+    stop_pcs: List[int]
+    stop_pc_hit: int
+    stop_on_write_addr: Optional[int]
+    stop_on_write_hit: int
+    def __init__(
+        self,
+        max_steps: int = 5000000,
+        stop_pcs: Sequence[int] = (),
+        stop_pc_hit: int = 1,
+        stop_on_write_addr: Optional[int] = None,
+        stop_on_write_hit: int = 1,
+    ) -> None: ...
+
+
+class TraceLiftOptions:
+    injects: List[InjectSpec]
+    captures: List[CaptureSpec]
+    stop: TraceStopSpec
+    branch_policy: BranchPolicy
+    mem_policy: MemoryTaintPolicy
+    optimize_ir: bool
+    function_name: str
+    collect_builtin_observers: bool
+    observer: TraceObserverSpec
+    def __init__(self) -> None: ...
+
+
+class TaintedBranchSite:
+    step: Final[int]
+    pc: Final[int]
+    concrete_taken: Final[bool]
+    reason: Final[str]
+
+
+class TraceLiftStats:
+    steps_executed: Final[int]
+    unique_pcs: Final[int]
+    cold_lifts: Final[int]
+    pcode_ops_executed: Final[int]
+    tainted_ops_emitted: Final[int]
+    tainted_branches: Final[int]
+    tainted_mem_addrs: Final[int]
+    inject_hits: Final[int]
+    lift_ms: Final[float]
+    step_ms: Final[float]
+    opt_ms: Final[float]
+
+
+class TraceLiftResult:
+    ok: Final[bool]
+    error: Final[str]
+    stop_reason: Final[str]
+    final_pc: Final[int]
+    module: Final[Optional[LiftedModule]]
+    concrete_outputs: Final[Dict[str, int]]
+    tainted_branches: Final[Tuple[TaintedBranchSite, ...]]
+    stats: Final[TraceLiftStats]
+    observations: Final[TraceObservationReport]
+
+
+class TraceSnapshot:
+    arch: str
+    entry_pc: int
+    regs: Dict[str, int]
+    memory: OverlayMap
+    tags: Dict[str, int]
+    def __init__(self) -> None: ...
+    def clone(self) -> TraceSnapshot: ...
+    @staticmethod
+    def from_emulation(
+        project: Project, emu: EmulationResult, base_overlay: Optional[OverlayMap] = None
+    ) -> TraceSnapshot: ...
+
+
+class PCodeTraceCache:
+    arch: Final[str]
+    def __init__(self, arch: str = "x86_64") -> None: ...
+    def clear(self) -> None: ...
+    def cached_blocks(self) -> int: ...
+    def cached_insns(self) -> int: ...
+
+
+class TraceSliceEvalResult:
+    ok: Final[bool]
+    trapped: Final[bool]
+    error: Final[str]
+    outputs: Final[List[int]]
+
+
+class TraceVerifyResult:
+    passed: Final[bool]
+    cases_tested: Final[int]
+    failing_case: Final[int]
+    reason: Final[str]
+    expected: Final[Dict[str, int]]
+    actual: Final[Dict[str, int]]
+
+
+def eval_trace_slice(module: LiftedModule, args: Sequence[int]) -> TraceSliceEvalResult: ...
+def verify_trace_slice_against_oracle(
+    module: LiftedModule,
+    oracle: ConcreteForkOracle,
+    cases: Sequence[Sequence[InjectSpec]],
+    captures: Sequence[CaptureSpec],
+    stop: TraceStopSpec,
+    ir_args_per_case: Sequence[Sequence[int]],
+) -> TraceVerifyResult: ...
+
+
+class ConcreteForkOracle:
+    entry_pc: Final[int]
+    def __init__(
+        self,
+        arch: str,
+        base_snapshot: TraceSnapshot,
+        cache: Optional[PCodeTraceCache] = None,
+    ) -> None: ...
+    def advance_to(self, stop: TraceStopSpec) -> TraceLiftStats: ...
+    def snapshot(self) -> TraceSnapshot: ...
+    def eval(
+        self,
+        overrides: Sequence[InjectSpec],
+        captures: Sequence[CaptureSpec],
+        stop: TraceStopSpec = ...,
+    ) -> Dict[str, int]: ...
+    def eval_with_stats(
+        self,
+        overrides: Sequence[InjectSpec],
+        captures: Sequence[CaptureSpec],
+        stop: TraceStopSpec = ...,
+    ) -> Tuple[Dict[str, int], TraceLiftStats]: ...
+    def eval_batch(
+        self,
+        cases: Sequence[Sequence[InjectSpec]],
+        captures: Sequence[CaptureSpec],
+        stop: TraceStopSpec = ...,
+    ) -> List[Dict[str, int]]: ...
+    def cache(self) -> PCodeTraceCache: ...
+
+
+class TraceLifter:
+    def __init__(
+        self, arch: str, shared_cache: Optional[PCodeTraceCache] = None
+    ) -> None: ...
+    def observe(
+        self,
+        snapshot: TraceSnapshot,
+        stop: TraceStopSpec = ...,
+        observer: Optional[TraceObserverSpec] = None,
+        collect_builtins: bool = True,
+        on_event: Optional[Callable[[TraceEvent], None]] = None,
+        perturbations: Sequence[InjectSpec] = (),
+    ) -> TraceObservationReport: ...
+    def lift_trace(
+        self,
+        snapshot: TraceSnapshot,
+        options: TraceLiftOptions,
+        on_event: Optional[Callable[[TraceEvent], None]] = None,
+    ) -> TraceLiftResult: ...
+    def cache(self) -> PCodeTraceCache: ...
+
+
 class Project:
     arch: Final[str]
     image_base: Final[int]
@@ -828,7 +1177,46 @@ class Project:
         watch_read_ranges: Optional[Sequence[Tuple[int, int]]] = None,
         max_read_events: int = 4096,
         capture_read_regs: bool = False,
+        fast_forward: bool = False,
+        break_on_pc_hits: Optional[Sequence[Any]] = None,
     ) -> EmulationResult: ...
+    def capture_trace_snapshot(
+        self,
+        va: int,
+        overlay: Optional[OverlayMap] = None,
+        regs: Optional[Dict[str, int]] = None,
+        stop_va: Optional[int] = None,
+        max_insns: int = 100000,
+        snapshot_ranges: Optional[Sequence[Tuple[int, int]]] = None,
+        stack_args: Optional[Sequence[int]] = None,
+        stub_iat: bool = False,
+        map_teb_peb: bool = True,
+        stack_base_override: Optional[int] = None,
+        break_on_pcs: Optional[Sequence[int]] = None,
+        break_on_pc_hits: Optional[Sequence[Any]] = None,
+        watch_pcs: Optional[Sequence[int]] = None,
+        max_bp_hits: int = 256,
+        input_case: Any = None,
+        cpuid: Optional[Dict[Union[int, Tuple[int, int]], Sequence[int]]] = None,
+        protect_ranges: Optional[Sequence[Tuple[int, int, str]]] = None,
+        options: Optional[EmulationOptions] = None,
+    ) -> TraceSnapshot: ...
+    def trace_observe(
+        self,
+        snapshot: TraceSnapshot,
+        stop: TraceStopSpec = ...,
+        observer: Optional[TraceObserverSpec] = None,
+        collect_builtins: bool = True,
+        on_event: Optional[Callable[[TraceEvent], None]] = None,
+        perturbations: Sequence[InjectSpec] = (),
+    ) -> TraceObservationReport: ...
+    def lift_trace(
+        self,
+        snapshot: TraceSnapshot,
+        options: TraceLiftOptions,
+        on_event: Optional[Callable[[TraceEvent], None]] = None,
+    ) -> TraceLiftResult: ...
+    def create_concrete_oracle(self, snapshot: TraceSnapshot) -> ConcreteForkOracle: ...
     def explore_concolic(
         self, config: Any, overlay: Optional[OverlayMap] = None
     ) -> NativeConcolicReport: ...

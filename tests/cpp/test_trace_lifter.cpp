@@ -1,0 +1,668 @@
+#include <gtest/gtest.h>
+
+#include <karyo/emulator.hpp>
+#include <karyo/intrinsics.hpp>
+#include <karyo/llvm_lifter.hpp>
+#include <karyo/overlay.hpp>
+#include <karyo/pe_image.hpp>
+#include <karyo/project.hpp>
+#include <karyo/smt_engine.hpp>
+#include <karyo/trace_lifter.hpp>
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace karyo;
+
+constexpr VA kCodeBase = 0x140001000ULL;
+constexpr VA kStackBase = 0x7FF00000ULL;
+constexpr VA kStackInit = 0x7FF04000ULL;
+constexpr VA kDataBase = 0x140010000ULL;
+
+TraceSnapshot make_raw_x64_snapshot(const std::vector<uint8_t>& code, const std::map<std::string, uint64_t>& regs = {},
+                                    const std::vector<uint8_t>& data = {}) {
+  TraceSnapshot snap;
+  snap.arch = Arch::X86_64;
+  snap.entry_pc = kCodeBase;
+  snap.regs["rsp"] = kStackInit;
+  snap.regs["rbp"] = kStackInit;
+  for (const auto& [k, v] : regs)
+    snap.regs[k] = v;
+  snap.memory.add_region(kCodeBase, code, MemoryMutability::Constant, "code");
+  snap.memory.add_region(kStackBase, std::vector<uint8_t>(0x8000, 0), MemoryMutability::Mutable, "stack");
+  if (!data.empty()) {
+    snap.memory.add_region(kDataBase, data, MemoryMutability::Mutable, "data");
+  }
+  return snap;
+}
+
+TEST(TraceLifter, FastForwardAndBreakOnPcHits) {
+  // Simple counted loop on x86-64:
+  //   0: 48 31 c0          xor rax, rax
+  //   3: 48 ff c0          inc rax        <-- loop body (VA = kCodeBase + 3)
+  //   6: 48 83 f8 0a       cmp rax, 10
+  //  10: 75 f7             jne -9         (back to +3)
+  //  12: c3                ret
+  std::vector<uint8_t> code = {
+      0x48, 0x31, 0xC0, 0x48, 0xFF, 0xC0, 0x48, 0x83, 0xF8, 0x0A, 0x75, 0xF7, 0xC3,
+  };
+  auto img = PEImage::from_raw_code(Arch::X86_64, 0x140000000ULL, kCodeBase, code);
+  MicroEmulator emu(Arch::X86_64);
+
+  // Stop on 5th hit of `inc rax` (rax should be 4 at entry of 5th hit).
+  EmulationOptions opts;
+  opts.record_trace = false;
+  opts.count_insns = false;
+  opts.fast_forward = true;
+  opts.max_insns = 10000;
+  opts.break_on_pc_hits.push_back(BreakpointHitSpec{kCodeBase + 3, 5});
+
+  auto res = emu.emulate(*img, kCodeBase, nullptr, opts);
+  EXPECT_TRUE(res.halted_cleanly) << res.error;
+  EXPECT_FALSE(res.hit_insn_limit);
+  EXPECT_EQ(res.final_pc, kCodeBase + 3);
+  EXPECT_EQ(res.final_regs.at("rax"), 4ULL);
+  ASSERT_EQ(res.bp_hits.size(), 1U);
+  EXPECT_EQ(res.bp_hits[0].pc, kCodeBase + 3);
+  EXPECT_EQ(res.bp_hits[0].regs.at("rax"), 4ULL);
+
+  // Also test fast_forward running cleanly all the way to `ret`.
+  EmulationOptions opts_ret;
+  opts_ret.record_trace = false;
+  opts_ret.count_insns = false;
+  opts_ret.fast_forward = true;
+  opts_ret.max_insns = 10000;
+  auto res_ret = emu.emulate(*img, kCodeBase, nullptr, opts_ret);
+  EXPECT_TRUE(res_ret.halted_cleanly) << res_ret.error;
+  EXPECT_EQ(res_ret.final_regs.at("rax"), 10ULL);
+}
+
+TEST(TraceLifter, ConcreteObserveShiftsMulsAndPcHits) {
+  // x86-64:
+  //   0: 48 c1 e0 03       shl rax, 3
+  //   4: 48 c1 e8 01       shr rax, 1
+  //   8: 48 0f af c3       imul rax, rbx
+  //  12: 48 0f af c3       imul rax, rbx
+  //  16: 48 89 04 24       mov [rsp], rax
+  //  20: 48 8b 0c 24       mov rcx, [rsp]
+  //  24: 90                nop
+  std::vector<uint8_t> code = {
+      0x48, 0xC1, 0xE0, 0x03, 0x48, 0xC1, 0xE8, 0x01, 0x48, 0x0F, 0xAF, 0xC3, 0x48,
+      0x0F, 0xAF, 0xC3, 0x48, 0x89, 0x04, 0x24, 0x48, 0x8B, 0x0C, 0x24, 0x90,
+  };
+  auto snap = make_raw_x64_snapshot(code, {{"rax", 5}, {"rbx", 7}});
+
+  TraceLifter lifter(Arch::X86_64);
+  TraceStopSpec stop;
+  stop.max_steps = 100;
+  stop.stop_pcs = {kCodeBase + 24};
+
+  TraceObserverSpec obs;
+  obs.watch_pcs = {kCodeBase + 8};
+  obs.event_mask = trace_event_bit(TraceEventKind::Shift) | trace_event_bit(TraceEventKind::Mul);
+  std::vector<TraceEvent> seen;
+  obs.on_event = [&](const TraceEvent& ev) { seen.push_back(ev); };
+
+  auto rep = lifter.observe(snap, stop, obs, /*collect_builtins=*/true);
+  EXPECT_EQ(rep.stop_reason, "stop_pc");
+  EXPECT_EQ(rep.steps_executed, 6ULL);
+  // ((5 << 3) >> 1) * 7 * 7 = 20 * 49 = 980
+  EXPECT_EQ(rep.final_regs.at("rax"), 980ULL);
+  EXPECT_EQ(rep.final_regs.at("rcx"), 980ULL);
+  EXPECT_GE(rep.shifts.size(), 2U);
+  EXPECT_EQ(rep.mul_clusters.size(), 1U);
+  EXPECT_EQ(rep.mul_clusters[0].mul_count, 2U);
+  EXPECT_EQ(rep.pc_hit_counts.at(kCodeBase + 8), 1ULL);
+  EXPECT_GE(rep.mem_summary.reads, 1ULL);
+  EXPECT_GE(rep.mem_summary.writes, 1ULL);
+  EXPECT_GE(seen.size(), 4U);
+}
+
+TEST(TraceLifter, LazyTaintUnmasksAlgebraAndEnforcesFirewall) {
+  // Simulates a masked VM handler with untainted noise loop + tainted arithmetic:
+  //   0: 48 b9 11 22 33 44 55 66 77 88   movabs rcx, 0x8877665544332211 (untainted mask)
+  //  10: 48 31 c8                         xor rax, rcx   (mask x)
+  //  13: 48 31 c8                         xor rax, rcx   (unmask x -> cancels!)
+  //  16: 48 01 d8                         add rax, rbx   (x + k)
+  //  19: 48 89 04 24                      mov [rsp], rax (spill to stack)
+  //  23: 48 8b 14 24                      mov rdx, [rsp] (reload from stack)
+  //  27: 48 31 f2                         xor rdx, rsi   ((x + k) ^ c)
+  //  30: 90                               nop            <-- stop_pc
+  std::vector<uint8_t> code = {
+      0x48, 0xB9, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x48, 0x31, 0xC8, 0x48, 0x31, 0xC8,
+      0x48, 0x01, 0xD8, 0x48, 0x89, 0x04, 0x24, 0x48, 0x8B, 0x14, 0x24, 0x48, 0x31, 0xF2, 0x90,
+  };
+  constexpr uint64_t kConstC = 0xCAFEBABE12345678ULL;
+  auto snap = make_raw_x64_snapshot(code, {{"rax", 100}, {"rbx", 23}, {"rsi", kConstC}});
+
+  TraceLifter lifter(Arch::X86_64);
+  TraceLiftOptions opts;
+  opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 100, false});
+  opts.injects.push_back(InjectSpec{"k", InjectKind::Reg, "rbx", 0, 64, 23, false});
+  opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rdx", 0, 64});
+  opts.stop.stop_pcs = {kCodeBase + 30};
+  opts.stop.max_steps = 1000;
+  opts.optimize_ir = true;
+
+  auto res = lifter.lift_trace(snap, opts);
+  ASSERT_TRUE(res.ok) << res.error;
+  EXPECT_EQ(res.stop_reason, "stop_pc");
+  EXPECT_EQ(res.concrete_outputs.at("out"), (100ULL + 23ULL) ^ kConstC);
+  ASSERT_NE(res.module, nullptr);
+
+  // Verify IR invariants & firewall:
+  std::string err;
+  EXPECT_TRUE(res.module->verify(&err)) << err;
+  EXPECT_TRUE(res.module->verify_no_leaked_poison(&err)) << err;
+  EXPECT_TRUE(res.module->is_trace_slice());
+
+  // Optimized IR should collapse the mask/unmask and stack spill down to just `add` + `xor` + `ret`!
+  const std::string ir = res.module->to_ir_string();
+  EXPECT_NE(ir.find("!karyo.trace_slice"), std::string::npos);
+  EXPECT_LE(res.module->metrics().insn_count, 5U) << ir;
+
+  // Firewall check 1: production COFF emission MUST throw.
+  EXPECT_THROW(res.module->emit_coff_object(false), std::runtime_error);
+  // Firewall check 2: preview COFF emission MUST succeed.
+  auto preview_obj = res.module->emit_coff_object(true);
+  EXPECT_GT(preview_obj.size(), 64U);
+
+  // Firewall check 3: linking into a clean module MUST propagate `!karyo.trace_slice`.
+  LiftedModule clean(Arch::X86_64, "clean_host", kCodeBase);
+  EXPECT_FALSE(clean.is_trace_slice());
+  clean.link(*res.module);
+  EXPECT_TRUE(clean.is_trace_slice());
+  EXPECT_THROW(clean.emit_coff_object(false), std::runtime_error);
+
+  // Firewall check 4: from_ir_like MUST NOT launder away `!karyo.trace_slice`.
+  std::string stripped = ir;
+  auto pos = stripped.find("!karyo.trace_slice");
+  if (pos != std::string::npos) {
+    auto eol = stripped.find('\n', pos);
+    stripped.erase(pos, eol == std::string::npos ? stripped.size() - pos : eol - pos + 1);
+  }
+  auto relifted = LiftedModule::from_ir_like(*res.module, stripped);
+  EXPECT_TRUE(relifted->is_trace_slice());
+  EXPECT_THROW(relifted->emit_coff_object(false), std::runtime_error);
+
+  // Firewall check 5: extract_region MUST propagate `!karyo.trace_slice`.
+  auto blocks = res.module->inspect_blocks();
+  ASSERT_FALSE(blocks.empty());
+  auto region = res.module->extract_region({blocks[0].name});
+  ASSERT_NE(region, nullptr);
+  EXPECT_TRUE(region->is_trace_slice());
+  EXPECT_THROW(region->emit_coff_object(false), std::runtime_error);
+}
+
+TEST(TraceLifter, PartialByteMemoryAndSubregOverwrites) {
+  // Tests byte-granular taint composition on both memory and registers:
+  //   0: 48 89 04 24          mov [rsp], rax       (8 tainted bytes of x)
+  //   4: c6 44 24 01 aa       mov byte [rsp+1], 0xaa (overwrite byte 1 with concrete 0xaa)
+  //   9: 48 8b 1c 24          mov rbx, [rsp]       (reload partially tainted qword)
+  //  13: 88 d8                mov al, bl           (preserve upper 56 bits of rax!)
+  //  15: 90                   nop                  <-- stop_pc
+  std::vector<uint8_t> code = {
+      0x48, 0x89, 0x04, 0x24, 0xC6, 0x44, 0x24, 0x01, 0xAA, 0x48, 0x8B, 0x1C, 0x24, 0x88, 0xD8, 0x90,
+  };
+  constexpr uint64_t kX = 0x1122334455667788ULL;
+  auto snap = make_raw_x64_snapshot(code, {{"rax", kX}});
+
+  TraceLifter lifter(Arch::X86_64);
+  TraceLiftOptions opts;
+  opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, kX, false});
+  opts.captures.push_back(CaptureSpec{"mem_reloaded", CaptureKind::Reg, "rbx", 0, 64});
+  opts.captures.push_back(CaptureSpec{"subreg_rax", CaptureKind::Reg, "rax", 0, 64});
+  opts.stop.stop_pcs = {kCodeBase + 15};
+  opts.stop.max_steps = 100;
+  opts.optimize_ir = true;
+
+  auto res = lifter.lift_trace(snap, opts);
+  ASSERT_TRUE(res.ok) << res.error;
+  const uint64_t expected_rbx = (kX & ~0xFF00ULL) | 0xAA00ULL;
+  EXPECT_EQ(res.concrete_outputs.at("mem_reloaded"), expected_rbx);
+  EXPECT_EQ(res.concrete_outputs.at("subreg_rax"), kX);
+
+  // Verify no leaked poison in multi-capture struct return!
+  std::string err;
+  EXPECT_TRUE(res.module->verify(&err)) << err;
+  EXPECT_TRUE(res.module->verify_no_leaked_poison(&err)) << err;
+}
+
+TEST(TraceLifter, TaintedBranchWarningAndX86_32Wrap) {
+  // x86-32 code testing 32-bit wraparound and tainted branch detection:
+  //   0: 83 f8 05       cmp eax, 5
+  //   3: 74 02          je +2 (to offset 7)
+  //   5: 40             inc eax
+  //   6: 90             nop
+  //   7: 8b 1c 24       mov ebx, [esp]
+  //  10: 90             nop  <-- stop_pc
+  constexpr VA kCode32 = 0x00401000ULL;
+  constexpr VA kStack32 = 0x00500000ULL;
+  std::vector<uint8_t> code = {
+      0x83, 0xF8, 0x05, 0x74, 0x02, 0x40, 0x90, 0x8B, 0x1C, 0x24, 0x90,
+  };
+  TraceSnapshot snap;
+  snap.arch = Arch::X86;
+  snap.entry_pc = kCode32;
+  snap.regs["eax"] = 5;
+  snap.regs["esp"] = kStack32 + 0x100;
+  snap.memory.add_region(kCode32, code, MemoryMutability::Constant, "code32");
+  std::vector<uint8_t> stk(0x2000, 0);
+  uint32_t magic = 0xDEADBEEFU;
+  std::memcpy(stk.data() + 0x100, &magic, 4);
+  snap.memory.add_region(kStack32, stk, MemoryMutability::Mutable, "stk32");
+
+  TraceLifter lifter(Arch::X86);
+  TraceLiftOptions opts;
+  opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "eax", 0, 32, 5, false});
+  opts.captures.push_back(CaptureSpec{"out_eax", CaptureKind::Reg, "eax", 0, 32});
+  opts.captures.push_back(CaptureSpec{"out_ebx", CaptureKind::Reg, "ebx", 0, 32});
+  opts.stop.stop_pcs = {kCode32 + 10};
+  opts.branch_policy = BranchPolicy::WarnAndFreeze;
+
+  auto res = lifter.lift_trace(snap, opts);
+  ASSERT_TRUE(res.ok) << res.error;
+  EXPECT_EQ(res.concrete_outputs.at("out_eax"), 5ULL);
+  EXPECT_EQ(res.concrete_outputs.at("out_ebx"), 0xDEADBEEFULL);
+  EXPECT_GE(res.tainted_branches.size(), 1U);
+  EXPECT_EQ(res.tainted_branches[0].pc, kCode32 + 3);
+  EXPECT_TRUE(res.tainted_branches[0].concrete_taken);
+}
+
+TEST(TraceLifter, ConcreteForkOracleCowIsolationAndBatch) {
+  // Mutates [kDataBase] in place (`add [kDataBase], rax; mov rdx, [kDataBase]`):
+  //   0: 48 01 01       add [rcx], rax
+  //   3: 48 8b 11       mov rdx, [rcx]
+  //   6: 90             nop <-- stop_pc
+  std::vector<uint8_t> code = {
+      0x48, 0x01, 0x01, 0x48, 0x8B, 0x11, 0x90,
+  };
+  std::vector<uint8_t> data(64, 0);
+  uint64_t init_val = 1000;
+  std::memcpy(data.data(), &init_val, 8);
+  auto snap = make_raw_x64_snapshot(code, {{"rcx", kDataBase}, {"rax", 0}}, data);
+
+  ConcreteForkOracle oracle(Arch::X86_64, snap);
+  std::vector<CaptureSpec> caps = {CaptureSpec{"rdx", CaptureKind::Reg, "rdx", 0, 64}};
+  TraceStopSpec stop;
+  stop.stop_pcs = {kCodeBase + 6};
+  stop.max_steps = 100;
+
+  std::vector<std::vector<InjectSpec>> cases = {
+      {InjectSpec{"a", InjectKind::Reg, "rax", 0, 64, 10, true}},
+      {InjectSpec{"a", InjectKind::Reg, "rax", 0, 64, 25, true}},
+      {InjectSpec{"a", InjectKind::Reg, "rax", 0, 64, 99, true}},
+  };
+  auto outs = oracle.eval_batch(cases, caps, stop);
+  ASSERT_EQ(outs.size(), 3U);
+  // If COW rollback failed, case 1 would see 1010 + 25 = 1035 instead of 1025!
+  EXPECT_EQ(outs[0].at("rdx"), 1010ULL);
+  EXPECT_EQ(outs[1].at("rdx"), 1025ULL);
+  EXPECT_EQ(outs[2].at("rdx"), 1099ULL);
+}
+
+TEST(TraceLifter, ProjectEndToEndCaptureAndLift) {
+  // Function: rax = (rcx ^ 0x55AA55AA) + rdx; ret
+  //   0: 48 89 c8                   mov rax, rcx
+  //   3: 48 35 aa 55 aa 55          xor rax, 0x55aa55aa
+  //   9: 48 01 d0                   add rax, rdx
+  //  12: c3                         ret
+  std::vector<uint8_t> code = {
+      0x48, 0x89, 0xC8, 0x48, 0x35, 0xAA, 0x55, 0xAA, 0x55, 0x48, 0x01, 0xD0, 0xC3,
+  };
+  auto ws_dir = std::filesystem::temp_directory_path() / "karyo_test_trace_proj";
+  std::filesystem::remove_all(ws_dir);
+  auto proj = Project::from_raw_code(Arch::X86_64, 0x140000000ULL, kCodeBase, code, ws_dir.string());
+
+  EmulationOptions emu_opts;
+  emu_opts.initial_regs["rcx"] = 0x1000;
+  emu_opts.initial_regs["rdx"] = 0x42;
+  emu_opts.break_on_pc_hits.push_back(BreakpointHitSpec{kCodeBase + 3, 1});
+  auto snap = proj->capture_trace_snapshot(kCodeBase, nullptr, emu_opts);
+  EXPECT_EQ(snap.entry_pc, kCodeBase + 3);
+  EXPECT_EQ(snap.regs.at("rax"), 0x1000ULL);
+
+  TraceLiftOptions lift_opts;
+  lift_opts.injects.push_back(InjectSpec{"a", InjectKind::Reg, "rax", 0, 64, 0x1000, false});
+  lift_opts.injects.push_back(InjectSpec{"b", InjectKind::Reg, "rdx", 0, 64, 0x42, false});
+  lift_opts.captures.push_back(CaptureSpec{"ret", CaptureKind::Reg, "rax", 0, 64});
+  lift_opts.stop.stop_pcs = {kCodeBase + 12};
+  lift_opts.stop.max_steps = 100;
+
+  auto res = proj->lift_trace(snap, lift_opts);
+  ASSERT_TRUE(res.ok) << res.error;
+  EXPECT_EQ(res.concrete_outputs.at("ret"), (0x1000ULL ^ 0x55AA55AAULL) + 0x42ULL);
+  EXPECT_TRUE(res.module->is_trace_slice());
+
+  std::filesystem::remove_all(ws_dir);
+}
+
+TEST(TraceLifter, AdversarialRegressionsSmcMidBlockFlagsAndAssertGuard) {
+  // 1. Mid-block architectural EFLAGS must remain exact when stopping at max_steps=1 or stop_pc:
+  //    0: 31 c0  xor eax, eax  (sets ZF=1, PF=1)
+  //    2: ff c3  inc ebx       (overwrites ZF/PF if block-DCE'd across boundary!)
+  //    4: 90     nop
+  {
+    std::vector<uint8_t> code = {0x31, 0xC0, 0xFF, 0xC3, 0x90};
+    auto snap = make_raw_x64_snapshot(code, {{"rax", 7}, {"rbx", 1}, {"eflags", 0}});
+    TraceLifter lifter(Arch::X86_64);
+    TraceStopSpec stop;
+    stop.max_steps = 1;
+    auto obs = lifter.observe(snap, stop, {}, false);
+    EXPECT_EQ(obs.final_pc, kCodeBase + 2);
+    EXPECT_NE(obs.final_regs.at("eflags") & (1ULL << 6), 0ULL);  // ZF must be 1!
+  }
+
+  // 2. Self-modifying code & multi-snapshot shared cache invalidation:
+  {
+    auto shared_cache = std::make_shared<PCodeTraceCache>(Arch::X86_64);
+    TraceLifter lifter(Arch::X86_64, shared_cache);
+    // Snap A: mov eax, 0x11; nop
+    std::vector<uint8_t> code_a = {0xB8, 0x11, 0x00, 0x00, 0x00, 0x90};
+    // Snap B at SAME VA: mov eax, 0x22; nop
+    std::vector<uint8_t> code_b = {0xB8, 0x22, 0x00, 0x00, 0x00, 0x90};
+    TraceStopSpec stop;
+    stop.max_steps = 10;
+    stop.stop_pcs = {kCodeBase + 5};
+    auto obs_a = lifter.observe(make_raw_x64_snapshot(code_a), stop, {}, false);
+    auto obs_b = lifter.observe(make_raw_x64_snapshot(code_b), stop, {}, false);
+    EXPECT_EQ(obs_a.final_regs.at("rax"), 0x11ULL);
+    EXPECT_EQ(obs_b.final_regs.at("rax"), 0x22ULL);
+  }
+
+  // 3. AssertGuard on tainted indirect branch must assert `tgt == concrete_target`, NOT `tgt != 0`!
+  {
+    //   0: ff e0   jmp rax
+    //   2: 90      nop  <-- target (kCodeBase + 2)
+    std::vector<uint8_t> code = {0xFF, 0xE0, 0x90};
+    auto snap = make_raw_x64_snapshot(code, {{"rax", kCodeBase + 2}});
+    TraceLifter lifter(Arch::X86_64);
+    TraceLiftOptions opts;
+    opts.injects.push_back(InjectSpec{"tgt", InjectKind::Reg, "rax", 0, 64, kCodeBase + 2, false});
+    opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rax", 0, 64});
+    opts.stop.stop_pcs = {kCodeBase + 2};
+    opts.branch_policy = BranchPolicy::AssertGuard;
+    opts.optimize_ir = false;
+    auto res = lifter.lift_trace(snap, opts);
+    ASSERT_TRUE(res.ok) << res.error;
+    const std::string ir = res.module->to_ir_string();
+    EXPECT_NE(ir.find("icmp eq i64 %tgt, " + std::to_string(kCodeBase + 2)), std::string::npos) << ir;
+  }
+
+  // 4. REP STOSB with huge RCX must terminate cleanly via max_steps without hanging!
+  {
+    //   0: f3 aa  rep stosb
+    //   2: 90     nop
+    std::vector<uint8_t> code = {0xF3, 0xAA, 0x90};
+    auto snap = make_raw_x64_snapshot(code, {{"rdi", kStackInit}, {"rcx", 1000000ULL}, {"rax", 0x41}});
+    TraceLifter lifter(Arch::X86_64);
+    TraceStopSpec stop;
+    stop.max_steps = 50;
+    auto obs = lifter.observe(snap, stop, {}, false);
+    EXPECT_EQ(obs.stop_reason, "max_steps");
+    EXPECT_LE(obs.steps_executed, 51ULL);
+  }
+}
+
+TEST(TraceLifter, CmovSelectEvalTraceSliceAndVerifyAgainstOracle) {
+  // Branchless CMOVE on tainted condition:
+  //   0: 48 83 f8 00    cmp rax, 0
+  //   4: 48 0f 44 c3    cmove rax, rbx   (if rax == 0 then rbx else rax)
+  //   8: 48 01 c8       add rax, rcx
+  //  11: 90             nop  <-- stop_pc
+  std::vector<uint8_t> code = {
+      0x48, 0x83, 0xF8, 0x00, 0x48, 0x0F, 0x44, 0xC3, 0x48, 0x01, 0xC8, 0x90,
+  };
+  auto snap = make_raw_x64_snapshot(code, {{"rax", 5}, {"rbx", 99}, {"rcx", 10}});
+
+  TraceLifter lifter(Arch::X86_64);
+  TraceLiftOptions opts;
+  opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 5, false});
+  opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rax", 0, 64});
+  opts.stop.stop_pcs = {kCodeBase + 11};
+  opts.stop.max_steps = 100;
+  opts.optimize_ir = true;
+
+  auto res = lifter.lift_trace(snap, opts);
+  ASSERT_TRUE(res.ok) << res.error;
+  // CMOVcc lifted as branchless LLVM `select` => zero tainted branches recorded!
+  EXPECT_TRUE(res.tainted_branches.empty());
+
+  // Verify the lifted LLVM IR matches ConcreteForkOracle on BOTH x == 0 (taken) and x != 0 (not taken)!
+  ConcreteForkOracle oracle(Arch::X86_64, snap, lifter.cache());
+  std::vector<std::vector<InjectSpec>> cases = {
+      {InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 0, true}},
+      {InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 5, true}},
+      {InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 42, true}},
+  };
+  std::vector<std::vector<uint64_t>> ir_args = {{0}, {5}, {42}};
+  auto vr = verify_trace_slice_against_oracle(*res.module, oracle, cases, opts.captures, opts.stop, ir_args);
+  EXPECT_TRUE(vr.passed) << vr.reason;
+  EXPECT_EQ(vr.cases_tested, 3U);
+
+  auto ev0 = eval_trace_slice(*res.module, {0});
+  ASSERT_TRUE(ev0.ok && !ev0.trapped);
+  EXPECT_EQ(ev0.outputs[0], 109ULL);  // 99 + 10
+  auto ev5 = eval_trace_slice(*res.module, {5});
+  ASSERT_TRUE(ev5.ok && !ev5.trapped);
+  EXPECT_EQ(ev5.outputs[0], 15ULL);  // 5 + 10
+}
+
+TEST(TraceLifter, StopOnSymBranchAndMidTraceRegMemAtPc) {
+  //   0: 48 01 d8       add rax, rbx
+  //   3: 48 89 04 24    mov [rsp], rax
+  //   7: 48 83 f8 0a    cmp rax, 10
+  //  11: 74 03          je +3  <-- tainted conditional branch!
+  //  13: 48 ff c0       inc rax
+  //  16: 90             nop
+  std::vector<uint8_t> code = {
+      0x48, 0x01, 0xD8, 0x48, 0x89, 0x04, 0x24, 0x48, 0x83, 0xF8, 0x0A, 0x74, 0x03, 0x48, 0xFF, 0xC0, 0x90,
+  };
+  auto snap = make_raw_x64_snapshot(code, {{"rax", 7}, {"rbx", 3}});
+  TraceLifter lifter(Arch::X86_64);
+
+  TraceLiftOptions opts;
+  opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 7, false});
+  CaptureSpec cap_reg;
+  cap_reg.name = "mid_rax";
+  cap_reg.kind = CaptureKind::RegAtPc;
+  cap_reg.reg_name = "rax";
+  cap_reg.at_pc = kCodeBase + 3;
+  CaptureSpec cap_mem;
+  cap_mem.name = "mid_mem";
+  cap_mem.kind = CaptureKind::MemAtPc;
+  cap_mem.addr = kStackInit;
+  cap_mem.at_pc = kCodeBase + 7;
+  opts.captures = {cap_reg, cap_mem};
+  opts.branch_policy = BranchPolicy::StopOnSymBranch;
+  opts.stop.max_steps = 100;
+
+  auto res = lifter.lift_trace(snap, opts);
+  ASSERT_TRUE(res.ok) << res.error;
+  EXPECT_EQ(res.stop_reason, "sym_branch");
+  EXPECT_EQ(res.final_pc, kCodeBase + 11);
+  EXPECT_EQ(res.concrete_outputs.at("mid_rax"), 10ULL);
+  EXPECT_EQ(res.concrete_outputs.at("mid_mem"), 10ULL);
+
+  auto ev = eval_trace_slice(*res.module, {100});
+  ASSERT_TRUE(ev.ok && !ev.trapped);
+  ASSERT_EQ(ev.outputs.size(), 2U);
+  EXPECT_EQ(ev.outputs[0], 103ULL);
+  EXPECT_EQ(ev.outputs[1], 103ULL);
+}
+
+TEST(TraceLifter, Round2AdversarialRegressions) {
+  // 1) eval_trace_slice with ConstantStruct (1 untainted + 1 tainted, and 2 untainted captures).
+  {
+    // add rax, rax ; ret-like nop stop
+    std::vector<uint8_t> code = {0x48, 0x01, 0xC0, 0x90};
+    auto snap = make_raw_x64_snapshot(code, {{"rax", 5}, {"rbx", 0x1234}, {"rcx", 0x5678}});
+    TraceLifter lifter(Arch::X86_64);
+    TraceLiftOptions opts;
+    opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 5, false});
+    opts.captures = {CaptureSpec{"c_const", CaptureKind::Reg, "rbx", 0, 64},
+                     CaptureSpec{"c_sym", CaptureKind::Reg, "rax", 0, 64}};
+    opts.stop.stop_pcs = {kCodeBase + 3};
+    auto res = lifter.lift_trace(snap, opts);
+    ASSERT_TRUE(res.ok) << res.error;
+    auto ev = eval_trace_slice(*res.module, {7});
+    ASSERT_TRUE(ev.ok) << ev.error;
+    ASSERT_EQ(ev.outputs.size(), 2U);
+    EXPECT_EQ(ev.outputs[0], 0x1234ULL);
+    EXPECT_EQ(ev.outputs[1], 14ULL);
+
+    // 2 untainted captures -> ret { i64, i64 } { i64 0x1234, i64 0x5678 }
+    TraceLiftOptions opts2;
+    opts2.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 5, false});
+    opts2.captures = {CaptureSpec{"c0", CaptureKind::Reg, "rbx", 0, 64},
+                      CaptureSpec{"c1", CaptureKind::Reg, "rcx", 0, 64}};
+    opts2.stop.stop_pcs = {kCodeBase + 3};
+    auto res2 = lifter.lift_trace(snap, opts2);
+    ASSERT_TRUE(res2.ok) << res2.error;
+    auto ev2 = eval_trace_slice(*res2.module, {99});
+    ASSERT_TRUE(ev2.ok) << ev2.error;
+    ASSERT_EQ(ev2.outputs.size(), 2U);
+    EXPECT_EQ(ev2.outputs[0], 0x1234ULL);
+    EXPECT_EQ(ev2.outputs[1], 0x5678ULL);
+  }
+
+  // 2) eval_trace_slice: simultaneous 2-PHI swap, unused poison select arm + freeze, >64-bit return guard.
+  {
+    const char* ir_phi_poison = R"IR(
+define i64 @phi_and_poison(i64 %x) {
+entry:
+  br label %loop
+loop:
+  %a = phi i64 [ 10, %entry ], [ %b, %loop ]
+  %b = phi i64 [ 20, %entry ], [ %a, %loop ]
+  %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+  %inext = add i64 %i, 1
+  %done = icmp eq i64 %inext, 2
+  br i1 %done, label %exit, label %loop
+exit:
+  %ov = add nsw i64 9223372036854775807, 1
+  %s = select i1 false, i64 %ov, i64 %a
+  %f = freeze i64 %ov
+  %r = add i64 %s, %b
+  %r2 = add i64 %r, %f
+  ret i64 %r2
+}
+)IR";
+    auto mod = LiftedModule::from_ir(ir_phi_poison, Arch::X86_64, kCodeBase);
+    ASSERT_TRUE(mod != nullptr);
+    auto ev = eval_trace_slice(*mod, {0});
+    ASSERT_TRUE(ev.ok) << ev.error;
+    ASSERT_EQ(ev.outputs.size(), 1U);
+    EXPECT_EQ(ev.outputs[0], 30ULL);
+
+    const char* ir_i128 = R"IR(
+define i128 @ret128(i64 %x) {
+entry:
+  %z = zext i64 %x to i128
+  ret i128 %z
+}
+)IR";
+    auto mod128 = LiftedModule::from_ir(ir_i128, Arch::X86_64, kCodeBase);
+    ASSERT_TRUE(mod128 != nullptr);
+    auto ev128 = eval_trace_slice(*mod128, {5});
+    EXPECT_FALSE(ev128.ok);
+  }
+
+  // 3) ConcreteForkOracle::snapshot() preserves XMM0..15 and gs_base.
+  {
+    // nop ; movq rax, xmm0 ; nop
+    std::vector<uint8_t> code = {0x90, 0x66, 0x48, 0x0F, 0x7E, 0xC0, 0x90};
+    auto snap = make_raw_x64_snapshot(
+        code, {{"xmm0", 0x1122334455667788ULL}, {"xmm0_hi", 0xAABBCCDDEEFF0011ULL}, {"gs_base", 0x7FFDF0000000ULL}});
+    ConcreteForkOracle oracle(Arch::X86_64, snap);
+    oracle.advance_to(TraceStopSpec{1, {}, 1, std::nullopt, 1});
+    TraceSnapshot mid = oracle.snapshot();
+    EXPECT_EQ(mid.regs.at("xmm0"), 0x1122334455667788ULL);
+    EXPECT_EQ(mid.regs.at("xmm0_hi"), 0xAABBCCDDEEFF0011ULL);
+    EXPECT_EQ(mid.regs.at("gs_base"), 0x7FFDF0000000ULL);
+    ConcreteForkOracle oracle2(Arch::X86_64, mid);
+    auto out = oracle2.eval({}, {CaptureSpec{"rax", CaptureKind::Reg, "rax", 0, 64}},
+                            TraceStopSpec{10, {kCodeBase + 6}, 1, std::nullopt, 1});
+    EXPECT_EQ(out.at("rax"), 0x1122334455667788ULL);
+  }
+
+  // 4) Mid-block RegAtPc("eflags") and stop_on_write_addr preserve exact un-DCE'd eflags.
+  {
+    //   0: 48 39 d8       cmp rax, rbx
+    //   3: 48 89 01       mov [rcx], rax
+    //   6: 48 83 c2 01    add rdx, 1
+    //  10: eb 00          jmp +0
+    std::vector<uint8_t> code = {0x48, 0x39, 0xD8, 0x48, 0x89, 0x01, 0x48, 0x83, 0xC2, 0x01, 0xEB, 0x00};
+    auto snap = make_raw_x64_snapshot(code, {{"rax", 42}, {"rbx", 42}, {"rcx", kStackInit}, {"rdx", 1}});
+    ConcreteForkOracle oracle(Arch::X86_64, snap);
+    CaptureSpec cap_fl;
+    cap_fl.name = "fl";
+    cap_fl.kind = CaptureKind::RegAtPc;
+    cap_fl.reg_name = "eflags";
+    cap_fl.at_pc = kCodeBase + 3;
+    auto out = oracle.eval({}, {cap_fl}, TraceStopSpec{20, {kCodeBase + 12}, 1, std::nullopt, 1});
+    EXPECT_NE(out.at("fl") & 0x40ULL, 0ULL);  // ZF == 1
+
+    auto out_w = oracle.eval({}, {CaptureSpec{"fl", CaptureKind::Reg, "eflags", 0, 64}},
+                             TraceStopSpec{20, {kCodeBase + 12}, 1, kStackInit, 1});
+    EXPECT_NE(out_w.at("fl") & 0x40ULL, 0ULL);  // ZF == 1
+  }
+
+  // 5) BranchPolicy::StopOnSymBranch stops on tainted intra_cbranch (cmpxchg).
+  {
+    // 0: 48 0f b1 1a  cmpxchg [rdx], rbx
+    // 4: 90           nop
+    std::vector<uint8_t> code = {0x48, 0x0F, 0xB1, 0x1A, 0x90};
+    auto snap = make_raw_x64_snapshot(code, {{"rax", 17}, {"rbx", 99}, {"rdx", kStackInit}});
+    std::vector<uint8_t> init_mem(8, 0);
+    init_mem[0] = 17;
+    snap.memory.add_region(kStackInit, init_mem, MemoryMutability::Mutable, "slot");
+    TraceLifter lifter(Arch::X86_64);
+    TraceLiftOptions opts;
+    opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 17, false});
+    opts.captures.push_back(CaptureSpec{"out", CaptureKind::Mem, "", kStackInit, 64});
+    opts.branch_policy = BranchPolicy::StopOnSymBranch;
+    opts.stop.stop_pcs = {kCodeBase + 4};
+    auto res = lifter.lift_trace(snap, opts);
+    ASSERT_TRUE(res.ok) << res.error;
+    EXPECT_EQ(res.stop_reason, "sym_branch");
+    EXPECT_EQ(res.final_pc, kCodeBase);
+  }
+
+  // 6) Intra-block self-modifying code executes patched bytes rather than stale FlatBlock ops.
+  {
+    //  0: c6 05 01 00 00 00 42   mov byte ptr [rip + 1], 0x42  (patches imm32 of next insn)
+    //  7: b8 11 00 00 00         mov eax, 0x11 -> becomes mov eax, 0x42
+    // 12: eb 00                  jmp +0
+    std::vector<uint8_t> code = {0xC6, 0x05, 0x01, 0x00, 0x00, 0x00, 0x42, 0xB8, 0x11, 0x00, 0x00, 0x00, 0xEB, 0x00};
+    auto snap = make_raw_x64_snapshot(code, {{"rax", 0}});
+    ConcreteForkOracle oracle(Arch::X86_64, snap);
+    auto out = oracle.eval({}, {CaptureSpec{"rax", CaptureKind::Reg, "rax", 0, 64}},
+                           TraceStopSpec{20, {kCodeBase + 14}, 1, std::nullopt, 1});
+    EXPECT_EQ(out.at("rax"), 0x42ULL);
+  }
+
+  // 7) 8-bit xor_delta on eflags preserves upper bits (e.g. OF bit 11).
+  {
+    std::vector<uint8_t> code = {0x90};
+    auto snap = make_raw_x64_snapshot(code, {{"eflags", 0x802}});
+    ConcreteForkOracle oracle(Arch::X86_64, snap);
+    InjectSpec fl_inj;
+    fl_inj.name = "cf";
+    fl_inj.kind = InjectKind::Reg;
+    fl_inj.reg_name = "eflags";
+    fl_inj.bit_width = 8;
+    fl_inj.concrete_value = 1;
+    fl_inj.override_snapshot = true;
+    fl_inj.xor_delta = true;
+    auto out = oracle.eval({fl_inj}, {CaptureSpec{"fl", CaptureKind::Reg, "eflags", 0, 64}},
+                           TraceStopSpec{1, {}, 1, std::nullopt, 1});
+    EXPECT_EQ(out.at("fl"), 0x803ULL);
+  }
+}
+
+}  // namespace

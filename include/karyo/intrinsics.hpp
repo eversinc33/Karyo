@@ -83,6 +83,7 @@ inline constexpr llvm::StringLiteral kMdImageBounds("karyo.image_bounds");
 inline constexpr llvm::StringLiteral kMdExternSyms("karyo.extern_syms");
 inline constexpr llvm::StringLiteral kMdSite("karyo.site");
 inline constexpr llvm::StringLiteral kMdPreviewStubbed("karyo.preview_stubbed");
+inline constexpr llvm::StringLiteral kMdTraceSlice("karyo.trace_slice");
 inline constexpr llvm::StringLiteral kMdCallSp("karyo.call_sp");
 inline constexpr llvm::StringLiteral kMdVa("karyo.va");
 inline constexpr llvm::StringLiteral kAttrRawStateAbi("karyo.raw_state_abi");

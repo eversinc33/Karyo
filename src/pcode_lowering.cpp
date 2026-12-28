@@ -80,6 +80,8 @@ llvm::Value* lower_packed_int_mul(llvm::IRBuilder<>& builder, llvm::Value* lhs, 
   return acc;
 }
 
+}  // namespace
+
 unsigned pure_pcode_userop_lane_bits(llvm::StringRef userop_name) {
   if (userop_name == "pmulld" || userop_name == "pmulld_avx" || userop_name == "pmulld_avx2" ||
       userop_name == "vpmulld_avx" || userop_name == "vpmulld_avx2") {
@@ -91,8 +93,6 @@ unsigned pure_pcode_userop_lane_bits(llvm::StringRef userop_name) {
   }
   return 0;
 }
-
-}  // namespace
 
 bool is_boolean_pcode_op(uint32_t opcode) {
   switch (static_cast<ghidra::OpCode>(opcode)) {

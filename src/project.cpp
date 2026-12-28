@@ -409,6 +409,131 @@ EmulationResult Project::emulate_function(VA va, const OverlayMap* overlay, cons
   return emu.emulate(*image_, va, &eff_ov, eff_opts);
 }
 
+TraceSnapshot Project::capture_trace_snapshot(VA va, const OverlayMap* overlay, const EmulationOptions& opts,
+                                              const EmulationInputCase* input_case) const {
+  EmulationOptions run_opts = opts;
+  run_opts.record_trace = false;
+  run_opts.count_insns = false;
+  run_opts.fast_forward = true;
+
+  auto ensure_snapshot_range = [&](VA base, size_t size) {
+    if (size == 0) return;
+    const uint64_t sz = static_cast<uint64_t>(size);
+    const uint64_t end =
+        (sz > std::numeric_limits<uint64_t>::max() - base) ? std::numeric_limits<uint64_t>::max() : (base + sz);
+    for (const auto& [r_va, r_sz] : run_opts.snapshot_ranges) {
+      if (r_sz == 0) continue;
+      const uint64_t rsz = static_cast<uint64_t>(r_sz);
+      const uint64_t r_end =
+          (rsz > std::numeric_limits<uint64_t>::max() - r_va) ? std::numeric_limits<uint64_t>::max() : (r_va + rsz);
+      if (r_va <= base && r_end >= end) return;
+    }
+    run_opts.snapshot_ranges.emplace_back(base, size);
+  };
+
+  // Match MicroEmulator's default stack window so stack state is captured in the snapshot.
+  const VA stack_base = run_opts.stack_base_override.value_or(MicroEmulator::kDefaultStackBase);
+  ensure_snapshot_range(stack_base, MicroEmulator::kDefaultStackSize);
+
+  // Snapshot writable PE sections so post-emulation .data/.bss/heap mutations are preserved.
+  for (const auto& sec : image_->sections()) {
+    if (!has_perm(sec.perm, MemPerm::Write)) continue;
+    const uint64_t span = std::max<uint64_t>(sec.virtual_size, sec.raw_size);
+    if (span == 0) continue;
+    ensure_snapshot_range(sec.va, static_cast<size_t>(span));
+  }
+
+  // Snapshot any explicitly writable protect_ranges (e.g. RWX self-modifying/unpacked code).
+  for (const auto& pr : run_opts.protect_ranges) {
+    if (has_perm(pr.perm, MemPerm::Write) && pr.size > 0) {
+      ensure_snapshot_range(pr.va, pr.size);
+    }
+  }
+
+  // Also preserve caller-provided mutable/volatile overlay regions.
+  if (overlay != nullptr) {
+    for (const auto& reg : overlay->regions()) {
+      if (reg.mutability != MemoryMutability::Constant && !reg.data.empty()) {
+        ensure_snapshot_range(reg.va, reg.data.size());
+      }
+    }
+  }
+
+  // Snapshot synthetic IAT stubs when enabled so calls into stubbed imports remain mapped.
+  if (run_opts.stub_iat && !image_->imports().empty()) {
+    const size_t iat_bytes = image_->imports().size() * static_cast<size_t>(PEImage::kSyntheticImportStride);
+    ensure_snapshot_range(PEImage::kSyntheticImportBase, iat_bytes);
+  }
+
+  // Snapshot synthetic TEB/PEB pages when mapped so gs:/fs: accesses resolve during trace stepping.
+  if (run_opts.map_teb_peb) {
+    if (image_->arch() == Arch::X86_64) {
+      ensure_snapshot_range(MicroEmulator::kTebBase64, MicroEmulator::kTebPebSize);
+      ensure_snapshot_range(MicroEmulator::kPebBase64, MicroEmulator::kTebPebSize);
+    } else {
+      ensure_snapshot_range(MicroEmulator::kTebBase32, MicroEmulator::kTebPebSize);
+      ensure_snapshot_range(MicroEmulator::kPebBase32, MicroEmulator::kTebPebSize);
+    }
+  }
+
+  if (input_case != nullptr) {
+    OverlayMap eff_ov = overlay ? overlay->clone() : image_->clone_overlay();
+    std::vector<std::pair<VA, size_t>> arg_buffers;
+    MicroEmulator::marshal_input_case(image_->arch(), *input_case, run_opts, eff_ov, nullptr, image_.get(), nullptr,
+                                      &arg_buffers);
+    for (const auto& [mva, mbytes] : input_case->mem) {
+      if (!mbytes.empty()) {
+        ensure_snapshot_range(mva, mbytes.size());
+      }
+    }
+    EmulationResult emu = emulate_function(va, &eff_ov, run_opts, nullptr);
+    return TraceSnapshot::from_emulation(*image_, emu, &eff_ov);
+  }
+
+  EmulationResult emu = emulate_function(va, overlay, run_opts, nullptr);
+  return TraceSnapshot::from_emulation(*image_, emu, overlay);
+}
+
+TraceObservationReport Project::trace_observe(const TraceSnapshot& snap, const TraceStopSpec& stop,
+                                              const TraceObserverSpec& observer, bool collect_builtins,
+                                              const std::vector<InjectSpec>& perturbations) {
+  std::shared_ptr<PCodeTraceCache> cache;
+  {
+    std::lock_guard<std::recursive_mutex> lk(mutex_);
+    if (!trace_cache_) {
+      trace_cache_ = std::make_shared<PCodeTraceCache>(image_->arch());
+    }
+    cache = trace_cache_;
+  }
+  TraceLifter lifter(image_->arch(), std::move(cache));
+  return lifter.observe(snap, stop, observer, collect_builtins, perturbations);
+}
+
+TraceLiftResult Project::lift_trace(const TraceSnapshot& snap, const TraceLiftOptions& opts) {
+  std::shared_ptr<PCodeTraceCache> cache;
+  {
+    std::lock_guard<std::recursive_mutex> lk(mutex_);
+    if (!trace_cache_) {
+      trace_cache_ = std::make_shared<PCodeTraceCache>(image_->arch());
+    }
+    cache = trace_cache_;
+  }
+  TraceLifter lifter(image_->arch(), std::move(cache));
+  return lifter.lift_trace(snap, opts);
+}
+
+std::unique_ptr<ConcreteForkOracle> Project::create_concrete_oracle(const TraceSnapshot& snap) {
+  std::shared_ptr<PCodeTraceCache> cache;
+  {
+    std::lock_guard<std::recursive_mutex> lk(mutex_);
+    if (!trace_cache_) {
+      trace_cache_ = std::make_shared<PCodeTraceCache>(image_->arch());
+    }
+    cache = trace_cache_;
+  }
+  return std::make_unique<ConcreteForkOracle>(image_->arch(), snap, std::move(cache));
+}
+
 ConcolicReport Project::explore_concolic(const ConcolicOptions& opts, const OverlayMap* overlay) {
   std::lock_guard<std::recursive_mutex> lk(mutex_);
   const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();

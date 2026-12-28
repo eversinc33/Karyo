@@ -45,6 +45,8 @@ bool is_fastfail_pcode_userop(llvm::StringRef userop_name, const PCodeOp& op);
 /// Returns true iff `userop_name` is a recognized pure value-producing `CPUI_CALLOTHER`
 /// (e.g. packed integer SIMD muls `pmulld`/`pmullw`/`vpmulld_*`/`vpmullw_*`).
 bool is_pure_pcode_userop(llvm::StringRef userop_name);
+/// Returns lane bitwidth (32 or 16) for recognized packed integer multiply `CPUI_CALLOTHER` userops, or 0.
+unsigned pure_pcode_userop_lane_bits(llvm::StringRef userop_name);
 /// Lowers pure value-producing x86 SLEIGH `CPUI_CALLOTHER` userops (e.g. packed integer SIMD ops
 /// like `pmulld` / `vpmulld_*` / `vpmullw_*`) into scalar integer LLVM IR. Returns `nullptr` if
 /// `userop_name` or the operand/result widths are not recognized.

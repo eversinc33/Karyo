@@ -214,9 +214,13 @@ class LiftedModule {
 
   /// Compiles the LLVM module to a Windows COFF (.obj) relocatable object file.
   /// When `allow_preview` is false (default), refuses modules tainted with `!karyo.preview_stubbed`
-  /// or containing forbidden intrinsics. When `allow_preview` is true, clones the module and stubs
-  /// open sites + `clobber_reg` on the clone for decompiler preview without mutating `*this`.
+  /// or `!karyo.trace_slice`, or containing forbidden intrinsics. When `allow_preview` is true,
+  /// clones the module and stubs open sites + `clobber_reg` on the clone for decompiler preview
+  /// without mutating `*this`.
   std::vector<uint8_t> emit_coff_object(bool allow_preview = false) const;
+
+  /// True iff the module carries `!karyo.trace_slice` metadata (single-trace symbolic slice).
+  bool is_trace_slice() const;
 
   /// Extracts any custom external symbol -> target VA bindings recorded in `!karyo.extern_syms`.
   std::unordered_map<std::string, VA> extern_symbols() const;

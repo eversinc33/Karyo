@@ -40,6 +40,12 @@ struct BreakpointHit {
   std::map<std::string, uint64_t> regs;
 };
 
+struct BreakpointHitSpec {
+  VA pc = 0;
+  /// 1-indexed hit count at which to stop execution (0 = watch only, never stops).
+  uint64_t stop_on_hit = 1;
+};
+
 struct MemProtectRange {
   VA va = 0;
   size_t size = 0;
@@ -55,6 +61,9 @@ struct EmulationOptions {
   size_t max_insns = 100000;
   bool record_trace = true;
   bool count_insns = false;
+  /// When true (and no per-instruction/block counting hooks are requested), skips the global
+  /// `UC_HOOK_BLOCK` hook and relies on Unicorn's native instruction-count limit for maximum JIT speed.
+  bool fast_forward = false;
   /// When true, maps deterministic `xor eax, eax; ret [N]` stubs at synthetic IAT addresses.
   bool stub_iat = false;
   /// Optional `[va, size]` ranges to snapshot at the end of emulation.
@@ -69,6 +78,9 @@ struct EmulationOptions {
   /// Execution breakpoints: stops emulation cleanly upon reaching any PC in `break_on_pcs` and records a
   /// `BreakpointHit` with full GPR snapshot.
   std::vector<VA> break_on_pcs;
+  /// Hit-counted execution breakpoints: stops cleanly on the `stop_on_hit`-th reach of `pc` and records a
+  /// `BreakpointHit` with full GPR snapshot.
+  std::vector<BreakpointHitSpec> break_on_pc_hits;
   /// Non-stopping execution watchpoints: records a `BreakpointHit` (with full GPR snapshot) up to `max_bp_hits` times
   /// whenever execution reaches any PC in `watch_pcs`, without halting.
   std::vector<VA> watch_pcs;
@@ -166,6 +178,14 @@ struct DifferentialTestResult {
 /// snapshot capture, trace-guided indirect branch discovery, and differential testing.
 class MicroEmulator {
  public:
+  static const VA kDefaultStackBase;
+  static constexpr size_t kDefaultStackSize = 0x80000;
+  static const VA kTebBase64;
+  static const VA kPebBase64;
+  static const VA kTebBase32;
+  static const VA kPebBase32;
+  static constexpr size_t kTebPebSize = 0x2000;
+
   explicit MicroEmulator(Arch arch);
   ~MicroEmulator();
 

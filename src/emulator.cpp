@@ -109,6 +109,12 @@ uc_err uc_emu_stop(uc_engine* uc);
 
 namespace karyo {
 
+const VA MicroEmulator::kDefaultStackBase = 0x7FF00000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
+const VA MicroEmulator::kTebBase64 = 0x7FFDF0000000ULL;     // KARYO-ALLOW: MicroEmulator synthetic memory layout
+const VA MicroEmulator::kPebBase64 = 0x7FFD80000000ULL;     // KARYO-ALLOW: MicroEmulator synthetic memory layout
+const VA MicroEmulator::kTebBase32 = 0x7FFDF000ULL;         // KARYO-ALLOW: MicroEmulator synthetic memory layout
+const VA MicroEmulator::kPebBase32 = 0x7FFD8000ULL;         // KARYO-ALLOW: MicroEmulator synthetic memory layout
+
 void EmulationResult::apply_snapshots_to_overlay(OverlayMap& ov, MemoryMutability mut, const std::string& label) const {
   for (const auto& [va, bytes] : snapshots) {
     ov.add_region(va, bytes, mut, label);
@@ -226,6 +232,12 @@ struct UcGuard {
 
 constexpr size_t kMaxTraceEntries = 250000;
 
+struct PcHitTracker {
+  uint64_t hits = 0;
+  uint64_t stop_on_hit = 0;
+  bool watch_only = false;
+};
+
 struct TraceHookCtx {
   uint64_t count = 0;
   bool record = true;
@@ -245,6 +257,7 @@ struct TraceHookCtx {
   uc_engine* uc = nullptr;
   ZydisDecoder zydis_dec{};
   std::unordered_map<uint64_t, uint32_t> block_insn_cache;
+  std::unordered_map<VA, PcHitTracker> pc_hit_trackers;
 };
 
 void block_hook_cb(uc_engine* uc, uint64_t address, uint32_t size, void* user_data) {
@@ -387,13 +400,17 @@ void mem_read_hook_cb(uc_engine* uc, int /*type*/, uint64_t address, int size, i
   }
 }
 
+void record_bp_hit(uc_engine* uc, uint64_t address, TraceHookCtx* ctx) {
+  if (ctx->opts && ctx->bp_hits && ctx->rtable && ctx->bp_hits->size() < ctx->opts->max_bp_hits) {
+    auto regs = read_all_gprs(uc, ctx->arch, *ctx->rtable);
+    regs[ctx->arch == Arch::X86_64 ? "rip" : "eip"] = static_cast<VA>(address);
+    ctx->bp_hits->push_back(BreakpointHit{ctx->count, static_cast<VA>(address), std::move(regs)});
+  }
+}
+
 void bp_watch_hook_cb(uc_engine* uc, uint64_t address, uint32_t /*size*/, void* user_data) {
   auto* ctx = static_cast<TraceHookCtx*>(user_data);
-  if (!ctx->opts || !ctx->bp_hits || !ctx->rtable) return;
-  if (ctx->bp_hits->size() >= ctx->opts->max_bp_hits) return;
-  auto regs = read_all_gprs(uc, ctx->arch, *ctx->rtable);
-  regs[ctx->arch == Arch::X86_64 ? "rip" : "eip"] = static_cast<VA>(address);
-  ctx->bp_hits->push_back(BreakpointHit{ctx->count, static_cast<VA>(address), std::move(regs)});
+  record_bp_hit(uc, address, ctx);
 }
 
 uint32_t cpuid_hook_cb(uc_engine* uc, void* user_data) {
@@ -422,11 +439,29 @@ uint32_t cpuid_hook_cb(uc_engine* uc, void* user_data) {
 
 void bp_stop_hook_cb(uc_engine* uc, uint64_t address, uint32_t /*size*/, void* user_data) {
   auto* ctx = static_cast<TraceHookCtx*>(user_data);
-  if (ctx->opts && ctx->bp_hits && ctx->rtable && ctx->bp_hits->size() < ctx->opts->max_bp_hits) {
-    auto regs = read_all_gprs(uc, ctx->arch, *ctx->rtable);
-    regs[ctx->arch == Arch::X86_64 ? "rip" : "eip"] = static_cast<VA>(address);
-    ctx->bp_hits->push_back(BreakpointHit{ctx->count, static_cast<VA>(address), std::move(regs)});
+  record_bp_hit(uc, address, ctx);
+  ctx->stopped_cleanly = true;
+  if (uc) uc_emu_stop(uc);
+}
+
+void bp_hit_hook_cb(uc_engine* uc, uint64_t address, uint32_t /*size*/, void* user_data) {
+  auto* ctx = static_cast<TraceHookCtx*>(user_data);
+  auto it = ctx->pc_hit_trackers.find(static_cast<VA>(address));
+  if (it == ctx->pc_hit_trackers.end()) return;
+  auto& tracker = it->second;
+  const uint64_t hits = ++tracker.hits;
+  const bool should_stop = (tracker.stop_on_hit > 0 && hits == tracker.stop_on_hit);
+  if (should_stop || tracker.watch_only) {
+    record_bp_hit(uc, address, ctx);
   }
+  if (should_stop) {
+    ctx->stopped_cleanly = true;
+    if (uc) uc_emu_stop(uc);
+  }
+}
+
+void ret_sentinel_stop_hook_cb(uc_engine* uc, uint64_t /*address*/, uint32_t /*size*/, void* user_data) {
+  auto* ctx = static_cast<TraceHookCtx*>(user_data);
   ctx->stopped_cleanly = true;
   if (uc) uc_emu_stop(uc);
 }
@@ -491,15 +526,15 @@ void noreturn_stop_hook_cb(uc_engine* uc, uint64_t /*address*/, uint32_t /*size*
   if (uc) uc_emu_stop(uc);
 }
 
-constexpr VA kDefaultStackBase = 0x7FF00000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
-constexpr size_t kDefaultStackSize = 0x80000;
+const VA& kDefaultStackBase = MicroEmulator::kDefaultStackBase;
+constexpr size_t kDefaultStackSize = MicroEmulator::kDefaultStackSize;
 constexpr VA kRetSentinelVa = 0x7FE00000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
-constexpr VA kTebBase64 = 0x7FFDF0000000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
-constexpr VA kPebBase64 = 0x7FFD80000000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
-constexpr VA kTebBase32 = 0x7FFDF000ULL;      // KARYO-ALLOW: MicroEmulator synthetic memory layout
-constexpr VA kPebBase32 = 0x7FFD8000ULL;      // KARYO-ALLOW: MicroEmulator synthetic memory layout
-constexpr VA kGdtBase32 = 0x7FFC0000ULL;      // KARYO-ALLOW: MicroEmulator 32-bit GDT page
-constexpr size_t kTebPebSize = 0x2000;
+const VA& kTebBase64 = MicroEmulator::kTebBase64;
+const VA& kPebBase64 = MicroEmulator::kPebBase64;
+const VA& kTebBase32 = MicroEmulator::kTebBase32;
+const VA& kPebBase32 = MicroEmulator::kPebBase32;
+constexpr VA kGdtBase32 = 0x7FFC0000ULL;  // KARYO-ALLOW: MicroEmulator 32-bit GDT page
+constexpr size_t kTebPebSize = MicroEmulator::kTebPebSize;
 constexpr VA kDefaultScratchBase = 0x60000000ULL;   // KARYO-ALLOW: MicroEmulator synthetic memory layout
 constexpr VA kFallbackScratchBase = 0x10000000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
 constexpr VA kX86UserLimitVa = 0xFFF00000ULL;       // KARYO-ALLOW: MicroEmulator synthetic memory layout
@@ -1186,6 +1221,7 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       guard.uc,
       {},
       {},
+      {},
   };
 
   ZydisDecoderInit(&hook_ctx.zydis_dec,
@@ -1193,8 +1229,8 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
                    arch_ == Arch::X86_64 ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
 
   // JIT Fast-Path: only attach global [1, 0] UC_HOOK_CODE when per-instruction tracing or
-  // indirect-jump counting is requested; otherwise use UC_HOOK_BLOCK (once per basic block)
-  // so Unicorn stays in TCG JIT while still reporting accurate `insns_executed`.
+  // indirect-jump counting is requested; when `fast_forward` is enabled, skip UC_HOOK_BLOCK too
+  // and rely on Unicorn's native instruction-count limit (`count = opts.max_insns`) for maximum JIT speed.
   const bool need_global_code_hook = opts.record_trace || opts.count_insns || opts.stop_after_indirect_jumps > 0;
   if (need_global_code_hook) {
     uc_hook hh_code = 0;
@@ -1203,11 +1239,19 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
                   "uc_hook_add(code)")) {
       return res;
     }
-  } else {
+  } else if (!opts.fast_forward) {
     uc_hook hh_block = 0;
     if (!check_uc(uc_hook_add(guard.uc, &hh_block, KARYO_UC_HOOK_BLOCK, reinterpret_cast<void*>(&block_hook_cb),
                               &hook_ctx, 1, 0),
                   "uc_hook_add(block)")) {
+      return res;
+    }
+  } else if (opts.stop_va.has_value() && *opts.stop_va != ret_sentinel) {
+    uc_hook hh_ret = 0;
+    if (!check_uc(
+            uc_hook_add(guard.uc, &hh_ret, KARYO_UC_HOOK_CODE, reinterpret_cast<void*>(&ret_sentinel_stop_hook_cb),
+                        &hook_ctx, ret_sentinel, ret_sentinel),
+            "uc_hook_add(ret_sentinel)")) {
       return res;
     }
   }
@@ -1239,6 +1283,23 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       if (!check_uc(uc_hook_add(guard.uc, &hh_bp, KARYO_UC_HOOK_CODE, reinterpret_cast<void*>(&bp_stop_hook_cb),
                                 &hook_ctx, pc, pc),
                     "uc_hook_add(break_pc)")) {
+        return res;
+      }
+    }
+  }
+
+  for (const auto& spec : opts.break_on_pc_hits) {
+    auto [it, inserted] = hook_ctx.pc_hit_trackers.emplace(spec.pc, PcHitTracker{});
+    if (spec.stop_on_hit == 0) {
+      it->second.watch_only = true;
+    } else if (it->second.stop_on_hit == 0 || spec.stop_on_hit < it->second.stop_on_hit) {
+      it->second.stop_on_hit = spec.stop_on_hit;
+    }
+    if (inserted) {
+      uc_hook hh_bp_hit = 0;
+      if (!check_uc(uc_hook_add(guard.uc, &hh_bp_hit, KARYO_UC_HOOK_CODE, reinterpret_cast<void*>(&bp_hit_hook_cb),
+                                &hook_ctx, spec.pc, spec.pc),
+                    "uc_hook_add(break_pc_hit)")) {
         return res;
       }
     }
@@ -1291,6 +1352,9 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       res.halted_cleanly = true;
     } else {
       res.hit_insn_limit = true;
+      if (opts.fast_forward && !need_global_code_hook) {
+        res.insns_executed = opts.max_insns;
+      }
       res.error = "Exceeded max_insns without reaching stop address";
     }
   } else if (hook_ctx.stopped_cleanly) {
