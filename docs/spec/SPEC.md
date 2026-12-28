@@ -1,6 +1,6 @@
 # Karyo — Architecture & Design Specification
 
-**Version:** 0.2.1  
+**Version:** 0.2.2  
 **Scope:** Standalone, headless, agent-first reverse engineering and deobfuscation framework for **Windows PE (PE32 / PE32+) x86 / x86-64** binaries.
 
 ---
