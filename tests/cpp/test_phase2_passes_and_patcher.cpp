@@ -4000,6 +4000,7 @@ TEST(Phase2PatcherTest, RawStateShimStdcallRetAndWin64Pdata) {
     ASSERT_TRUE(rp.halted_cleanly) << rp.error;
     EXPECT_EQ(rp.final_regs["eax"], 42u);
     EXPECT_EQ(rp.final_regs["esp"], ro.final_regs["esp"]);
+    proj.reset();
     std::filesystem::remove_all(tmp_root);
   }
 
@@ -21178,6 +21179,7 @@ define i64 @sub_140001000(i64 %x) {
                                                         {{"__karyo_open_site_1_140001010", 0x140001000ULL}}),
                  std::runtime_error);
     EXPECT_FALSE(std::filesystem::exists(out_pe));
+    proj.reset();
     std::filesystem::remove_all(tmp_dir);
   }
 

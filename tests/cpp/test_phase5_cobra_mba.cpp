@@ -155,6 +155,7 @@ TEST(Phase5CoBRAMBATest, SimplifiesLiftedNativeMixedProductMBAToSmtEquivalentIR)
   EXPECT_TRUE(proof.equivalent) << proof.reason << "\nCOBRA IR:\n" << ir;
   EXPECT_EQ(proof.status, karyo::EquivStatus::Proven);
 
+  proj.reset();
   std::filesystem::remove_all(tmp);
 }
 

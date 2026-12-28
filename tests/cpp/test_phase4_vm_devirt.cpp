@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <vector>
 
 namespace {
@@ -190,6 +191,14 @@ std::vector<uint8_t> assemble_stack_vm() {
   return buf;
 }
 
+bool write_vm_fixture(const std::filesystem::path& path, const std::vector<uint8_t>& bytecode) {
+  const auto bytes = build_vm_pe64(assemble_stack_vm(), bytecode);
+  std::ofstream out(path, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  out.close();
+  return out.good();
+}
+
 }  // namespace
 
 TEST(Phase4VMDevirtTest, StackVMWithMBAHandlerDevirtualizesToPureNativeCode) {
@@ -217,13 +226,7 @@ TEST(Phase4VMDevirtTest, StackVMWithMBAHandlerDevirtualizesToPureNativeCode) {
   auto patched_pe = tmp / "stack_vm_devirt.exe";
   auto ws_dir = tmp / "stack_vm.karyo";
 
-  {
-    auto pe_bytes = build_vm_pe64(assemble_stack_vm(), bytecode);
-    FILE* f = std::fopen(orig_pe.c_str(), "wb");
-    ASSERT_NE(f, nullptr);
-    std::fwrite(pe_bytes.data(), 1, pe_bytes.size(), f);
-    std::fclose(f);
-  }
+  ASSERT_TRUE(write_vm_fixture(orig_pe, bytecode));
 
   auto proj = karyo::Project::create(orig_pe.string(), ws_dir.string());
 
@@ -282,6 +285,7 @@ TEST(Phase4VMDevirtTest, StackVMWithMBAHandlerDevirtualizesToPureNativeCode) {
   EXPECT_TRUE(v_res.passed) << v_res.reason;
   EXPECT_EQ(v_res.vectors_tested, 3u);
 
+  proj.reset();
   std::filesystem::remove_all(tmp);
 }
 
@@ -293,13 +297,7 @@ TEST(Phase6DevirtPrimitivesTest, ShowDisassemblyFindBytesAndEmulatorWatchpoints)
   auto orig_pe = tmp / "prim.exe";
   auto ws_dir = tmp / "prim.karyo";
 
-  {
-    auto pe_bytes = build_vm_pe64(assemble_stack_vm(), bytecode);
-    FILE* f = std::fopen(orig_pe.c_str(), "wb");
-    ASSERT_NE(f, nullptr);
-    std::fwrite(pe_bytes.data(), 1, pe_bytes.size(), f);
-    std::fclose(f);
-  }
+  ASSERT_TRUE(write_vm_fixture(orig_pe, bytecode));
 
   auto proj = karyo::Project::create(orig_pe.string(), ws_dir.string());
 
@@ -345,6 +343,7 @@ TEST(Phase6DevirtPrimitivesTest, ShowDisassemblyFindBytesAndEmulatorWatchpoints)
   EXPECT_EQ(eres.mem_writes[0].addr, 0x140003000ULL);
   EXPECT_EQ(eres.mem_writes[0].value, 0x140000000ULL);
 
+  proj.reset();
   std::filesystem::remove_all(tmp);
 }
 

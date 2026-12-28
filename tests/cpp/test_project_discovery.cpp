@@ -2,6 +2,7 @@
 
 #include <karyo/concolic_explorer.hpp>
 #include <karyo/project.hpp>
+#include <llvm/Support/Process.h>
 
 #include <algorithm>
 #include <array>
@@ -12,7 +13,6 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
-#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -109,7 +109,7 @@ class TempProjectEnv {
                  const std::vector<std::array<uint32_t, 3>>& pdata_entries) {
     static std::atomic<uint64_t> counter{0};
     const uint64_t id = counter.fetch_add(1, std::memory_order_relaxed);
-    const auto pid = static_cast<unsigned long long>(::getpid());
+    const auto pid = static_cast<unsigned long long>(llvm::sys::Process::getProcessId());
     const auto now_ns = static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count());
     const auto base = std::filesystem::temp_directory_path() / ("karyo_proj_disc_" + std::to_string(pid) + "_" +
                                                                 std::to_string(now_ns) + "_" + std::to_string(id));

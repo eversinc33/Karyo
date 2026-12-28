@@ -391,6 +391,7 @@ TEST(PEImageTest, IATBindingConsistencyAcrossProjectAndConcolic) {
     EXPECT_EQ(ib.stdcall_bytes, 0u);
   }
 
+  proj.reset();
   fs::remove_all(tmp_dir);
 }
 
@@ -547,6 +548,7 @@ TEST(PEImageTest, EmulateAndConcolicReadOwnPEHeaders) {
   const std::string ir = crep.module->to_ir_string();
   EXPECT_NE(ir.find("ret i64 17744"), std::string::npos) << ir;
 
+  proj.reset();
   fs::remove_all(tmp_dir);
 }
 
