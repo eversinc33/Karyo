@@ -191,6 +191,11 @@ uint32_t lower_private_alloca_atomic_rmws(llvm::Function& F, llvm::AllocaInst* a
         }
       } else if (auto* ms = llvm::dyn_cast<llvm::MemSetInst>(usr)) {
         if (ms->isVolatile() || ms->getRawDest() != cur || u.getOperandNo() != 0) escaped = true;
+      } else if (auto* mt = llvm::dyn_cast<llvm::MemTransferInst>(usr)) {
+        if (mt->isVolatile() || !((u.getOperandNo() == 0 && mt->getRawDest() == cur) ||
+                                  (u.getOperandNo() == 1 && mt->getRawSource() == cur))) {
+          escaped = true;
+        }
       } else if (auto* call = llvm::dyn_cast<llvm::CallInst>(usr)) {
         llvm::Function* cal_f = call->getCalledFunction();
         const bool ok_intr =

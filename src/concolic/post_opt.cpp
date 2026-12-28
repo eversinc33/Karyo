@@ -381,6 +381,7 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   byte_changed |= (passes::forward_alloca_loads(*mod_) > 0);
   byte_changed |= (passes::eliminate_dead_alloca_stores(*mod_) > 0);
   if (byte_changed) {
+    passes::fold_overlay_constants(*mod_, ctx_.arch, ctx_.overlay);
     ctx_.lm.run_passes(round3_pipe, &ctx_.overlay);
   }
   bool post_clean = resolve_folded_constant_indirect_calls();

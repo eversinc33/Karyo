@@ -1113,7 +1113,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
         }
 
         if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
-          if (!llvm::isa<llvm::MemSetInst>(cb)) {
+          if (!llvm::isa<llvm::MemSetInst>(cb) && !llvm::isa<llvm::MemTransferInst>(cb)) {
             auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb);
             if (ii && (ii->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
                        ii->getIntrinsicID() == llvm::Intrinsic::lifetime_end)) {
@@ -1511,6 +1511,97 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
             bmap[off + static_cast<int64_t>(k)] = ByteVal{true, fill, nullptr, 0, -1};
           }
           if (bmap.size() > kMaxTrackedBytesPerAlloca) bmap.clear();
+        } else if (auto* mti = llvm::dyn_cast<llvm::MemTransferInst>(&inst)) {
+          auto* clen = llvm::dyn_cast<llvm::ConstantInt>(mti->getLength());
+          const bool has_valid_len =
+              !mti->isVolatile() && clen && clen->getValue().getActiveBits() <= 64 && clen->getZExtValue() <= 4096;
+          llvm::AllocaInst* dst_ai = nullptr;
+          int64_t dst_off = 0;
+          if (!tctx.resolve_ptr(mti->getRawDest(), dl, dst_ai, dst_off)) {
+            llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
+            if (!mti->isVolatile() &&
+                ir::collect_bounded_ptr_targets(mti->getRawDest(), dl, tctx, targets, 0, 0, &DT)) {
+              for (const auto& [tai, toff] : targets) {
+                if (has_valid_len) {
+                  erase_alloca_range_or_clear(tai, toff, clen->getZExtValue());
+                } else {
+                  state[tai].clear();
+                }
+              }
+            } else if (auto* uai = tctx.find_underlying(mti->getRawDest())) {
+              int64_t lo = 0;
+              int64_t hi_excl = 0;
+              if (has_valid_len && clen->getZExtValue() > 0 &&
+                  ir::resolve_alloca_gep_byte_range(mti->getRawDest(), uai, dl, clen->getZExtValue(), lo, hi_excl,
+                                                    &bb)) {
+                erase_alloca_interval(uai, lo, hi_excl);
+              } else {
+                state[uai].clear();
+              }
+            } else if (has_valid_len && clen->getZExtValue() > 0 && mti->getDestAddressSpace() == kTargetAS) {
+              if (auto proven = ir::resolve_proven_as1_alloca_byte_range(mti->getRawDest(), clen->getZExtValue(), tctx,
+                                                                         dl, mti, &DT, &lifetime_cache)) {
+                erase_alloca_interval(proven->ai, proven->lo, proven->hi_excl);
+              } else {
+                for (llvm::AllocaInst* eai : currently_escaped) {
+                  if (esc_may_alias(mti->getRawDest(), eai)) {
+                    state[eai].clear();
+                  }
+                }
+              }
+            } else {
+              for (llvm::AllocaInst* eai : currently_escaped) {
+                if (mti->isVolatile() || esc_may_alias(mti->getRawDest(), eai)) {
+                  state[eai].clear();
+                }
+              }
+            }
+            continue;
+          }
+          if (mti->isVolatile() || !has_valid_len || dst_off < 0) {
+            state[dst_ai].clear();
+            continue;
+          }
+          const uint64_t len = clen->getZExtValue();
+          if (len == 0) continue;
+          if (static_cast<uint64_t>(dst_off) > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - len ||
+              !ir::alloca_range_in_index_bounds(dst_ai, dst_off, len, dl)) {
+            state[dst_ai].clear();
+            continue;
+          }
+          llvm::AllocaInst* src_ai = nullptr;
+          int64_t src_off = 0;
+          const bool resolved_src =
+              tctx.resolve_ptr(mti->getRawSource(), dl, src_ai, src_off) && src_off >= 0 &&
+              static_cast<uint64_t>(src_off) <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - len &&
+              mti->getDestAddressSpace() == dst_ai->getAddressSpace() &&
+              mti->getSourceAddressSpace() == src_ai->getAddressSpace() &&
+              ir::alloca_range_in_index_bounds(src_ai, src_off, len, dl);
+          if (!resolved_src) {
+            erase_alloca_range_or_clear(dst_ai, dst_off, len);
+            continue;
+          }
+          // Snapshot source bytes first so overlapping `llvm.memmove` on `src_ai == dst_ai`
+          // preserves exact copy semantics in both shift directions.
+          std::vector<std::optional<ByteVal>> snap(static_cast<size_t>(len));
+          if (auto sit = state.find(src_ai); sit != state.end()) {
+            const auto& src_map = sit->second;
+            for (uint64_t k = 0; k < len; ++k) {
+              if (auto bit = src_map.find(src_off + static_cast<int64_t>(k)); bit != src_map.end()) {
+                snap[static_cast<size_t>(k)] = bit->second;
+              }
+            }
+          }
+          auto& dst_map = state[dst_ai];
+          for (uint64_t k = 0; k < len; ++k) {
+            const int64_t dpos = dst_off + static_cast<int64_t>(k);
+            if (snap[static_cast<size_t>(k)].has_value()) {
+              dst_map[dpos] = *snap[static_cast<size_t>(k)];
+            } else {
+              dst_map.erase(dpos);
+            }
+          }
+          if (dst_map.size() > kMaxTrackedBytesPerAlloca) dst_map.clear();
         } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
           if (li->isAtomic()) {
             for (llvm::AllocaInst* eai : currently_escaped) {

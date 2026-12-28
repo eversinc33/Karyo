@@ -20810,6 +20810,217 @@ exit:
   }
 }
 
+TEST(Phase2PassesTest, ForwardAllocaLoadsHandlesMemTransferOverlapAndInvalidation) {
+  std::string err;
+
+  // 1. Positive: downward overlapping llvm.memmove (VmCheckStack shift idiom).
+  {
+    const std::string ir = R"(
+declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)
+define i64 @memmove_down() {
+entry:
+  %buf = alloca [64 x i8], align 16
+  %p16 = getelementptr inbounds i8, ptr %buf, i64 16
+  %p24 = getelementptr inbounds i8, ptr %buf, i64 24
+  %p32 = getelementptr inbounds i8, ptr %buf, i64 32
+  store i64 1234605616436508552, ptr %p24, align 8
+  store i64 -6144092014192639983, ptr %p32, align 8
+  call void @llvm.memmove.p0.p0.i64(ptr %p16, ptr %p24, i64 24, i1 false)
+  %a = load i64, ptr %p16, align 8
+  %b = load i64, ptr %p24, align 8
+  %r = xor i64 %a, %b
+  ret i64 %r
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 2u) << lm->to_ir_string();
+    EXPECT_NE(lm->to_ir_string().find("1234605616436508552"), std::string::npos);
+    EXPECT_NE(lm->to_ir_string().find("-6144092014192639983"), std::string::npos);
+    EXPECT_EQ(lm->to_ir_string().find("load i64"), std::string::npos);
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+
+  // 2. Positive: upward overlapping llvm.memmove must snapshot before writing.
+  {
+    const std::string ir = R"(
+declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)
+define i64 @memmove_up() {
+entry:
+  %buf = alloca [64 x i8], align 16
+  %p8 = getelementptr inbounds i8, ptr %buf, i64 8
+  %p16 = getelementptr inbounds i8, ptr %buf, i64 16
+  %p24 = getelementptr inbounds i8, ptr %buf, i64 24
+  store i64 111111111111, ptr %p8, align 8
+  store i64 222222222222, ptr %p16, align 8
+  call void @llvm.memmove.p0.p0.i64(ptr %p16, ptr %p8, i64 16, i1 false)
+  %a = load i64, ptr %p16, align 8
+  %b = load i64, ptr %p24, align 8
+  %r = add i64 %a, %b
+  ret i64 %r
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 2u) << lm->to_ir_string();
+    EXPECT_NE(lm->to_ir_string().find("add i64 111111111111, 222222222222"), std::string::npos) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+
+  // 3. Positive: cross-alloca llvm.memcpy forwards symbolic SSA value.
+  {
+    const std::string ir = R"(
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+define i64 @memcpy_cross(i64 %x) {
+entry:
+  %src = alloca [32 x i8], align 8
+  %dst = alloca [32 x i8], align 8
+  %s8 = getelementptr inbounds i8, ptr %src, i64 8
+  %d16 = getelementptr inbounds i8, ptr %dst, i64 16
+  store i64 %x, ptr %s8, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %d16, ptr %s8, i64 8, i1 false)
+  %v = load i64, ptr %d16, align 8
+  ret i64 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 1u) << lm->to_ir_string();
+    EXPECT_NE(lm->to_ir_string().find("ret i64 %x"), std::string::npos) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+
+  // 4. Positive + Negative: external-source llvm.memcpy invalidates overwritten bytes in an
+  //    unescaped alloca while preserving disjoint known bytes.
+  {
+    const std::string ir = R"(
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+define i64 @memcpy_ext(ptr %ext) {
+entry:
+  %buf = alloca [32 x i8], align 8
+  %p16 = getelementptr inbounds i8, ptr %buf, i64 16
+  store i64 4919, ptr %buf, align 8
+  store i64 48879, ptr %p16, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %buf, ptr %ext, i64 8, i1 false)
+  %v0 = load i64, ptr %buf, align 8
+  %v16 = load i64, ptr %p16, align 8
+  %r = add i64 %v0, %v16
+  ret i64 %r
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 1u) << lm->to_ir_string();
+    EXPECT_NE(lm->to_ir_string().find("add i64 %v0, 48879"), std::string::npos) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+
+  // 5. Negative: copying unknown source bytes over known destination bytes must erase stale dst bytes.
+  {
+    const std::string ir = R"(
+declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)
+define i64 @memmove_unknown_src() {
+entry:
+  %buf = alloca [32 x i8], align 8
+  %p8 = getelementptr inbounds i8, ptr %buf, i64 8
+  store i64 51966, ptr %buf, align 8
+  call void @llvm.memmove.p0.p0.i64(ptr %buf, ptr %p8, i64 8, i1 false)
+  %v = load i64, ptr %buf, align 8
+  ret i64 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+
+  // 6. Negative: volatile memmove and dynamic-length memcpy must invalidate destination.
+  {
+    const std::string ir_vol = R"(
+declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)
+define i64 @memmove_volatile() {
+entry:
+  %buf = alloca [32 x i8], align 8
+  %p8 = getelementptr inbounds i8, ptr %buf, i64 8
+  store i64 111, ptr %buf, align 8
+  store i64 222, ptr %p8, align 8
+  call void @llvm.memmove.p0.p0.i64(ptr %buf, ptr %p8, i64 8, i1 true)
+  %v = load i64, ptr %buf, align 8
+  ret i64 %v
+}
+)";
+    auto lm_v = karyo::LiftedModule::from_ir(ir_vol, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm_v, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm_v->module()), 0u) << lm_v->to_ir_string();
+    ASSERT_TRUE(lm_v->verify(&err)) << err;
+
+    const std::string ir_dyn = R"(
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+define i64 @memcpy_dyn_len(ptr %ext, i64 %n) {
+entry:
+  %buf = alloca [32 x i8], align 8
+  store i64 333, ptr %buf, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %buf, ptr %ext, i64 %n, i1 false)
+  %v = load i64, ptr %buf, align 8
+  ret i64 %v
+}
+)";
+    auto lm_d = karyo::LiftedModule::from_ir(ir_dyn, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm_d, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm_d->module()), 0u) << lm_d->to_ir_string();
+    ASSERT_TRUE(lm_d->verify(&err)) << err;
+  }
+
+  // 7. Sibling: localize_stack_frame lowers atomicrmw xchg on an unescaped local frame with
+  //    non-volatile llvm.memmove, and refuses when the memmove is volatile.
+  {
+    const std::string ir_ok = R"(
+declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)
+define i32 @rmw_with_memmove() {
+entry:
+  %karyo_cstack = alloca [64 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %karyo_cstack, i64 0
+  %p8 = getelementptr inbounds i8, ptr %karyo_cstack, i64 8
+  store i32 42, ptr %p8, align 4
+  call void @llvm.memmove.p0.p0.i64(ptr %p0, ptr %p8, i64 8, i1 false)
+  %old = atomicrmw xchg ptr %p0, i32 99 seq_cst, align 4
+  ret i32 %old
+}
+!karyo.local_frame = !{!0}
+!0 = !{i64 87960931237888, i64 87960931237952, i64 87960931237888, i64 87960931237952, !"karyo_cstack"}
+)";
+    auto lm_ok = karyo::LiftedModule::from_ir(ir_ok, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm_ok, nullptr);
+    EXPECT_GT(karyo::passes::localize_stack_frame(lm_ok->module(), karyo::Arch::X86_64), 0u) << lm_ok->to_ir_string();
+    EXPECT_EQ(lm_ok->to_ir_string().find("atomicrmw"), std::string::npos) << lm_ok->to_ir_string();
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm_ok->module()), 1u) << lm_ok->to_ir_string();
+    EXPECT_NE(lm_ok->to_ir_string().find("ret i32 42"), std::string::npos) << lm_ok->to_ir_string();
+    ASSERT_TRUE(lm_ok->verify(&err)) << err;
+
+    const std::string ir_vol = R"(
+declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)
+define i32 @rmw_with_volatile_memmove() {
+entry:
+  %karyo_cstack = alloca [64 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %karyo_cstack, i64 0
+  %p8 = getelementptr inbounds i8, ptr %karyo_cstack, i64 8
+  store i32 42, ptr %p8, align 4
+  call void @llvm.memmove.p0.p0.i64(ptr %p0, ptr %p8, i64 8, i1 true)
+  %old = atomicrmw xchg ptr %p0, i32 99 seq_cst, align 4
+  ret i32 %old
+}
+!karyo.local_frame = !{!0}
+!0 = !{i64 87960931237888, i64 87960931237952, i64 87960931237888, i64 87960931237952, !"karyo_cstack"}
+)";
+    auto lm_v = karyo::LiftedModule::from_ir(ir_vol, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm_v, nullptr);
+    EXPECT_EQ(karyo::passes::localize_stack_frame(lm_v->module(), karyo::Arch::X86_64), 0u) << lm_v->to_ir_string();
+    EXPECT_NE(lm_v->to_ir_string().find("atomicrmw"), std::string::npos) << lm_v->to_ir_string();
+    ASSERT_TRUE(lm_v->verify(&err)) << err;
+  }
+}
+
 namespace {
 
 std::vector<std::string> extract_coff_undef_symbols(const std::vector<uint8_t>& coff_bytes, uint16_t* machine_out) {
