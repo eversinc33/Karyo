@@ -1,10 +1,11 @@
 """Raw ELF patch validation and atomic output checks."""
 
 import hashlib
+import zipfile
 
 import pytest
 
-from karyo_android import patch_elf, write_patched_elf
+from karyo_android import patch_elf, replace_apk_library, write_patched_elf
 from test_elf import image
 
 
@@ -61,3 +62,44 @@ def test_write_patched_elf_is_atomic_and_preserves_source(tmp_path):
     write_patched_elf(source, output, [(0x1100, patch)], overwrite=True)
     with pytest.raises(ValueError, match='differ'):
         write_patched_elf(source, source, [(0x1100, patch)])
+
+
+def test_replace_apk_library_is_atomic_and_preserves_entries(tmp_path):
+    source = tmp_path / 'demo.apk'
+    output = tmp_path / 'demo.patched.apk'
+    member = 'lib/arm64-v8a/libdemo.so'
+    original = image(183, 64, CODE)
+    patch = bytes.fromhex('4000008b')
+    with zipfile.ZipFile(source, 'w') as archive:
+        archive.comment = b'apk-comment'
+        archive.writestr('AndroidManifest.xml', b'manifest')
+        archive.writestr(member, original, compress_type=zipfile.ZIP_STORED)
+        archive.writestr('assets/data.bin', b'untouched')
+
+    report = replace_apk_library(source, output, member, [(0x1100, patch)],
+                                 compression=zipfile.ZIP_STORED)
+    assert report['original_apk_sha256'] == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert report['patched_apk_sha256'] == hashlib.sha256(output.read_bytes()).hexdigest()
+    assert report['original_library_sha256'] == hashlib.sha256(original).hexdigest()
+    assert report['patches'][0]['file_offset'] == 0x100
+    with zipfile.ZipFile(output) as archive:
+        assert archive.namelist() == ['AndroidManifest.xml', member, 'assets/data.bin']
+        assert archive.comment == b'apk-comment'
+        assert archive.read(member)[0x100:0x104] == patch
+        assert archive.read('AndroidManifest.xml') == b'manifest'
+        assert archive.read('assets/data.bin') == b'untouched'
+    assert source.read_bytes()[0:4] == b'PK\x03\x04'
+    assert sorted(path.name for path in tmp_path.iterdir()) == ['demo.apk', 'demo.patched.apk']
+
+    with pytest.raises(FileExistsError, match='already exists'):
+        replace_apk_library(source, output, member, [(0x1100, patch)])
+    replace_apk_library(source, output, member, [(0x1100, patch)],
+                        overwrite=True, compression=zipfile.ZIP_DEFLATED)
+    with zipfile.ZipFile(output) as archive:
+        assert archive.getinfo(member).compress_type == zipfile.ZIP_DEFLATED
+    with pytest.raises(ValueError, match='differ'):
+        replace_apk_library(source, source, member, [(0x1100, patch)])
+    with pytest.raises(ValueError, match='not found'):
+        replace_apk_library(source, output, 'lib/missing.so', [], overwrite=True)
+    with pytest.raises(ValueError, match='overlapping'):
+        replace_apk_library(source, output, member, [(0x1100, b'AB'), (0x1101, b'C')], overwrite=True)

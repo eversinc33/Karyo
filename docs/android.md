@@ -123,12 +123,17 @@ print(lib["native"]["before"], lib["native"]["after"])
 `write_patched_elf(source, output, patches, overwrite=False)` 先在同一目录写临时文件并 `fsync`，再用原子替换生成输出，返回原始与修补后 SHA-256、文件大小和逐补丁文件偏移。默认拒绝覆盖已有输出，且拒绝让输出路径等于源路径；需要覆盖时显式传 `overwrite=True`。
 
 ```python
-from karyo_android import patch_elf, write_patched_elf
+from karyo_android import patch_elf, replace_apk_library, write_patched_elf
 
 patched = patch_elf(open("libdemo.so", "rb").read(), [(0x1100, bytes.fromhex("4000008b"))])
 report = write_patched_elf("libdemo.so", "libdemo.patched.so", [(0x1100, bytes.fromhex("4000008b"))])
 print(report["original_sha256"], report["patched_sha256"], report["patches"])
+apk_report = replace_apk_library("demo.apk", "demo.patched.apk",
+                                 "lib/arm64-v8a/libdemo.so", [(0x1100, bytes.fromhex("4000008b"))])
+print(apk_report["original_apk_sha256"], apk_report["patched_library_sha256"])
 ```
+
+`replace_apk_library(source, output, member, patches, overwrite=False, compression=ZIP_DEFLATED)` 在内存中对指定 APK `lib/.../*.so` 条目的 ELF 字节应用同一套 `patch_elf` 校验，再逐条重建 ZIP 到同目录临时文件并 `fsync` 后原子替换输出。保留成员顺序、注释、时间戳、外部属性与 ZIP 归档注释；只支持 `ZIP_STORED` 与 `ZIP_DEFLATED`，加密、重复成员名、不支持的压缩方式、缺失成员、输出等于源路径，以及默认拒绝覆盖已有输出都会报错。报告返回 APK 与库的原始/修补 SHA-256、文件大小和逐补丁偏移。这不是 Android 签名或 apksigner 重签，也不重定位、不重建符号、不执行目标代码。
 
 ## 回归测试
 
