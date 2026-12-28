@@ -157,7 +157,8 @@ def _listing(data, loads, arch, decoder_mode, function, va, mode, count):
     return result
 
 
-def read_elf(data: bytes, *, symbol=None, va=None, mode=None, count=16, lift=False) -> dict:
+def read_elf(data: bytes, *, symbol=None, va=None, mode=None, count=16, lift=False,
+             unroll=0, native=False, decompile=False, inline_depth=0) -> dict:
     """Index a shared object and optionally decode one bounded linear sequence."""
     if not isinstance(data, bytes) or data[:4] != b'\x7fELF' or data[5:7] != b'\x01\x01':
         raise ValueError('expected little-endian ELF')
@@ -167,6 +168,8 @@ def read_elf(data: bytes, *, symbol=None, va=None, mode=None, count=16, lift=Fal
         raise ValueError('select a nonempty symbol or a VA, not both')
     if va is not None and (type(va) is not int or va < 0):
         raise ValueError('expected a nonnegative integer VA')
+    from .projection import wants_projection, project_arm
+    lift = wants_projection(lift, unroll, native, decompile, inline_depth)
     if lift and symbol is None and va is None:
         raise ValueError('LLVM lifting requires a symbol or VA')
     try:
@@ -189,6 +192,6 @@ def read_elf(data: bytes, *, symbol=None, va=None, mode=None, count=16, lift=Fal
     lib = dict(abi=abi, bits=bits, segments=loads, needed=needed, imports=imports,
                exports=exports, has_dynsym=has_dynsym, instructions=instructions)
     if lift:
-        from .arm_lift import lift_arm
-        lib['llvm_ir'] = lift_arm(data, abi, instructions)
+        lib.update(project_arm(data, abi, instructions, unroll=unroll, native=native, decompile=decompile,
+                               inline_depth=inline_depth))
     return lib

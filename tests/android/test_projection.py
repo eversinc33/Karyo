@@ -1,0 +1,154 @@
+"""End-to-end Android projection checks. Only fold LLVM constants, never run a target."""
+
+import json
+import sys
+from zipfile import ZipFile
+
+import pytest
+
+from karyo_android import analyze
+from test_android import cli
+from test_elf import image, read_elf
+
+pytest.importorskip('pypcode')
+llvm = pytest.importorskip('llvmlite.binding')
+from llvm_checks import folded_return
+from test_arm_lift import A64, ARM, CBZ, CSEL, THUMB
+
+
+# .text of examples/android/tiny_vm.S compiled for aarch64-linux-android24.
+VM = bytes.fromhex('ff4300d1 22408052 2260a072 431c0012 427c0853 83010034 7f040071 c0000054 '
+                   'e40740f9 7f080071 a0000054 000004ca f7ffff17 e10700f9 f5ffff17 0000048b '
+                   'f3ffff17 ff430091 c0035fd6')
+
+
+def fold(text, a, b, bits=64):
+    word = f'i{bits}'
+    caller = f'''define {word} @oracle() {{
+      %value = call {word} @karyo_1100({word} {a}, {word} {b})
+      ret {word} %value
+    }}'''
+    with llvm.parse_assembly(text + caller) as module:
+        module.get_function('karyo_1100').linkage = 'internal'
+        return folded_return(module, 'oracle')
+
+
+@pytest.fixture
+def package(tmp_path):
+    path = tmp_path / '二进制.apk'
+    member = 'lib/arm64-v8a/libtiny.so'
+    with ZipFile(path, 'w') as archive:
+        archive.writestr(member, image(183, 64, VM))
+        archive.writestr('lib/x86/libtiny.so', image())
+    return path, member
+
+
+def test_vm_static_specialization_and_cli(package):
+    path, member = package
+    original = path.read_bytes()
+    opts = dict(member=member, va=0x1100, count=19)
+    with pytest.raises(ValueError, match='loops'):
+        analyze(path, decompile=True, **opts)
+    with pytest.raises(ValueError, match='visit limit'):
+        analyze(path, unroll=4, **opts)
+    report = analyze(path, unroll=5, decompile=True, **opts)
+    selected, other = report['libraries']
+    assert 'native' not in selected and 'pseudocode' not in other and 'llvm_ir' not in other
+    assert 'br i1' not in selected['llvm_ir']
+    assert fold(selected['llvm_ir'], 17, 11) == (17 + 11) ^ 11
+    args = ('--member', member, '--va', '0x1100', '--count', '19', '--decompile')
+    ok = cli(path, *args, '--unroll', '5')
+    assert ok.returncode == 0, ok.stderr
+    assert ok.stdout == selected['pseudocode'] and not ok.stderr
+    for invalid in [('--unroll', '4'), ('--unroll', '65'), ('--llvm',)]:
+        err = cli(path, *args, *invalid)
+        assert err.returncode == 2 and not err.stdout and 'Traceback' not in err.stderr
+    assert path.read_bytes() == original
+
+
+def test_explicit_native_missing_does_not_fall_back(package, monkeypatch):
+    path, member = package
+    monkeypatch.setitem(sys.modules, '_karyo_native', None)
+    with pytest.raises(ValueError, match='_karyo_native'):
+        analyze(path, member=member, va=0x1100, count=19, unroll=5, native=True)
+    assert 'native' not in analyze(path, member=member, va=0x1100)['libraries'][0]
+
+
+@pytest.mark.parametrize('args', [dict(native=True), dict(decompile=True), dict(unroll=1), dict(inline_depth=1)])
+def test_options_require_selector(package, args):
+    with pytest.raises(ValueError, match='symbol or VA'):
+        analyze(package[0], **args)
+
+
+def test_native_vm_and_input_cfg(package):
+    pytest.importorskip('_karyo_native')
+    path, member = package
+    result = cli(path, '--member', member, '--va', '0x1100', '--count', '19', '--unroll', '5', '--native')
+    assert result.returncode == 0, result.stderr
+    selected, other = json.loads(result.stdout)['libraries']
+    assert 'native' not in other
+    native = selected['native']
+    assert native['before']['block_count'] == len(native['input_blocks']) == 17
+    assert native['after']['block_count'] == 1
+    assert native['after']['insn_count'] < native['before']['insn_count']
+    assert sum(b['va'] == 0x1114 for b in native['input_blocks']) == 5
+    assert 'br ' not in selected['llvm_ir']
+    for a, b in [(0, 0), (17, 11), (2**64 - 1, 2), (2**63, 2**63)]:
+        assert fold(selected['llvm_ir'], a, b) == ((a + b) % 2**64) ^ b
+
+
+@pytest.mark.parametrize('code,mode,expected', [(A64, None, 7), (ARM, 'arm', 7), (THUMB, 'thumb', 4),
+                                                  (CBZ, None, 7), (CSEL, None, 4)])
+def test_native_abi_and_pseudocode(code, mode, expected):
+    pytest.importorskip('_karyo_native')
+    machine, bits = (40, 32) if mode else (183, 64)
+    data = image(machine, bits, code)
+    lib = read_elf(data, va=0x1100, mode=mode, native=True, decompile=True)
+    assert lib['native']['triple'] in lib['llvm_ir'] and 'windows' not in lib['llvm_ir']
+    assert 'return ' in lib['pseudocode']
+    assert fold(lib['llvm_ir'], 3, 4, bits) == expected
+    if code == CBZ:
+        assert fold(lib['llvm_ir'], 0, 10) == 0
+        assert len(lib['native']['dispatcher_candidates']) == 1
+
+
+# stp x29,x30,[sp,#-16]!; bl helper; ldp x29,x30,[sp],#16; ret; helper: add x0,x0,x1; ret
+CALL = 'fd7bbfa9 03000094 fd7bc1a8 c0035fd6 '
+HELPER = '0000018b c0035fd6'
+
+
+@pytest.mark.parametrize('body,depth,expected', [
+    (CALL + HELPER, 1, 7),
+    (CALL.replace('03000094', '04000094 03000094') + HELPER, 1, 11),  # two calls to the same helper
+    (CALL + CALL + HELPER, 2, 7),
+    (CALL + '400000b4 0000018b c0035fd6', 1, 7),  # conditional helper
+])
+def test_direct_call_contexts(body, depth, expected):
+    data = image(183, 64, bytes.fromhex(body))
+    lib = read_elf(data, va=0x1100, inline_depth=depth, decompile=True)
+    assert fold(lib['llvm_ir'], 3, 4) == expected
+    if '400000b4' in body:
+        assert fold(lib['llvm_ir'], 0, 4) == 0
+    with pytest.raises(ValueError, match='CALL|depth'):
+        read_elf(data, va=0x1100, lift=True, inline_depth=depth - 1)
+
+
+@pytest.mark.parametrize('body,reason', [
+    (CALL + '1e0080d2 c0035fd6', 'return address'),
+    (CALL + 'ff4300d1 c0035fd6', 'unbalanced stack'),
+    (CALL + 'e0031eaa c0035fd6', 'symbolic address'),
+    (CALL + '00000094 c0035fd6', 'depth'),
+    (CALL, 'outside listing'),
+    ('02000094 c0035fd6 ' + HELPER, 'return address'),  # caller did not save LR
+    ('00003fd6 c0035fd6', 'CALLIND'),
+])
+def test_unresolved_calls_fail_closed(body, reason):
+    with pytest.raises(ValueError, match=reason):
+        read_elf(image(183, 64, bytes.fromhex(body)), va=0x1100, inline_depth=2)
+
+
+@pytest.mark.parametrize('options', [dict(inline_depth=True), dict(inline_depth=-1), dict(inline_depth=9),
+                                     dict(unroll=False), dict(native=1), dict(decompile='yes')])
+def test_invalid_advanced_options(options):
+    with pytest.raises(ValueError):
+        read_elf(image(183, 64, A64), va=0x1100, **options)

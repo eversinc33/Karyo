@@ -1,0 +1,50 @@
+"""Compose optional static ARM analysis without loading native dependencies by default."""
+
+
+def wants_projection(lift, unroll, native, decompile, inline_depth):
+    if type(inline_depth) is not int or not 0 <= inline_depth <= 8:
+        raise ValueError('inline_depth must be an integer in 0..8')
+    if type(unroll) is not int or not 0 <= unroll <= 64:
+        raise ValueError('unroll must be an integer in 0..64')
+    if any(type(flag) is not bool for flag in (lift, native, decompile)):
+        raise ValueError('lift, native and decompile must be booleans')
+    return lift or bool(unroll or inline_depth) or native or decompile
+
+
+def _native_report(text):
+    try:
+        from _karyo_native import analyze_android_ir
+    except ImportError as exc:
+        raise ValueError('native ARM analysis requires a matching _karyo_native build with analyze_android_ir') from exc
+    try:
+        report = analyze_android_ir(text)
+    except RuntimeError as exc:
+        raise ValueError(f'native ARM analysis failed: {exc}') from exc
+    return report.llvm_ir, {
+        'triple': report.triple,
+        'before': report.before.to_dict(),
+        'after': report.after.to_dict(),
+        'input_blocks': [
+            {'name': block.name, 'va': block.va, 'preds': list(block.preds), 'succs': list(block.succs),
+             'opcodes': [inst.opcode for inst in block.insts]}
+            for block in report.blocks
+        ],
+        'dispatcher_candidates': [
+            {'block': c.block_name, 'pred_count': c.pred_count, 'succ_count': c.succ_count,
+             'has_switch': c.has_switch, 'state_phis': list(c.state_phis)}
+            for c in report.dispatcher_candidates
+        ],
+    }
+
+
+def project_arm(data, abi, instructions, *, unroll, native, decompile, inline_depth):
+    from .arm_lift import lift_arm
+    text = lift_arm(data, abi, instructions, unroll=unroll, inline_depth=inline_depth)
+    result = {}
+    if native:
+        text, result['native'] = _native_report(text)
+    result['llvm_ir'] = text
+    if decompile:
+        from .arm_pseudocode import render_pseudocode
+        result['pseudocode'] = render_pseudocode(text)
+    return result

@@ -1,4 +1,4 @@
-"""An acyclic, reachable P-Code graph for a bounded Android ARM listing."""
+"""A reachable P-Code graph for a bounded Android ARM listing."""
 
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
@@ -24,7 +24,7 @@ _TERMINATORS = {'RETURN', 'BRANCH', 'CBRANCH', 'BRANCHIND', 'CALL', 'CALLIND'}
 
 
 class Graph:
-    def __init__(self, data: bytes, abi: str, listing: list[dict]):
+    def __init__(self, data: bytes, abi: str, listing: list[dict], *, allow_cycles=False, inline_depth=0):
         if not listing:
             raise ValueError('ARM lifting requires a nonempty instruction listing')
         self.target = _TARGETS.get((abi, listing[0]['mode']))
@@ -58,7 +58,15 @@ class Graph:
         self.edges = {}
         self.ends = {}
         self.predecessors = {}
-        self.order = self._build()
+        self.starts = {}
+        self.return_sites = {}
+        self._build(inline_depth)
+        try:
+            self.order = list(TopologicalSorter(self.predecessors).static_order())
+        except CycleError as exc:
+            if not allow_cycles:
+                raise ValueError('loops are not supported in the ARM integer projection') from exc
+            self.order = None
 
     def _destination(self, index):
         dest = self.ops[index].inputs[0]
@@ -71,46 +79,73 @@ class Graph:
             return index + delta
         return None
 
-    def _build(self):
+    def _build(self, inline_depth):
         leaders = {0}
         for i, op in enumerate(self.ops):
             name = op.opcode.name
             if name in _TERMINATORS:
                 leaders.add(i + 1)
-            if name in ('BRANCH', 'CBRANCH'):
+            if name in ('BRANCH', 'CBRANCH') or (inline_depth and name == 'CALL'):
                 dest = self._destination(i)
                 if dest is not None and 0 <= dest < len(self.ops):
                     leaders.add(dest)
         cuts = sorted(leaders | {len(self.ops)})
         ends = dict(zip(cuts, cuts[1:]))
-        pending = [0]
-        self.predecessors[0] = []
+        # Clone a callee's reachable blocks per call site. A physical RET must not
+        # acquire spurious CFG edges to every caller of a shared helper.
+        contexts = {}
+        pending = []
+
+        def node(offset, stack):
+            key = offset, stack
+            if key not in contexts:
+                if len(contexts) >= 1024:
+                    raise ValueError('ARM block budget exceeded')
+                # Keep the original P-Code indices for the root function.
+                index = len(self.ops) + len(contexts) if stack else offset
+                contexts[key] = index
+                self.starts[index] = offset
+                self.ends[index] = ends[offset]
+                self.predecessors[index] = []
+                pending.append((index, stack))
+            return contexts[key]
+
+        node(0, ())
+        remaining = 100_000
         while pending:
-            start = pending.pop()
-            if start in self.edges:
-                continue
-            if len(self.edges) >= 1024:
-                raise ValueError('ARM block budget exceeded')
-            end = ends[start]
-            self.ends[start] = end
-            name = self.ops[end - 1].opcode.name
-            if name == 'RETURN':
+            start, stack = pending.pop()
+            end = self.ends[start]
+            remaining -= end - self.starts[start]
+            if remaining < 0:
+                raise ValueError('ARM expanded P-Code budget exceeded')
+            op = self.ops[end - 1]
+            va = self.address[end - 1]
+            name = op.opcode.name
+            if name == 'RETURN' and stack:
+                site = stack[-1]
+                self.return_sites[start] = site
+                targets = (self.ends[site],)
+                stack = stack[:-1]
+            elif name == 'RETURN':
                 targets = ()
+            elif name == 'CALL' and self.target.bits == 64 and inline_depth:
+                if len(stack) >= inline_depth:
+                    raise ValueError(f'{va:#x}: ARM inline depth exceeded')
+                if op.inputs[0].space.name != 'ram' or self.marks.get(va + 4) != end:
+                    raise ValueError(f'{va:#x}: expected a direct call with a local continuation')
+                targets = (self._destination(end - 1),)
+                stack += (start,)
             elif name == 'BRANCH':
                 targets = (self._destination(end - 1),)
             elif name == 'CBRANCH':
                 targets = (self._destination(end - 1), end)
             elif name in _TERMINATORS:
-                raise ValueError(f'{self.address[end - 1]:#x}: unsupported {name}')
+                raise ValueError(f'{va:#x}: unsupported {name}')
             else:
                 targets = (end,)
-            self.edges[start] = tuple(dict.fromkeys(targets))
-            for dest in self.edges[start]:
+            for dest in targets:
                 if dest not in ends:
-                    raise ValueError(f'{self.address[end - 1]:#x}: path outside listing; check function or --count')
-                self.predecessors.setdefault(dest, []).append(start)
-                pending.append(dest)
-        try:
-            return list(TopologicalSorter(self.predecessors).static_order())
-        except CycleError as exc:
-            raise ValueError('loops are not supported in the ARM integer projection') from exc
+                    raise ValueError(f'{va:#x}: path outside listing; check function or --count')
+            self.edges[start] = tuple(node(dest, stack) for dest in dict.fromkeys(targets))
+            for dest in self.edges[start]:
+                self.predecessors[dest].append(start)

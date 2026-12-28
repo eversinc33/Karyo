@@ -1,4 +1,4 @@
-"""Lift an ARM leaf function to its integer result. Never execute input or IR."""
+"""Lift a bounded ARM function to its integer result. Never execute input or IR."""
 
 from dataclasses import dataclass
 
@@ -16,6 +16,13 @@ _LINK = object()
 class _Frame:
     """A symbolic address relative to the entry SP, never a host pointer."""
     offset: int
+
+
+@dataclass(frozen=True)
+class _CallLink:
+    """A local BL continuation can only return to this site with the same SP."""
+    site: int
+    stack: _Frame
 
 
 @dataclass(frozen=True)
@@ -160,7 +167,38 @@ class _Block:
             else:
                 self.write(op.output, _scalar(self.builder, code, args, op.output.size * 8))
 
-    def finish(self, op, successors):
+    def condition(self, op):
+        cond = _integer(self.read(op.inputs[1]), 'condition')
+        return self.builder.icmp_unsigned('!=', cond, ir.Constant(cond.type, 0))
+
+    def translate(self, graph, start):
+        last = graph.ends[start] - 1
+        returns = graph.ops[last].opcode.name == 'RETURN'
+        for index in range(graph.starts[start], last + 1):
+            try:
+                if graph.ops[index].opcode.name == 'CALL':
+                    sp = self.state.get('sp')
+                    if not isinstance(sp, _Frame):
+                        raise ValueError('unknown SP at direct call')
+                    self.state[self.target.link] = _CallLink(start, sp)
+                else:
+                    self.step(graph.ops[index], returns and graph.address[index] == graph.address[last])
+            except ValueError as exc:
+                raise ValueError(f'{graph.address[index]:#x}: {exc}') from exc
+
+    def finish(self, graph, start, successors):
+        last = graph.ends[start] - 1
+        if start in graph.return_sites:
+            link = self.read(graph.ops[last].inputs[0])
+            if not isinstance(link, _CallLink) or link.site != graph.return_sites[start]:
+                raise ValueError(f'{graph.address[last]:#x}: changed local return address')
+            if self.state.get('sp') != link.stack:
+                raise ValueError(f'{graph.address[last]:#x}: unbalanced stack at local return')
+        term = self._terminate(graph.ops[last], successors)
+        va = ir.Constant(ir.IntType(64), graph.address[last])
+        term.set_metadata('karyo.va', self.builder.module.add_metadata([va]))
+
+    def _terminate(self, op, successors):
         if not successors:
             if self.state.get('sp') != _Frame(0):
                 raise ValueError('unbalanced stack at return')
@@ -170,9 +208,7 @@ class _Block:
             return self.builder.ret(result)
         if len(successors) == 1:
             return self.builder.branch(successors[0])
-        cond = _integer(self.read(op.inputs[1]), 'condition')
-        predicate = self.builder.icmp_unsigned('!=', cond, ir.Constant(cond.type, 0))
-        return self.builder.cbranch(predicate, *successors)
+        return self.builder.cbranch(self.condition(op), *successors)
 
 
 def _join(builder, sources):
@@ -193,7 +229,7 @@ def _join(builder, sources):
     return state
 
 
-def _verify(module):
+def _optimize(module):
     try:
         parsed = llvm.parse_assembly(str(module))
         parsed.verify()
@@ -204,14 +240,72 @@ def _verify(module):
                 passes.add_dead_code_elimination_pass()
                 passes.run(parsed, pb)
         parsed.verify()
-        return str(parsed)
+        return parsed
     except RuntimeError as exc:
         raise ValueError(f'LLVM verification failed: {exc}') from exc
 
 
-def lift_arm(data: bytes, abi: str, instructions: list[dict]) -> str:
+def _constant_edge(block, op, remaining):
+    # Temporarily expose the predicate as the sole return of the trace. LLVM
+    # optimizes a separate parsed copy, never the live SSA values or builder.
+    builder = block.builder
+    predicate = builder.zext(block.condition(op), ir.IntType(block.target.bits))
+    probe = builder.ret(predicate)
+    try:
+        remaining -= sum(len(bb.instructions) for bb in builder.function.blocks)
+        if remaining < 0:
+            raise ValueError('ARM unroll LLVM probe budget exceeded')
+        with _optimize(builder.module) as parsed:
+            tail = list(parsed.get_function(builder.function.name).blocks)[-1]
+            term = list(tail.instructions)[-1]
+            if term.opcode == 'ret':
+                value, = term.operands
+                if value.value_kind == llvm.ValueKind.constant_int:
+                    return (0 if value.get_constant_value() else 1), remaining
+    finally:
+        builder.remove(probe)
+    raise ValueError('ARM unroll requires a constant branch condition')
+
+
+def _unroll(graph, fn, initial, limit):
+    # A cyclic graph must reduce to one statically proven trace. Bound the
+    # entire trace and repeated LLVM prefix processing independently of visits.
+    visits = {}
+    remaining_ops = 100_000
+    remaining_probe_work = 500_000
+    start = 0
+    block = _Block(ir.IRBuilder(fn.append_basic_block('entry')), initial, graph.target)
+    while True:
+        visits[start] = visits.get(start, 0) + 1
+        if visits[start] > limit:
+            raise ValueError(f'{graph.address[graph.starts[start]]:#x}: ARM unroll visit limit exceeded')
+        remaining_ops -= graph.ends[start] - graph.starts[start]
+        if remaining_ops < 0 or len(fn.blocks) > 1024:
+            raise ValueError('ARM unroll global budget exceeded')
+        block.translate(graph, start)
+        edges = graph.edges[start]
+        if not edges:
+            block.finish(graph, start, [])
+            return
+        if len(edges) == 2:
+            op = graph.ops[graph.ends[start] - 1]
+            edge, remaining_probe_work = _constant_edge(block, op, remaining_probe_work)
+            dest = edges[edge]
+        else:
+            dest, = edges
+        successor = fn.append_basic_block(f'va_{graph.address[graph.starts[dest]]:x}_{dest}')
+        block.finish(graph, start, [successor])
+        block.builder.position_at_end(successor)
+        start = dest
+
+
+def lift_arm(data: bytes, abi: str, instructions: list[dict], *, unroll=0, inline_depth=0) -> str:
     """Produce a verified SSA module for the integer return register, not a replacement function."""
-    graph = Graph(data, abi, instructions)
+    if type(unroll) is not int or not 0 <= unroll <= 64:
+        raise ValueError('unroll must be an integer in 0..64')
+    if type(inline_depth) is not int or not 0 <= inline_depth <= 8:
+        raise ValueError('inline_depth must be an integer in 0..8')
+    graph = Graph(data, abi, instructions, allow_cycles=bool(unroll), inline_depth=inline_depth)
     target = graph.target
     module = ir.Module(name='karyo_arm')
     module.triple = target.triple
@@ -222,20 +316,21 @@ def lift_arm(data: bytes, abi: str, instructions: list[dict]) -> str:
     for arg, name in zip(fn.args, target.inputs):
         arg.name = name
         initial[name] = arg
-    blocks = {i: fn.append_basic_block(f'va_{graph.address[i]:x}_{i}') for i in graph.order}
+    if graph.order is None:
+        _unroll(graph, fn, initial, unroll)
+    else:
+        _acyclic(graph, fn, initial)
+    with _optimize(module) as parsed:
+        return str(parsed)
+
+
+def _acyclic(graph, fn, initial):
+    blocks = {i: fn.append_basic_block(f'va_{graph.address[graph.starts[i]]:x}_{i}') for i in graph.order}
     ends = {}
     for start in graph.order:
         builder = ir.IRBuilder(blocks[start])
         incoming = [(blocks[p], ends[p]) for p in graph.predecessors[start]]
-        block = _Block(builder, _join(builder, incoming) if incoming else initial, target)
-        last = graph.ends[start] - 1
-        returns = graph.ops[last].opcode.name == 'RETURN'
-        for index in range(start, last + 1):
-            try:
-                block.step(graph.ops[index], returns and graph.address[index] == graph.address[last])
-            except ValueError as exc:
-                raise ValueError(f'{graph.address[index]:#x}: {exc}') from exc
-        term = block.finish(graph.ops[last], [blocks[i] for i in graph.edges[start]])
-        term.set_metadata('karyo.va', module.add_metadata([ir.Constant(ir.IntType(64), graph.address[last])]))
+        block = _Block(builder, _join(builder, incoming) if incoming else initial, graph.target)
+        block.translate(graph, start)
+        block.finish(graph, start, [blocks[i] for i in graph.edges[start]])
         ends[start] = block.state
-    return _verify(module)

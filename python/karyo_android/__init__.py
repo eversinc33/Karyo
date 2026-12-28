@@ -1,4 +1,4 @@
-"""Static Android indexes, independent of the Karyo Windows extension."""
+"""Static Android indexes with optional ARM lifting and native IR analysis."""
 
 from .reader import Limits, analyze
 

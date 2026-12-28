@@ -18,22 +18,33 @@ def main() -> int:
     target.add_argument('--va', type=lambda text: int(text, 0), help='link-time virtual address (decimal or 0x...)')
     parser.add_argument('--mode', choices=('arm', 'thumb'), help='ARM32 instruction mode for a VA')
     parser.add_argument('--count', type=int, default=16, help='maximum number of instructions (1..4096)')
-    parser.add_argument('--llvm', dest='lift', action='store_true',
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument('--llvm', dest='lift', action='store_true',
                         help='print LLVM IR for the selected ARM function instead of JSON')
+    output.add_argument('--decompile', action='store_true',
+                        help='print fixed-width ARM return-value pseudocode instead of JSON')
+    parser.add_argument('--native', action='store_true',
+                        help='use the optional Karyo C++ ARM analysis and simplification passes')
+    parser.add_argument('--unroll', type=int, default=0, metavar='N',
+                        help='statically specialize constant loop edges, at most N visits per block (1..64)')
+    parser.add_argument('--inline-depth', type=int, default=0, metavar='N',
+                        help='inline direct AArch64 calls inside the selected bytes up to depth N (1..8)')
     args = parser.parse_args()
     try:
         report = analyze(**vars(args))
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     except ModuleNotFoundError as exc:
-        if args.lift and exc.name in ('capstone', 'elftools', 'llvmlite', 'pypcode'):
+        if (args.lift or args.native or args.decompile or args.unroll or args.inline_depth) and exc.name in (
+                'capstone', 'elftools', 'llvmlite', 'pypcode'):
             parser.error('LLVM lifting requires the arm-llvm extra: python -m pip install ".[arm-llvm]"')
         if exc.name not in ('capstone', 'elftools'):
             raise
         parser.error('ELF analysis requires the android extra: python -m pip install ".[android]"')
-    if args.lift:
-        ir, = (lib['llvm_ir'] for lib in report['libraries'] if 'llvm_ir' in lib)
-        sys.stdout.write(ir)
+    if args.lift or args.decompile:
+        field = 'pseudocode' if args.decompile else 'llvm_ir'
+        text, = (lib[field] for lib in report['libraries'] if field in lib)
+        sys.stdout.write(text)
         return 0
     json.dump(report, sys.stdout, indent=2)
     sys.stdout.write('\n')
