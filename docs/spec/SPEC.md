@@ -14,6 +14,7 @@
 - `dex.read_dex(data: bytes)` returns `version` (three digits), `classes` (defined descriptor strings), `methods` (defined methods with `class`, `name`, `descriptor`). Do not merge overloads, DEX files or ABIs.
 - IL2CPP matches library and metadata by package membership or explicit user pairing only. Header recognition does not establish build identity or method addresses. Missing, ambiguous and unrecognized metadata must be distinguished.
 - Readers raise `ValueError` for unsupported, malformed or over-limit input. The optional command `python -m karyo_android` emits a single JSON document by default on success and diagnostics on stderr with exit status 2 on input errors.
+- `elf_patch.patch_elf(data: bytes, patches)` applies raw `(va, bytes)` replacements only inside a single file-backed `PT_LOAD` `filesz` range and returns new bytes; the input is unchanged. Reject unmapped, cross-segment, BSS-only, empty, oversized, overlapping or wrongly typed patches. `write_patched_elf(source, output, patches, overwrite=False)` writes a distinct output path atomically (same-directory temporary file, fsync, replace) and returns source/output hashes, size and per-patch file offsets. It does not relocate, rebuild symbols, validate patched control flow or execute code.
 
 ### ARM integer return projection
 

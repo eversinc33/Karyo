@@ -1,6 +1,6 @@
 # Android 文件静态分析
 
-在电脑上读取 ELF 共享库、DEX 或 APK，默认不要求手机、ADB、Docker 或 Karyo 原生扩展。入口是独立的 `karyo_android` 包。只读文件，不加载执行库，不向磁盘解压 APK，不修改原文件。原 `karyo` 的 PE 工作区和 LLVM 提升流程不处理 Android 输入。
+在电脑上读取 ELF 共享库、DEX 或 APK，默认不要求手机、ADB、Docker 或 Karyo 原生扩展。入口是独立的 `karyo_android` 包。分析只读文件，不加载执行库，不向磁盘解压 APK，不修改原文件；原始 ELF 修补只写新输出路径，保留源文件。原 `karyo` 的 PE 工作区和 LLVM 提升流程不处理 Android 输入。
 
 ## 运行
 
@@ -101,6 +101,20 @@ print(lib["native"]["before"], lib["native"]["after"])
 ```
 
 伪代码的返回表达式为 `(x0 + x1) ^ x1`。本例的 17 → 1 指静态展开后的 LLVM IR 有 17 个基本块，原生清理后剩 1 个，不是原始机器码的块数变化。调度器候选中的状态 PHI 只是线索，不能证明存在 VM。这是整数返回值投影，不是通用 VM 或 Java 反编译器。
+
+## ELF 原始修补
+
+`patch_elf(data, patches)` 对文件中的 `PT_LOAD` 文件映射范围做原始字节替换，返回新 `bytes`，不修改输入。每个补丁是 `(va, bytes)`；VA 必须唯一落在单个段的 `filesz` 范围内，跨段、未映射、BSS 零填充区、空补丁、重叠补丁和非法类型都会报错。该函数不重定位、不重建符号、不校验修补后的控制流，也不执行目标代码。
+
+`write_patched_elf(source, output, patches, overwrite=False)` 先在同一目录写临时文件并 `fsync`，再用原子替换生成输出，返回原始与修补后 SHA-256、文件大小和逐补丁文件偏移。默认拒绝覆盖已有输出，且拒绝让输出路径等于源路径；需要覆盖时显式传 `overwrite=True`。
+
+```python
+from karyo_android import patch_elf, write_patched_elf
+
+patched = patch_elf(open("libdemo.so", "rb").read(), [(0x1100, bytes.fromhex("4000008b"))])
+report = write_patched_elf("libdemo.so", "libdemo.patched.so", [(0x1100, bytes.fromhex("4000008b"))])
+print(report["original_sha256"], report["patched_sha256"], report["patches"])
+```
 
 ## 回归测试
 
