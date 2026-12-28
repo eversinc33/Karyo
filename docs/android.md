@@ -78,4 +78,4 @@ set "PYTHONPATH=python"
 python -m pytest tests/android -q
 ```
 
-只装 `.[android]` 时，依赖未安装的可选测试模块会跳过。ARM 测试用 LLVM 常量传播核对结果，不执行样本或生成的 IR。样例由测试在内存或临时目录生成。Unity 样例只覆盖元数据头与配对状态。原生 C++ 与 Windows Python 套件需要另行构建上游依赖。
+独立的 `android-static` CI 任务在 Windows 和 Linux 上分别安装 `.[android]` 与 `.[arm-llvm]`，不依赖 C++ 后端。只装 `.[android]` 时，依赖未安装的可选测试模块会跳过。ARM 测试用 LLVM 常量传播核对结果，不执行样本或生成的 IR。样例由测试在内存或临时目录生成。Unity 样例只覆盖元数据头与配对状态。原生 C++ 与 Windows Python 套件需要另行构建上游依赖。

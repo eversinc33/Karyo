@@ -7,6 +7,27 @@ on:
     branches: [main, dev]
 
 jobs:
+  android-static:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        extra: [android, arm-llvm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the Android reader from the package
+        run: python -m pip install pytest ruff ".[${{ matrix.extra }}]"
+      - name: Ensure LLVM tests will not be skipped
+        if: matrix.extra == 'arm-llvm'
+        run: python -c "import pypcode, llvmlite.binding, llvmlite.ir"
+      - name: Lint and test the installed reader
+        run: |
+          python -m ruff check python/karyo_android tests/android
+          python -m pytest -q -rs tests/android
+
   build-and-test:
     runs-on: ubuntu-24.04
 
