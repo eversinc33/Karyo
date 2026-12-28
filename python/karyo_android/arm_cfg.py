@@ -128,10 +128,13 @@ class Graph:
                 stack = stack[:-1]
             elif name == 'RETURN':
                 targets = ()
-            elif name == 'CALL' and self.target.bits == 64 and inline_depth:
+            elif name == 'CALL' and inline_depth:
                 if len(stack) >= inline_depth:
                     raise ValueError(f'{va:#x}: ARM inline depth exceeded')
-                if op.inputs[0].space.name != 'ram' or self.marks.get(va + 4) != end:
+                continuation = self.ops[end] if end < len(self.ops) else None
+                if (op.inputs[0].space.name != 'ram' or continuation is None
+                        or continuation.opcode.name != 'IMARK'
+                        or self.marks.get(continuation.inputs[0].offset) != end):
                     raise ValueError(f'{va:#x}: expected a direct call with a local continuation')
                 targets = (self._destination(end - 1),)
                 stack += (start,)

@@ -115,6 +115,10 @@ def test_native_abi_and_pseudocode(code, mode, expected):
 # stp x29,x30,[sp,#-16]!; bl helper; ldp x29,x30,[sp],#16; ret; helper: add x0,x0,x1; ret
 CALL = 'fd7bbfa9 03000094 fd7bc1a8 c0035fd6 '
 HELPER = '0000018b c0035fd6'
+# ARM32: push {r11,lr}; mov r11,sp; bl helper; pop {r11,pc}; helper: add r0,r1,r0; bx lr
+ARM_CALL = '00482de9 0db0a0e1 000000eb 0088bde8 000081e0 1eff2fe1'
+# Thumb: push {r7,lr}; mov r7,sp; bl helper; pop {r7,pc}; helper: add r0,r1; bx lr
+THUMB_CALL = '80b5 6f46 00f001f8 80bd 0844 7047'
 
 
 @pytest.mark.parametrize('body,depth,expected', [
@@ -131,6 +135,20 @@ def test_direct_call_contexts(body, depth, expected):
         assert fold(lib['llvm_ir'], 0, 4) == 0
     with pytest.raises(ValueError, match='CALL|depth'):
         read_elf(data, va=0x1100, lift=True, inline_depth=depth - 1)
+
+
+@pytest.mark.parametrize('machine,bits,mode,code,expected', [
+    (40, 32, 'arm', ARM_CALL, 7),
+    (40, 32, 'thumb', THUMB_CALL, 7),
+])
+def test_arm32_and_thumb_direct_calls(machine, bits, mode, code, expected):
+    data = image(machine, bits, bytes.fromhex(code))
+    lib = read_elf(data, va=0x1100, mode=mode, inline_depth=1, decompile=True)
+    assert fold(lib['llvm_ir'], 3, 4, bits) == expected
+    assert 'br i1' not in lib['llvm_ir']
+    assert 'return ' in lib['pseudocode']
+    with pytest.raises(ValueError, match='CALL|depth'):
+        read_elf(data, va=0x1100, mode=mode, lift=True, inline_depth=0)
 
 
 @pytest.mark.parametrize('body,reason', [

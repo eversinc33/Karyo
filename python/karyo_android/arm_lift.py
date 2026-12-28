@@ -146,24 +146,26 @@ class _Block:
         else:
             self.write(op.output, _load(self.builder, self.state, off, width))
 
-    def step(self, op, returns):
+    def step(self, op, returns, call_site=False):
         code = op.opcode.name
         if code == 'IMARK':
             self.state = {k: v for k, v in self.state.items() if not (isinstance(k, tuple) and k[0] == 'tmp')}
         elif code in ('LOAD', 'STORE'):
             self.memory(op)
         elif code == 'CALLOTHER':
-            # ISA changes at a return affect the caller, not the projected result.
-            if not returns or op.inputs[0].getUserDefinedOpName() != 'setISAMode':
+            # ISA changes at a return or at a direct Thumb call affect the caller, not the projected result.
+            if not (returns or call_site) or op.inputs[0].getUserDefinedOpName() != 'setISAMode':
                 raise ValueError('unsupported processor-specific operation')
         elif code not in ('BRANCH', 'CBRANCH', 'RETURN'):
             if op.output is None or code not in SUPPORTED:
                 raise ValueError(f'unsupported P-Code {code}')
             args = [self.read(var) for var in op.inputs]
             # SLEIGH clears the Thumb bit of the link when returning via BX or POP.
-            if (returns and code == 'INT_AND' and args[0] is _LINK and self.target.bits == 32
-                    and isinstance(args[1], ir.Constant) and args[1].constant == 0xfffffffe):
-                self.write(op.output, _LINK)
+            link = args[0] if args else None
+            if (returns and code == 'INT_AND' and (link is _LINK or isinstance(link, _CallLink))
+                    and self.target.bits == 32 and isinstance(args[1], ir.Constant)
+                    and args[1].constant == 0xfffffffe):
+                self.write(op.output, link)
             else:
                 self.write(op.output, _scalar(self.builder, code, args, op.output.size * 8))
 
@@ -182,7 +184,8 @@ class _Block:
                         raise ValueError('unknown SP at direct call')
                     self.state[self.target.link] = _CallLink(start, sp)
                 else:
-                    self.step(graph.ops[index], returns and graph.address[index] == graph.address[last])
+                    self.step(graph.ops[index], returns and graph.address[index] == graph.address[last],
+                              graph.ops[last].opcode.name == 'CALL')
             except ValueError as exc:
                 raise ValueError(f'{graph.address[index]:#x}: {exc}') from exc
 
