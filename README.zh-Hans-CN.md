@@ -36,6 +36,8 @@ Karyo 将反混淆建模为一条可编程、可迭代的流水线（**x86/x64 -
 
 ### 快速开始
 
+[Windows x64 原生构建](docs/windows-native.md)（仅适用于已备好 SDK 的环境）。
+
 #### 1. 构建 Docker 镜像
 
 Karyo 将 LLVM 19（包含用于编译自定义原生 LLVM Pass 插件的 `g++` 与 `llvm-19-dev`）、LIEF、Zydis、Unicorn、Bitwuzla、SLEIGH 和 CoBRA 全部打包进单一 Docker 镜像中，避免宿主机环境依赖问题：

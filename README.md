@@ -34,6 +34,8 @@ Karyo models deobfuscation as a programmable, iterative pipeline (**x86/x64 -> S
 
 ### Getting started
 
+[Windows x64 native build](docs/windows-native.md) (requires preinstalled SDKs).
+
 #### 1. Build the Docker image
 
 Karyo bundles LLVM 19 (including `g++` and `llvm-19-dev` for compiling custom native LLVM pass plugins), LIEF, Zydis, Unicorn, Bitwuzla, SLEIGH, and CoBRA inside a single Docker image so there are no host dependency issues:
