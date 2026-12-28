@@ -33,28 +33,28 @@ class _Spill:
     value: object
 
 
-def _store(builder, state, off, width, value):
+def _store(builder, state, off, width, value, prefix='stack'):
     # One key per byte lets the register SSA join merge only the bytes that differ.
     if not isinstance(value, ir.Value):
         spill = _Spill(off, width, value)
         for i in range(width):
-            state['stack', off + i] = spill
+            state[prefix, off + i] = spill
         return
     if value.type.width != width * 8:
-        raise ValueError('inconsistent stack store width')
+        raise ValueError(f'inconsistent {prefix} store width')
     for i in range(width):
         shifted = builder.lshr(value, ir.Constant(value.type, 8 * i)) if i else value
-        state['stack', off + i] = builder.trunc(shifted, ir.IntType(8))
+        state[prefix, off + i] = builder.trunc(shifted, ir.IntType(8))
 
 
-def _load(builder, state, off, width):
-    cells = [state.get(('stack', off + i)) for i in range(width)]
+def _load(builder, state, off, width, prefix='stack'):
+    cells = [state.get((prefix, off + i)) for i in range(width)]
     first = cells[0]
     if (isinstance(first, _Spill) and (first.offset, first.width) == (off, width)
             and all(cell == first for cell in cells)):
         return first.value
     if not all(isinstance(cell, ir.Value) for cell in cells):
-        raise ValueError('unresolved or partial stack reload')
+        raise ValueError(f'unresolved or partial {prefix} reload')
     # Keep a uniform width so LLVM can combine adjacent masks on the same word.
     word = ir.IntType(width * 8)
     value = builder.zext(first, word)
@@ -171,12 +171,24 @@ class _Block:
                 self.write(op.output, _load(self.builder, self.state, off, width))
             return
         const_address = _constant_int(address)
-        if const_address is not None and not store and self.overlay is not None:
+        if const_address is not None and self.overlay is not None:
+            if store:
+                if not self.overlay.is_writable(const_address, width):
+                    raise ValueError(f'stores to global memory require a writable segment at {const_address:#x}')
+                value = _integer(self.read(op.inputs[2]), 'global store value')
+                _store(self.builder, self.state, const_address, width, value, prefix='global')
+                return
+            if self.overlay.is_writable(const_address, width):
+                cells = [self.state.get(('global', const_address + i)) for i in range(width)]
+                if not all(isinstance(cell, ir.Value) for cell in cells):
+                    raise ValueError(f'writable global load at {const_address:#x} has no complete prior store')
+                self.write(op.output, _load(self.builder, self.state, const_address, width, prefix='global'))
+                return
             raw = self.overlay.read_const(const_address, width)
             self.write(op.output, ir.Constant(ir.IntType(width * 8), int.from_bytes(raw, 'little')))
             return
         if const_address is not None and store:
-            raise ValueError('stores to global memory are not supported by the read-only overlay')
+            raise ValueError('stores to global memory require an ELF overlay')
         raise ValueError('only fixed private stack slots and read-only global constants are supported')
 
     def step(self, op, returns, call_site=False):

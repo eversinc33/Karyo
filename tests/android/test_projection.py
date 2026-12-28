@@ -131,6 +131,23 @@ def test_readonly_global_constant_overlay():
         read_elf(bytes(data[:0x100] + store + data[0x10c:]), va=0x1100, lift=True)
 
 
+def test_writable_global_scratch_and_bss():
+    # adrp x8, page; str w0, [x8,#0x80]; ldr w0, [x8,#0x80]; ret
+    scratch = bytes.fromhex('08000090 008100b9 008140b9 c0035fd6')
+    lib = read_elf(image(183, 64, scratch, flags=7), va=0x1100, lift=True, decompile=True)
+    assert fold(lib['llvm_ir'], 0x11223344, 0) == 0x11223344
+
+    # adrp x8, page; mov w1, #0x1234; str w1, [x8,#0x80]; ldr w0, [x8,#0x80]; ret
+    constant = bytes.fromhex('08000090 81468252 018100b9 008140b9 c0035fd6')
+    lib = read_elf(image(183, 64, constant, flags=7), va=0x1100, lift=True)
+    assert fold(lib['llvm_ir'], 0, 0) == 0x1234
+
+    # adrp x8, page; str w0, [x8,#0x118]; ldr w0, [x8,#0x118]; ret (BSS beyond filesz)
+    bss = bytes.fromhex('08000090 001901b9 001941b9 c0035fd6')
+    lib = read_elf(image(183, 64, bss, flags=7), va=0x1100, lift=True)
+    assert fold(lib['llvm_ir'], 0x55667788, 0) == 0x55667788
+
+
 # stp x29,x30,[sp,#-16]!; bl helper; ldp x29,x30,[sp],#16; ret; helper: add x0,x0,x1; ret
 CALL = 'fd7bbfa9 03000094 fd7bc1a8 c0035fd6 '
 HELPER = '0000018b c0035fd6'
