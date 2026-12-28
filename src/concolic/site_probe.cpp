@@ -1711,9 +1711,19 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
   };
 
   std::optional<uint32_t> vpc_reg_coff;
-  if (const auto& vpc_expr = env.opts().node_key.vpc_expr; vpc_expr && vpc_expr->kind == StateExprKind::Reg) {
+  if (const auto& vpc_expr = env.opts().node_key.vpc_expr;
+      vpc_expr && vpc_expr->kind == StateExprKind::Reg && (vpc_expr->byte_width == 0 || vpc_expr->byte_width >= pb)) {
     if (auto loc = env.layout().find_reg(vpc_expr->reg_name); loc && loc->second == pb) {
       vpc_reg_coff = loc->first;
+    }
+  }
+  std::unordered_map<uint32_t, std::vector<uint32_t>> key_expr_reg_indices;
+  for (uint32_t kidx = 0; kidx < env.opts().node_key.key_exprs.size(); ++kidx) {
+    const auto& ke = env.opts().node_key.key_exprs[kidx];
+    if (ke && ke->kind == StateExprKind::Reg && (ke->byte_width == 0 || ke->byte_width >= pb)) {
+      if (auto loc = env.layout().find_reg(ke->reg_name); loc && loc->second == pb) {
+        key_expr_reg_indices[loc->first].push_back(kidx);
+      }
     }
   }
 
@@ -1797,6 +1807,40 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
     return true;
   };
 
+  auto allows_compat_anc_reg_recovery = [&](const std::vector<uint32_t>& compat_ancs, uint32_t coff, VA val) -> bool {
+    if (matches_compat_anc_invariant_reg(compat_ancs, coff, val)) return true;
+    // Allow full-width `ConcolicNodeKey` registers (`vpc_expr`, `key_exprs`, `hash_regs_in_ranges`)
+    // only when `masked_val` differs from every compatible ancestor on that key slot, guaranteeing
+    // a distinct successor `NodeKey` instead of closing a cycle back to any ancestor.
+    const VA masked_val = val & ptr_mask;
+    const auto& nk = env.opts().node_key;
+    const auto& nodes = walk.nodes();
+    if (vpc_reg_coff.has_value() && coff == *vpc_reg_coff && masked_val != 0 &&
+        std::all_of(compat_ancs.begin(), compat_ancs.end(),
+                    [&](uint32_t anc_id) { return nodes[anc_id].key.base.vpc != masked_val; })) {
+      return true;
+    }
+    if (auto kit = key_expr_reg_indices.find(coff); kit != key_expr_reg_indices.end()) {
+      const bool all_distinct = std::all_of(compat_ancs.begin(), compat_ancs.end(), [&](uint32_t anc_id) {
+        const auto& akv = nodes[anc_id].key.base.key_expr_vals;
+        return std::any_of(kit->second.begin(), kit->second.end(), [&](uint32_t kidx) {
+          return std::none_of(akv.begin(), akv.end(),
+                              [&](const auto& p) { return p.first == kidx && p.second == masked_val; });
+        });
+      });
+      if (all_distinct) return true;
+    }
+    if (!nk.hash_regs_in_ranges.empty() && coff != sp_off && in_va_ranges(masked_val, nk.hash_regs_in_ranges)) {
+      const bool all_distinct = std::all_of(compat_ancs.begin(), compat_ancs.end(), [&](uint32_t anc_id) {
+        const auto& rrv = nodes[anc_id].key.base.reg_range_vals;
+        return std::none_of(rrv.begin(), rrv.end(),
+                            [&](const auto& p) { return p.first == coff && p.second == masked_val; });
+      });
+      if (all_distinct) return true;
+    }
+    return false;
+  };
+
   auto matches_compat_anc_invariant_mem_byte = [&](const std::vector<uint32_t>& compat_ancs, VA va,
                                                    uint8_t byte_val) -> bool {
     if (compat_ancs.empty()) return false;
@@ -1874,7 +1918,7 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
     }
     if (auto rit = valid_site_regs.find(sid); rit != valid_site_regs.end()) {
       for (const auto& [coff, pr] : rit->second) {
-        if (any_target_compat && !matches_compat_anc_invariant_reg(all_compat_ancs, coff, pr.first)) {
+        if (any_target_compat && !allows_compat_anc_reg_recovery(all_compat_ancs, coff, pr.first)) {
           continue;
         }
         if (!sn->term.open_site->state_snapshot.read_known_reg(coff, pb).has_value()) {
@@ -1922,7 +1966,7 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
     auto cit = compat_by_site_target.find({sid, target_va});
     const std::vector<uint32_t>* compat = (cit != compat_by_site_target.end()) ? &cit->second : nullptr;
     for (const auto& [coff, pr] : case_regs_vec) {
-      if (compat && !compat->empty() && !matches_compat_anc_invariant_reg(*compat, coff, pr.first)) {
+      if (compat && !compat->empty() && !allows_compat_anc_reg_recovery(*compat, coff, pr.first)) {
         continue;
       }
       if (!sn->term.open_site->state_snapshot.read_known_reg(coff, pb).has_value()) {

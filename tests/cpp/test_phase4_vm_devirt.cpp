@@ -2758,3 +2758,213 @@ TEST(Phase4VmDevirtTest, ResumeSkipsRedundantRawLiftCloneWhenResumeModuleAlready
     EXPECT_NE(s2.module->to_ir_string().find("ret i64 5"), std::string::npos) << s2.module->to_ir_string();
   }
 }
+
+TEST(Phase4VMDevirtTest, CompatAncestorAllowsNodeKeyRegRecoveryAndBlocksOutOfRange) {
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
+
+  auto run_case = [&](uint64_t next_rsi) {
+    std::vector<uint8_t> text(0x180, 0xCC);
+    {
+      std::vector<uint8_t> entry;
+      auto emit = [&](std::initializer_list<uint8_t> b) { entry.insert(entry.end(), b); };
+      auto emit_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i)
+          entry.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+      };
+      emit({0x31, 0xDB});  // xor ebx, ebx (rbx = 0)
+      emit({0x48, 0xBE});  // movabs rsi, 0x140002000
+      emit_u64(0x140002000ULL);
+      emit({0xE9, 0, 0, 0, 0});  // jmp 0x140001080
+      const int32_t rel = static_cast<int32_t>(0x80) - static_cast<int32_t>(entry.size());
+      std::memcpy(entry.data() + entry.size() - 4, &rel, 4);
+      EXPECT_LT(entry.size(), 0x80u);
+      std::copy(entry.begin(), entry.end(), text.begin());
+    }
+    {
+      // 0x140001080:
+      //   movabs r11, next_rsi
+      //   cmp rsi, r11; je at_next
+      //   // iter0: opaque predicate `(rcx*rcx) & 2` whose dead arm perturbs rsi & rbx
+      //   xor r8d, r8d
+      //   mov rax, rcx; imul rax, rcx; test al, 2; jz join_bb
+      //   mov r8d, 16; jmp join_bb
+      // join_bb:
+      //   mov ebx, 777; add rbx, r8
+      //   mov rsi, r11; add rsi, r8
+      //   jmp rdx
+      // at_next:
+      //   cmp rbx, 777; je ret_777
+      //   mov eax, 999; ret
+      // ret_777:
+      //   mov eax, 777; ret
+      std::vector<uint8_t> h;
+      auto emit = [&](std::initializer_list<uint8_t> b) { h.insert(h.end(), b); };
+      auto emit_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i)
+          h.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+      };
+      emit({0x49, 0xBB});  // movabs r11, next_rsi
+      emit_u64(next_rsi);
+      emit({0x4C, 0x39, 0xDE});  // cmp rsi, r11
+      emit({0x74, 0x00});        // je at_next
+      const size_t je_next = h.size() - 1;
+
+      emit({0x45, 0x31, 0xC0});        // xor r8d, r8d
+      emit({0x48, 0x89, 0xC8});        // mov rax, rcx
+      emit({0x48, 0x0F, 0xAF, 0xC1});  // imul rax, rcx
+      emit({0xA8, 0x02});              // test al, 2
+      emit({0x74, 0x00});              // jz join_bb
+      const size_t jz_join = h.size() - 1;
+      emit({0x41, 0xB8, 0x10, 0x00, 0x00, 0x00});  // mov r8d, 16 (dead arm)
+      emit({0xEB, 0x00});                          // jmp join_bb
+      const size_t off_join = h.size();
+      h[jz_join] = static_cast<uint8_t>(off_join - (jz_join + 1));
+      emit({0xBB, 0x09, 0x03, 0x00, 0x00});  // mov ebx, 777
+      emit({0x4C, 0x01, 0xC3});              // add rbx, r8
+      emit({0x4C, 0x89, 0xDE});              // mov rsi, r11
+      emit({0x4C, 0x01, 0xC6});              // add rsi, r8
+      emit({0xFF, 0xE2});                    // jmp rdx
+
+      const size_t off_next = h.size();
+      h[je_next] = static_cast<uint8_t>(off_next - (je_next + 1));
+      emit({0x48, 0x81, 0xFB, 0x09, 0x03, 0x00, 0x00});  // cmp rbx, 777
+      emit({0x74, 0x06});                                // je ret_777
+      emit({0xB8, 0xE7, 0x03, 0x00, 0x00});              // mov eax, 999
+      emit({0xC3});                                      // ret
+      emit({0xB8, 0x09, 0x03, 0x00, 0x00});              // mov eax, 777
+      emit({0xC3});                                      // ret
+      EXPECT_LT(h.size(), 0x100u);
+      std::copy(h.begin(), h.end(), text.begin() + 0x80);
+    }
+
+    auto pe = build_vm_pe64(text, {0});
+    auto img = karyo::PEImage::load_bytes(pe, "range_key_recovery.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "range_key_fn";
+    opts.num_args = 2;
+    opts.budgets.max_node_splits = 0;
+    opts.node_key.hash_regs_in_ranges = {{0x140002000ULL, 0x140003000ULL}};
+    opts.indirect.max_rounds = 0;
+    opts.indirect.recover_regs = true;
+    opts.indirect.recover_rsp_on_resume = true;
+    opts.post_opt.level = karyo::ConcolicOptLevel::None;
+    opts.post_opt.keep_site_bundles = true;
+
+    auto r1 = ex.explore(ov, opts);
+    EXPECT_NE(r1.module, nullptr);
+    EXPECT_EQ(r1.jump_indirect_sites.size(), 1u);
+    const uint64_t sid = r1.jump_indirect_sites[0].site_id;
+    EXPECT_GT(karyo::passes::fold_opaque_predicates(r1.module->module(), karyo::Arch::X86_64, &ov), 0u);
+    r1.module->run_passes("function(simplifycfg,instcombine<max-iterations=4>,adce)");
+    EXPECT_EQ(r1.module->to_ir_string().find("mphi"), std::string::npos) << r1.module->to_ir_string();
+    EXPECT_NE(r1.module->to_ir_string().find(std::to_string(next_rsi)), std::string::npos) << r1.module->to_ir_string();
+
+    karyo::ConcolicOptions opts_none = opts;
+    opts_none.post_opt.level = karyo::ConcolicOptLevel::None;
+    karyo::ConcolicResumeOptions ro;
+    ro.resume_module = std::move(r1.module);
+    ro.updated_options = opts_none;
+    ro.site_targets[sid] = {0x140001080ULL};
+    return ex.resume(ov, r1.session, ro);
+  };
+
+  // Positive: `rsi = 0x140002008` is inside `hash_regs_in_ranges` -> recovered to route to a
+  // distinct `NodeKey` (0 open sites left), while non-key `rbx = 777` remains blocked by `compat`.
+  auto r_in = run_case(0x140002008ULL);
+  ASSERT_NE(r_in.module, nullptr);
+  EXPECT_EQ(r_in.jump_indirect_sites.size(), 0u);
+  const std::string ir_in = r_in.module->to_ir_string();
+  EXPECT_NE(ir_in.find("ret i64 777"), std::string::npos) << ir_in;
+  EXPECT_NE(ir_in.find("ret i64 999"), std::string::npos) << ir_in;
+
+  // Adversarial negative: `rsi = 0x140009008` is OUTSIDE `hash_regs_in_ranges` -> NOT a key
+  // register value, so `compat` blocks its recovery and the `jmp rdx` arm stays open.
+  auto r_out = run_case(0x140009008ULL);
+  ASSERT_NE(r_out.module, nullptr);
+  EXPECT_EQ(r_out.jump_indirect_sites.size(), 1u);
+
+  // Adversarial negative: narrowed `key_expr` (`byte_width = 1`) on `rsi` where low byte stays 0
+  // (`0x140002000` -> `0x140002100`) must NOT recover full 64-bit `rsi` across `compat`.
+  {
+    std::vector<uint8_t> text(0x180, 0xCC);
+    {
+      std::vector<uint8_t> entry;
+      auto emit = [&](std::initializer_list<uint8_t> b) { entry.insert(entry.end(), b); };
+      auto emit_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i)
+          entry.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+      };
+      emit({0x48, 0xBE});  // movabs rsi, 0x140002000
+      emit_u64(0x140002000ULL);
+      emit({0xE9, 0, 0, 0, 0});  // jmp 0x140001080
+      const int32_t rel = static_cast<int32_t>(0x80) - static_cast<int32_t>(entry.size());
+      std::memcpy(entry.data() + entry.size() - 4, &rel, 4);
+      std::copy(entry.begin(), entry.end(), text.begin());
+    }
+    {
+      std::vector<uint8_t> h;
+      auto emit = [&](std::initializer_list<uint8_t> b) { h.insert(h.end(), b); };
+      auto emit_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i)
+          h.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+      };
+      emit({0x49, 0xBB});  // movabs r11, 0x140002100
+      emit_u64(0x140002100ULL);
+      emit({0x4C, 0x39, 0xDE});  // cmp rsi, r11
+      emit({0x74, 0x00});        // je done
+      const size_t je_done = h.size() - 1;
+      emit({0x45, 0x31, 0xC0});        // xor r8d, r8d
+      emit({0x48, 0x89, 0xC8});        // mov rax, rcx
+      emit({0x48, 0x0F, 0xAF, 0xC1});  // imul rax, rcx
+      emit({0xA8, 0x02});              // test al, 2
+      emit({0x74, 0x00});              // jz join_bb
+      const size_t jz_join = h.size() - 1;
+      emit({0x41, 0xB8, 0x10, 0x00, 0x00, 0x00});  // mov r8d, 16
+      emit({0xEB, 0x00});                          // jmp join_bb
+      const size_t off_join = h.size();
+      h[jz_join] = static_cast<uint8_t>(off_join - (jz_join + 1));
+      emit({0x4C, 0x89, 0xDE});  // mov rsi, r11
+      emit({0x4C, 0x01, 0xC6});  // add rsi, r8
+      emit({0xFF, 0xE2});        // jmp rdx
+      const size_t off_done = h.size();
+      h[je_done] = static_cast<uint8_t>(off_done - (je_done + 1));
+      emit({0xB8, 42, 0, 0, 0, 0xC3});  // mov eax, 42; ret
+      std::copy(h.begin(), h.end(), text.begin() + 0x80);
+    }
+    auto pe = build_vm_pe64(text, {0});
+    auto img = karyo::PEImage::load_bytes(pe, "narrow_key_expr.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "narrow_key_fn";
+    opts.num_args = 2;
+    opts.budgets.max_node_splits = 0;
+    auto ke = karyo::StateExpr::make_reg("rsi");
+    ke->byte_width = 1;
+    opts.node_key.key_exprs = {ke};
+    opts.indirect.max_rounds = 0;
+    opts.indirect.recover_regs = true;
+    opts.indirect.recover_rsp_on_resume = true;
+    opts.post_opt.level = karyo::ConcolicOptLevel::None;
+    opts.post_opt.keep_site_bundles = true;
+    auto r1 = ex.explore(ov, opts);
+    ASSERT_NE(r1.module, nullptr);
+    ASSERT_EQ(r1.jump_indirect_sites.size(), 1u);
+    const uint64_t sid = r1.jump_indirect_sites[0].site_id;
+    ASSERT_GT(karyo::passes::fold_opaque_predicates(r1.module->module(), karyo::Arch::X86_64, &ov), 0u);
+    r1.module->run_passes("function(simplifycfg,instcombine<max-iterations=4>,adce)");
+    karyo::ConcolicResumeOptions ro;
+    ro.resume_module = std::move(r1.module);
+    ro.updated_options = opts;
+    ro.site_targets[sid] = {0x140001080ULL};
+    auto r2 = ex.resume(ov, r1.session, ro);
+    ASSERT_NE(r2.module, nullptr);
+    EXPECT_EQ(r2.jump_indirect_sites.size(), 1u);
+  }
+}
