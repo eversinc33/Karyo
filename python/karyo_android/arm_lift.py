@@ -18,6 +18,45 @@ class _Frame:
     offset: int
 
 
+@dataclass(frozen=True)
+class _Spill:
+    """A saved link, frame address or unknown register has no readable integer bytes."""
+    offset: int
+    width: int
+    value: object
+
+
+def _store(builder, state, off, width, value):
+    # One key per byte lets the register SSA join merge only the bytes that differ.
+    if not isinstance(value, ir.Value):
+        spill = _Spill(off, width, value)
+        for i in range(width):
+            state['stack', off + i] = spill
+        return
+    if value.type.width != width * 8:
+        raise ValueError('inconsistent stack store width')
+    for i in range(width):
+        shifted = builder.lshr(value, ir.Constant(value.type, 8 * i)) if i else value
+        state['stack', off + i] = builder.trunc(shifted, ir.IntType(8))
+
+
+def _load(builder, state, off, width):
+    cells = [state.get(('stack', off + i)) for i in range(width)]
+    first = cells[0]
+    if (isinstance(first, _Spill) and (first.offset, first.width) == (off, width)
+            and all(cell == first for cell in cells)):
+        return first.value
+    if not all(isinstance(cell, ir.Value) for cell in cells):
+        raise ValueError('unresolved or partial stack reload')
+    # Keep a uniform width so LLVM can combine adjacent masks on the same word.
+    word = ir.IntType(width * 8)
+    value = builder.zext(first, word)
+    for i, high in enumerate(cells[1:], 1):
+        lane = builder.shl(builder.zext(high, word), ir.Constant(word, 8 * i))
+        value = builder.or_(value, lane)
+    return value
+
+
 def _integer(value, purpose):
     if not isinstance(value, ir.Value):
         raise ValueError(f'{purpose} depends on unknown input or a symbolic address')
@@ -95,17 +134,10 @@ class _Block:
         off = address.offset
         if not -65536 <= off <= -width:
             raise ValueError('access outside private stack frame')
-        key = ('slot', off, width)
         if store:
-            # Invalidate overlapping spills. Partial reloads require a byte model.
-            for old in list(self.state):
-                if isinstance(old, tuple) and old[0] == 'slot' and off < old[1] + old[2] and old[1] < off + width:
-                    del self.state[old]
-            self.state[key] = self.read(op.inputs[2])
-        elif key in self.state:
-            self.write(op.output, self.state[key])
+            _store(self.builder, self.state, off, width, self.read(op.inputs[2]))
         else:
-            raise ValueError('unresolved or partial stack reload')
+            self.write(op.output, _load(self.builder, self.state, off, width))
 
     def step(self, op, returns):
         code = op.opcode.name

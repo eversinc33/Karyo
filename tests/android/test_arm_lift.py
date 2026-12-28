@@ -51,6 +51,20 @@ CBZ = bytes.fromhex('400000b4 2000008b c0035fd6')
 SPILL = bytes.fromhex('ff4300d1 e00f00b9 e00f40b9 ff430091 c0035fd6')
 
 
+def a64_frame(body):
+    # sub sp, sp, #16; ...; add sp, sp, #16; ret
+    return bytes.fromhex(f'ff4300d1 {body} ff430091 c0035fd6')
+
+
+def test_full_width_stack_round_trip_folds_away():
+    data = image(183, 64, a64_frame('e00700f9 e00740f9'))
+    with llvm.parse_assembly(read_elf(data, va=0x1100, lift=True)['llvm_ir']) as module:
+        fn, = module.functions
+        block, = fn.blocks
+        ret, = block.instructions
+        assert ret.opcode == 'ret' and next(ret.operands) == next(fn.arguments)
+
+
 @pytest.mark.parametrize('code,mode,a,b,expected', [
     (A64, None, 3, 4, 7),
     (A64, None, 0xffffffff, 2, 1),
@@ -63,6 +77,23 @@ SPILL = bytes.fromhex('ff4300d1 e00f00b9 e00f40b9 ff430091 c0035fd6')
     (CBZ, None, 0, 4, 0),
     (CBZ, None, 3, 4, 7),
     (SPILL, None, 0x100000003, 0, 3),
+    # Load a byte from the middle of a word, with and without sign extension.
+    (a64_frame('e00700f9 e0334039'), None, 0x112233FE55667788, 0, 0xFE),
+    (a64_frame('e00700f9 e0338039'), None, 0x112233FE55667788, 0, 0xFFFFFFFFFFFFFFFE),
+    # Overwrite a byte, halfword or high word of a previously defined x0 spill.
+    (a64_frame('e00700f9 e12b0039 e00740f9'), None, 0x1122334455667788, 0xBEEF, 0x1122334455EF7788),
+    (a64_frame('e00700f9 e1170079 e00740f9'), None, 0x1122334455667788, 0xBEEF, 0x11223344BEEF7788),
+    (a64_frame('e00700f9 e10f00b9 e00740f9'), None, 0x1122334455667788, 0x89ABCDEF, 0x89ABCDEF55667788),
+    # Compose an x0 reload from two adjacent word stores.
+    (a64_frame('e00b00b9 e10f00b9 e00740f9'), None, 0x55667788, 0x89ABCDEF, 0x89ABCDEF55667788),
+    # cbz x1 skips a single byte store. All other lanes survive the join.
+    (a64_frame('e00700f9 410000b4 e12b0039 e00740f9'), None, 0x11223344, 0, 0x11223344),
+    (a64_frame('e00700f9 410000b4 e12b0039 e00740f9'), None, 0x11223344, 0xAA, 0x11AA3344),
+    # Restore a saved SP alias and a callee-saved pair without exposing their numeric values.
+    (a64_frame('e1030091 e10700f9 e10740f9 200000f9 200040f9'), None, 17, 0, 17),
+    (bytes.fromhex('fd7bbfa9 2000008b fd7bc1a8 c0035fd6'), None, 3, 4, 7),
+    (bytes.fromhex('08d04de2 00008de5 0110cde5 00009de5 08d08de2 1eff2fe1'), 'arm', 0x11223344, 0xAB, 0x1122AB44),
+    (bytes.fromhex('81b0 0090 6946 4878 01b0 7047'), 'thumb', 0x11223344, 0, 0x33),
 ])
 def test_projection_folds_to_expected_integer(code, mode, a, b, expected):
     machine, bits = (40, 32) if mode else (183, 64)
@@ -114,11 +145,23 @@ def test_no_partial_ir(tmp_path, data, kwargs):
     ('e1031e2a 20005fd6', 'return address'),                 # only low half of link register
     ('000040f9 c0035fd6', 'private stack'),                  # load through argument
     ('ff4300d1 c0035fd6', 'unbalanced stack'),
-    ('ff4300d1 e00700f9 e10f00b9 e00740f9 ff430091 c0035fd6', 'partial stack reload'),
 ])
 def test_reject_unsound_projections(raw, error):
     with pytest.raises(ValueError, match=error):
         read_elf(image(183, 64, bytes.fromhex(raw)), va=0x1100, lift=True)
+
+
+@pytest.mark.parametrize('body', [
+    'e00b00b9 e00740f9',                    # only low word initialized
+    'e00b00b9 410000b4 e10f00b9 e00740f9',  # high word absent on one predecessor
+    'e00700f9 e22b0039 e00740f9',           # unknown w2 replaces one byte
+    'fe0700f9 e00b40b9',                    # partial read of the link
+    'fe0700f9 e12b0039 fe0740f9',           # partial overwrite of the link
+    'e1030091 e10700f9 e00b40b9',           # partial read of a saved SP
+])
+def test_reject_incomplete_or_symbolic_bytes(body):
+    with pytest.raises(ValueError, match='partial stack reload'):
+        read_elf(image(183, 64, a64_frame(body)), va=0x1100, lift=True)
 
 
 @pytest.mark.parametrize('mode,raw,error', [
