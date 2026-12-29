@@ -200,3 +200,40 @@ def test_python_general_primitives_compose_for_masked_code(tmp_path):
     ev = lifted.eval_concrete([0x12345])
     assert ev.ok and not ev.trapped
     assert ev.outputs == [0x12345, M0]
+
+
+def test_python_trace_stepper_fails_closed_on_unsupported_op(tmp_path):
+    # 0: 66 0f 38 dc c1   aesenc xmm0, xmm1
+    # 5: 90               nop
+    code = bytes([0x66, 0x0F, 0x38, 0xDC, 0xC1, 0x90])
+    proj = karyo.from_raw_code("x86_64", 0x140000000, CODE_BASE, code, str(tmp_path / "ws_unsup"))
+    snap = proj.capture_trace_snapshot(
+        CODE_BASE,
+        regs={"xmm0": 0x1122334455667788, "xmm1": 0xCAFEBABE},
+        break_on_pc_hits=[BreakpointHitSpec(CODE_BASE, 1)],
+    )
+    stop = TraceStopSpec(max_steps=10, stop_pcs=[CODE_BASE + 5])
+
+    obs = proj.trace_observe(snap, stop, collect_builtins=False)
+    assert obs.stop_reason == "unsupported"
+    assert "aesenc" in obs.error
+    assert obs.final_pc == CODE_BASE
+    assert obs.final_regs["xmm0"] == 0x1122334455667788
+
+    res = proj.lift_trace(
+        snap,
+        injects=[InjectSpec.reg("x", "xmm0", bit_width=64)],
+        captures=[CaptureSpec.reg("out", "xmm0", bit_width=64)],
+        stop=stop,
+    )
+    assert not res.ok
+    assert res.stop_reason == "unsupported"
+    assert "aesenc" in res.error
+    assert res.ir is None
+
+    oracle = proj.concrete_oracle(snap)
+    with pytest.raises(RuntimeError, match="aesenc"):
+        oracle.eval([], [CaptureSpec.reg("out", "xmm0", bit_width=64)], stop)
+    with pytest.raises(RuntimeError, match="aesenc"):
+        oracle.advance_to(stop)
+    assert oracle.entry_pc == CODE_BASE

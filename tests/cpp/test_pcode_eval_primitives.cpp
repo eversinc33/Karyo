@@ -222,11 +222,93 @@ TEST(PCodeEvalPrimitivesTest, EvalPurePCodeOpMatchesLowerPurePCodeOpExhaustively
       karyo::eval_pure_pcode_op(static_cast<uint32_t>(ghidra::CPUI_INT_SDIV), 0x80, 8, 0xFF, 8, 8).has_value());
   EXPECT_FALSE(karyo::eval_pure_pcode_op(static_cast<uint32_t>(ghidra::CPUI_FLOAT_ADD), 0, 32, 0, 32, 32).has_value());
 
-  // `is_pure_pcode_userop` recognizes packed SIMD integer muls and rejects opaque userops.
+  // `is_pure_pcode_userop` recognizes pure scalar/SIMD userops and rejects opaque userops.
   EXPECT_TRUE(karyo::is_pure_pcode_userop("pmulld"));
   EXPECT_TRUE(karyo::is_pure_pcode_userop("vpmullw_avx2"));
+  EXPECT_TRUE(karyo::is_pure_pcode_userop("swap_bytes"));
+  EXPECT_TRUE(karyo::is_pure_pcode_userop("pshufb"));
+  EXPECT_TRUE(karyo::is_pure_pcode_userop("pmulhw"));
+  EXPECT_TRUE(karyo::is_pure_pcode_userop("pmulhuw"));
+  EXPECT_TRUE(karyo::is_pure_pcode_userop("pabsb"));
+  EXPECT_TRUE(karyo::is_pure_pcode_userop("vpabsd_avx2"));
+  EXPECT_EQ(karyo::pure_pcode_userop_arity("swap_bytes"), 1U);
+  EXPECT_EQ(karyo::pure_pcode_userop_arity("vpabsb_avx"), 1U);
+  EXPECT_EQ(karyo::pure_pcode_userop_arity("pabsb"), 2U);
+  EXPECT_EQ(karyo::pure_pcode_userop_arity("pshufb"), 2U);
   EXPECT_FALSE(karyo::is_pure_pcode_userop("LOCK"));
   EXPECT_FALSE(karyo::is_pure_pcode_userop("rdtsc"));
+  EXPECT_FALSE(karyo::is_pure_pcode_userop("aesenc"));
+
+  // `eval_pure_pcode_userop` concrete correctness + fail-closed rejection on unknown userop / bad width.
+  {
+    const uint8_t in4[4] = {0x11, 0x22, 0x33, 0x44};
+    uint8_t out4[4]{};
+    ASSERT_TRUE(karyo::eval_pure_pcode_userop("swap_bytes", in4, 4, nullptr, 0, out4, 4));
+    EXPECT_EQ(out4[0], 0x44);
+    EXPECT_EQ(out4[1], 0x33);
+    EXPECT_EQ(out4[2], 0x22);
+    EXPECT_EQ(out4[3], 0x11);
+    EXPECT_FALSE(karyo::eval_pure_pcode_userop("aesenc", in4, 4, in4, 4, out4, 4));
+    EXPECT_FALSE(karyo::eval_pure_pcode_userop("pshufb", in4, 4, in4, 4, out4, 4));
+  }
+
+  // `eval_pure_pcode_float_op` covers 32-bit, 64-bit, and 80-bit x87 extended floats and rejects unsupported widths.
+  {
+    uint8_t i64_buf[8]{};
+    const int64_t exact64 = (int64_t{1} << 58) + 7;
+    std::memcpy(i64_buf, &exact64, 8);
+    uint8_t f80_a[10]{};
+    uint8_t f80_b[10]{};
+    ASSERT_TRUE(karyo::eval_pure_pcode_float_op(static_cast<uint32_t>(ghidra::CPUI_FLOAT_INT2FLOAT), i64_buf, 8,
+                                                nullptr, 0, f80_a, 10));
+    uint8_t roundtrip[8]{};
+    ASSERT_TRUE(karyo::eval_pure_pcode_float_op(static_cast<uint32_t>(ghidra::CPUI_FLOAT_TRUNC), f80_a, 10, nullptr, 0,
+                                                roundtrip, 8));
+    int64_t got64 = 0;
+    std::memcpy(&got64, roundtrip, 8);
+    EXPECT_EQ(got64, exact64);
+
+    // 80-bit NaN / Inf truncation must return INT64_MIN (matching lower_pure_pcode_op).
+    uint8_t f80_zero[10]{};
+    ASSERT_TRUE(karyo::eval_pure_pcode_float_op(static_cast<uint32_t>(ghidra::CPUI_FLOAT_DIV), f80_zero, 10, f80_zero,
+                                                10, f80_b, 10));
+    uint8_t is_nan[1]{};
+    ASSERT_TRUE(karyo::eval_pure_pcode_float_op(static_cast<uint32_t>(ghidra::CPUI_FLOAT_NAN), f80_b, 10, nullptr, 0,
+                                                is_nan, 1));
+    EXPECT_EQ(is_nan[0], 1u);
+    ASSERT_TRUE(karyo::eval_pure_pcode_float_op(static_cast<uint32_t>(ghidra::CPUI_FLOAT_TRUNC), f80_b, 10, nullptr, 0,
+                                                roundtrip, 8));
+    std::memcpy(&got64, roundtrip, 8);
+    EXPECT_EQ(got64, INT64_MIN);
+
+    // 80-bit extreme exponents outside IEEE double range (`2^4000`, `2^-4000`) via CPUI_FLOAT_SQRT.
+    auto make_f80_pow2 = [](int exp_unbiased, uint8_t dst[10]) {
+      std::memset(dst, 0, 10);
+      dst[7] = 0x80u;  // explicit integer bit (significand = 1.0)
+      const uint16_t biased = static_cast<uint16_t>(exp_unbiased + 16383);
+      dst[8] = static_cast<uint8_t>(biased & 0xFFu);
+      dst[9] = static_cast<uint8_t>((biased >> 8) & 0x7Fu);
+    };
+    uint8_t f80_hi[10]{}, f80_hi_sq[10]{}, f80_hi_exp[10]{};
+    make_f80_pow2(4000, f80_hi);
+    make_f80_pow2(2000, f80_hi_exp);
+    ASSERT_TRUE(karyo::eval_pure_pcode_float_op(static_cast<uint32_t>(ghidra::CPUI_FLOAT_SQRT), f80_hi, 10, nullptr, 0,
+                                                f80_hi_sq, 10));
+    EXPECT_EQ(std::memcmp(f80_hi_sq, f80_hi_exp, 10), 0);
+
+    uint8_t f80_lo[10]{}, f80_lo_sq[10]{}, f80_lo_exp[10]{};
+    make_f80_pow2(-4000, f80_lo);
+    make_f80_pow2(-2000, f80_lo_exp);
+    ASSERT_TRUE(karyo::eval_pure_pcode_float_op(static_cast<uint32_t>(ghidra::CPUI_FLOAT_SQRT), f80_lo, 10, nullptr, 0,
+                                                f80_lo_sq, 10));
+    EXPECT_EQ(std::memcmp(f80_lo_sq, f80_lo_exp, 10), 0);
+
+    // Unsupported 2-byte fp16 width must return false (fail closed).
+    uint8_t fp16_in[2]{};
+    uint8_t fp16_out[2]{};
+    EXPECT_FALSE(karyo::eval_pure_pcode_float_op(static_cast<uint32_t>(ghidra::CPUI_FLOAT_ADD), fp16_in, 2, fp16_in, 2,
+                                                 fp16_out, 2));
+  }
 }
 
 TEST(PCodeEvalPrimitivesTest, ValueGraphCanonicalizationWideAndEmit) {

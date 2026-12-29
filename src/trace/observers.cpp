@@ -150,7 +150,7 @@ void ObserverState::on_branch(uint64_t step, VA pc, VA target, bool taken, bool 
 }
 
 void ObserverState::finalize(uint64_t steps, uint64_t unique_pcs, VA final_pc, const std::string& stop_reason,
-                             const std::map<std::string, uint64_t>& final_regs) {
+                             const std::map<std::string, uint64_t>& final_regs, const std::string& error) {
   if (mul_cluster_open) {
     report.mul_clusters.push_back(cur_mul_cluster);
     mul_cluster_open = false;
@@ -159,6 +159,7 @@ void ObserverState::finalize(uint64_t steps, uint64_t unique_pcs, VA final_pc, c
   report.unique_pcs = unique_pcs;
   report.final_pc = final_pc;
   report.stop_reason = stop_reason;
+  report.error = error;
   report.final_regs = final_regs;
 }
 

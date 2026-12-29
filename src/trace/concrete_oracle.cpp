@@ -14,7 +14,10 @@ bool is_supported_oracle_bit_width(uint32_t bit_width) {
 
 struct DirtyResetGuard {
   trace_detail::PagedMemory& mem;
-  ~DirtyResetGuard() { mem.reset_dirty(); }
+  bool active = true;
+  ~DirtyResetGuard() {
+    if (active) mem.reset_dirty();
+  }
 };
 
 }  // namespace
@@ -57,10 +60,17 @@ VA ConcreteForkOracle::entry_pc() const {
 
 TraceLiftStats ConcreteForkOracle::advance_to(const TraceStopSpec& stop) {
   impl_->mem.reset_dirty();
-  trace_detail::StepperResult sr =
-      trace_detail::run_trace_stepper(impl_->arch, impl_->cache->impl(), impl_->mem, impl_->base_regs, impl_->entry_pc,
-                                      stop, nullptr, nullptr, nullptr);
+  DirtyResetGuard reset_on_exit{impl_->mem};
+  trace_detail::RegFile next_regs = impl_->base_regs;
+  trace_detail::StepperResult sr = trace_detail::run_trace_stepper(
+      impl_->arch, impl_->cache->impl(), impl_->mem, next_regs, impl_->entry_pc, stop, nullptr, nullptr, nullptr);
+  if (sr.stop_reason == "unsupported") {
+    throw std::runtime_error("ConcreteForkOracle: " +
+                             (sr.error.empty() ? "unsupported P-Code operation in trace stepper" : sr.error));
+  }
+  impl_->base_regs = std::move(next_regs);
   impl_->mem.commit_dirty_to_base();
+  reset_on_exit.active = false;
   impl_->entry_pc = sr.final_pc;
   return sr.stats;
 }
@@ -126,6 +136,11 @@ std::map<std::string, uint64_t> ConcreteForkOracle::eval(const std::vector<Injec
                                       nullptr, nullptr, use_hooks ? &hooks : nullptr);
   if (!hooks.inject_error.empty()) {
     throw std::runtime_error("ConcreteForkOracle: " + hooks.inject_error);
+  }
+  if (step_res.stop_reason == "unsupported") {
+    throw std::runtime_error("ConcreteForkOracle: " + (step_res.error.empty()
+                                                           ? "unsupported P-Code operation in trace stepper"
+                                                           : step_res.error));
   }
   step_res.stats.inject_hits = hooks.inject_hits;
 

@@ -96,6 +96,7 @@ struct TraceObservationReport {
   uint64_t unique_pcs = 0;
   VA final_pc = 0;
   std::string stop_reason;
+  std::string error;
   std::map<std::string, uint64_t> final_regs;
   std::vector<ShiftSample> shifts;
   std::vector<MulCluster> mul_clusters;
@@ -205,7 +206,7 @@ struct TraceLiftStats {
 struct TraceLiftResult {
   bool ok = false;
   std::string error;
-  /// One of: "stop_pc", "stop_write", "max_steps", "sym_branch", "unmapped", "halt".
+  /// One of: "stop_pc", "stop_write", "max_steps", "sym_branch", "unmapped", "halt", "unsupported".
   std::string stop_reason;
   VA final_pc = 0;
   /// Straight-line LLVM IR module tagged with `!karyo.trace_slice`.

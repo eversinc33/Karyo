@@ -2481,6 +2481,7 @@ NB_MODULE(_karyo_native, m) {
       .def_ro("unique_pcs", &karyo::TraceObservationReport::unique_pcs)
       .def_ro("final_pc", &karyo::TraceObservationReport::final_pc)
       .def_prop_ro("stop_reason", [](const karyo::TraceObservationReport& r) { return py_str_lossy(r.stop_reason); })
+      .def_prop_ro("error", [](const karyo::TraceObservationReport& r) { return py_str_lossy(r.error); })
       .def_ro("final_regs", &karyo::TraceObservationReport::final_regs)
       .def_ro("shifts", &karyo::TraceObservationReport::shifts)
       .def_ro("mul_clusters", &karyo::TraceObservationReport::mul_clusters)

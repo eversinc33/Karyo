@@ -895,6 +895,7 @@ class TraceObservationReport:
     unique_pcs: Final[int]
     final_pc: Final[int]
     stop_reason: Final[str]
+    error: Final[str]
     final_regs: Final[Dict[str, int]]
     shifts: Final[List[ShiftSample]]
     mul_clusters: Final[List[MulCluster]]

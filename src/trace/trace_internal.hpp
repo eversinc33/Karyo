@@ -263,7 +263,7 @@ struct ObserverState {
   void on_mem_access(uint64_t step, VA pc, VA addr, uint64_t val, uint8_t width_bytes, bool is_write, bool tainted);
   void on_branch(uint64_t step, VA pc, VA target, bool taken, bool indirect, bool tainted);
   void finalize(uint64_t steps, uint64_t unique_pcs, VA final_pc, const std::string& stop_reason,
-                const std::map<std::string, uint64_t>& final_regs);
+                const std::map<std::string, uint64_t>& final_regs, const std::string& error = "");
 };
 
 /// Byte-granular lazy-taint symbolic engine owned by taint_lift.cpp.
@@ -302,8 +302,8 @@ class TaintState {
   llvm::Value* read_varnode_val(const FlatVarnode& vn, const uint8_t* concrete_bytes);
   void write_varnode_val(const FlatVarnode& vn, llvm::Value* val);
 
-  void handle_pure_op(const FlatOp& op, const uint8_t* in0_conc, const uint8_t* in1_conc, const uint8_t* out_conc);
-  void handle_callother(const FlatOp& op, std::string_view userop_name, const uint8_t* in0_conc,
+  bool handle_pure_op(const FlatOp& op, const uint8_t* in0_conc, const uint8_t* in1_conc, const uint8_t* out_conc);
+  bool handle_callother(const FlatOp& op, std::string_view userop_name, const uint8_t* in0_conc,
                         const uint8_t* in1_conc, const uint8_t* out_conc);
 
   void set_eflags_taint(llvm::Value* val);
@@ -381,6 +381,7 @@ uint32_t apply_inject_now(Arch arch, const InjectSpec& inj, llvm::Value* sym_arg
 
 struct StepperResult {
   std::string stop_reason;
+  std::string error;
   VA final_pc = 0;
   TraceLiftStats stats;
 };

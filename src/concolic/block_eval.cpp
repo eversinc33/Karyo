@@ -1826,8 +1826,12 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
           for (size_t k = 1; k < op.inputs.size(); ++k) {
             uargs.push_back(materialize_for_symbolic(read_vn_with_uprov(op.inputs[k])));
           }
-          if (op.output.has_value() && is_pure_pcode_userop(uname) && uargs.size() == 2 &&
-              ctx_.graph.bits(uargs[0]) == op.output->size * 8u && ctx_.graph.bits(uargs[1]) == op.output->size * 8u) {
+          const unsigned pure_arity = pure_pcode_userop_arity(uname);
+          bool pure_widths_ok = (op.output.has_value() && pure_arity != 0 && uargs.size() == pure_arity);
+          for (unsigned ai = 0; pure_widths_ok && ai < pure_arity; ++ai) {
+            if (ctx_.graph.bits(uargs[ai]) != op.output->size * 8u) pure_widths_ok = false;
+          }
+          if (pure_widths_ok) {
             const uint32_t eff_idx = static_cast<uint32_t>(effects_.size());
             const ValueId res = alloc_unknown(
                 op.output->size * 8u,

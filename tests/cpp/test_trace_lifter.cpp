@@ -665,4 +665,227 @@ entry:
   }
 }
 
+TEST(TraceLifter, FailClosedOnUnsupportedCallotherNeverZeros) {
+  // 1) Output-producing unmodeled CALLOTHER (`aesenc xmm0, xmm1; nop`):
+  //    Must fail closed with stop_reason="unsupported", preserve xmm0 (no silent zeroing!),
+  //    fail lift_trace cleanly (ok=false, module=nullptr), and throw from ConcreteForkOracle.
+  {
+    std::vector<uint8_t> code = {0x66, 0x0F, 0x38, 0xDC, 0xC1, 0x90};
+    constexpr uint64_t kLo = 0x1122334455667788ULL;
+    constexpr uint64_t kHi = 0xAABBCCDDEEFF0011ULL;
+    auto snap = make_raw_x64_snapshot(code, {{"xmm0", kLo}, {"xmm0_hi", kHi}, {"xmm1", 0xCAFEBABEULL}});
+
+    TraceLifter lifter(Arch::X86_64);
+    TraceStopSpec stop;
+    stop.stop_pcs = {kCodeBase + 5};
+    stop.max_steps = 10;
+
+    auto obs = lifter.observe(snap, stop, {}, false);
+    EXPECT_EQ(obs.stop_reason, "unsupported");
+    EXPECT_EQ(obs.final_pc, kCodeBase);
+    EXPECT_NE(obs.error.find("aesenc"), std::string::npos) << obs.error;
+    EXPECT_EQ(obs.final_regs.at("xmm0"), kLo);
+    EXPECT_EQ(obs.final_regs.at("xmm0_hi"), kHi);
+
+    TraceLiftOptions opts;
+    opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "xmm0", 0, 64, kLo, false});
+    opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "xmm0", 0, 64});
+    opts.stop = stop;
+    auto res = lifter.lift_trace(snap, opts);
+    EXPECT_FALSE(res.ok);
+    EXPECT_EQ(res.stop_reason, "unsupported");
+    EXPECT_EQ(res.final_pc, kCodeBase);
+    EXPECT_EQ(res.module, nullptr);
+    EXPECT_NE(res.error.find("aesenc"), std::string::npos) << res.error;
+
+    ConcreteForkOracle oracle(Arch::X86_64, snap);
+    EXPECT_THROW(oracle.eval({}, {CaptureSpec{"out", CaptureKind::Reg, "xmm0", 0, 64}}, stop), std::runtime_error);
+  }
+
+  // 2) Transactional rollback in ConcreteForkOracle::advance_to when hitting unsupported op mid-run:
+  //    0: 48 83 c0 01          add rax, 1
+  //    4: 66 0f 38 dc c1       aesenc xmm0, xmm1
+  //    9: 90                   nop
+  {
+    std::vector<uint8_t> code = {0x48, 0x83, 0xC0, 0x01, 0x66, 0x0F, 0x38, 0xDC, 0xC1, 0x90};
+    auto snap = make_raw_x64_snapshot(code, {{"rax", 41}});
+    ConcreteForkOracle oracle(Arch::X86_64, snap);
+    EXPECT_THROW(oracle.advance_to(TraceStopSpec{10, {kCodeBase + 9}, 1, std::nullopt, 1}), std::runtime_error);
+    EXPECT_EQ(oracle.entry_pc(), kCodeBase);
+    EXPECT_EQ(oracle.snapshot().regs.at("rax"), 41ULL);
+  }
+
+  // 3) Void unmodeled CALLOTHER (`syscall; mov eax, 0x77; nop`): must fail closed, never skip.
+  {
+    std::vector<uint8_t> code = {0x0F, 0x05, 0xB8, 0x77, 0x00, 0x00, 0x00, 0x90};
+    auto snap = make_raw_x64_snapshot(code, {{"rax", 9}});
+    TraceLifter lifter(Arch::X86_64);
+    auto obs = lifter.observe(snap, TraceStopSpec{10, {kCodeBase + 7}, 1, std::nullopt, 1}, {}, false);
+    EXPECT_EQ(obs.stop_reason, "unsupported");
+    EXPECT_EQ(obs.final_pc, kCodeBase);
+    EXPECT_NE(obs.error.find("syscall"), std::string::npos) << obs.error;
+    EXPECT_EQ(obs.final_regs.at("rax"), 9ULL);
+  }
+
+  // 4) `cpuid` must report "unsupported" (not silently zero a pointer and fault with "unmapped").
+  {
+    std::vector<uint8_t> code = {0x0F, 0xA2, 0x90};
+    auto snap = make_raw_x64_snapshot(code, {{"rax", 0}, {"rbx", 0x1234}});
+    TraceLifter lifter(Arch::X86_64);
+    auto obs = lifter.observe(snap, TraceStopSpec{10, {kCodeBase + 2}, 1, std::nullopt, 1}, {}, false);
+    EXPECT_EQ(obs.stop_reason, "unsupported");
+    EXPECT_EQ(obs.final_pc, kCodeBase);
+    EXPECT_NE(obs.error.find("cpuid"), std::string::npos) << obs.error;
+  }
+}
+
+TEST(TraceLifter, X87ExtendedPrecisionAndPureUseropEquivalence) {
+  // 1) 80-bit x87 extended precision:
+  //    Load 64-bit integer `(1LL << 58) + 7` (exceeds 53-bit IEEE double mantissa!),
+  //    negate, abs, add 16 (via integer load), and store back via `fisttp qword [rdx]`:
+  //      0: df 29    fild qword ptr [rcx]
+  //      2: d9 e0    fchs
+  //      4: d9 e1    fabs
+  //      6: df 28    fild qword ptr [rax]
+  //      8: de c1    faddp st(1), st(0)
+  //     10: dd 0a    fisttp qword ptr [rdx]
+  //     12: 90       nop
+  {
+    std::vector<uint8_t> code = {0xDF, 0x29, 0xD9, 0xE0, 0xD9, 0xE1, 0xDF, 0x28, 0xDE, 0xC1, 0xDD, 0x0A, 0x90};
+    std::vector<uint8_t> data(64, 0);
+    const int64_t big_val = (int64_t{1} << 58) + 7;
+    const int64_t delta = 16;
+    std::memcpy(data.data() + 0, &big_val, 8);
+    std::memcpy(data.data() + 8, &delta, 8);
+    auto snap =
+        make_raw_x64_snapshot(code, {{"rcx", kDataBase}, {"rax", kDataBase + 8}, {"rdx", kDataBase + 16}}, data);
+
+    ConcreteForkOracle oracle(Arch::X86_64, snap);
+    auto out = oracle.eval({}, {CaptureSpec{"res", CaptureKind::Mem, "", kDataBase + 16, 64}},
+                           TraceStopSpec{50, {kCodeBase + 12}, 1, std::nullopt, 1});
+    EXPECT_EQ(out.at("res"), static_cast<uint64_t>(big_val + delta));
+  }
+
+  // 2) 80-bit x87 `fsqrt` on 6.25 -> 2.5 -> `fisttp` to integer (via 4.0 * 2.5 = 10):
+  //      0: df 29    fild qword ptr [rcx]   (25)
+  //      2: d9 fa    fsqrt                  (5.0)
+  //      4: dd 0a    fisttp qword ptr [rdx] (5)
+  //      6: 90       nop
+  {
+    std::vector<uint8_t> code = {0xDF, 0x29, 0xD9, 0xFA, 0xDD, 0x0A, 0x90};
+    std::vector<uint8_t> data(32, 0);
+    const int64_t v25 = 25;
+    std::memcpy(data.data(), &v25, 8);
+    auto snap = make_raw_x64_snapshot(code, {{"rcx", kDataBase}, {"rdx", kDataBase + 8}}, data);
+    ConcreteForkOracle oracle(Arch::X86_64, snap);
+    auto out = oracle.eval({}, {CaptureSpec{"sq", CaptureKind::Mem, "", kDataBase + 8, 64}},
+                           TraceStopSpec{50, {kCodeBase + 6}, 1, std::nullopt, 1});
+    EXPECT_EQ(out.at("sq"), 5ULL);
+  }
+
+  // 3) Pure userops (`movbe` -> `swap_bytes`, `pshufb`, `pmulhw`, `pmulhuw`, `pabsb` with dst!=src,
+  //    `vpabsb_avx`, and 256-bit `vpshufb_avx2` upper-lane independence):
+  //    Lift symbolic trace slice and verify 100% equivalence against ConcreteForkOracle across inputs.
+  //      0: 48 0f 38 f0 01          movbe rax, [rcx]
+  //      5: 66 48 0f 6e c0          movq xmm0, rax
+  //     10: 66 0f 38 00 c1          pshufb xmm0, xmm1
+  //     15: 66 0f e5 c2             pmulhw xmm0, xmm2
+  //     19: 66 0f e4 c3             pmulhuw xmm0, xmm3
+  //     23: 66 0f 38 1c e0          pabsb xmm4, xmm0         (dst != src -> tests in1 vs in0!)
+  //     28: c4 e2 79 1c c4          vpabsb xmm0, xmm4        (1-arg AVX form)
+  //     33: 66 48 0f 7e c0          movq rax, xmm0
+  //     38: 90                      nop
+  {
+    std::vector<uint8_t> code = {
+        0x48, 0x0F, 0x38, 0xF0, 0x01, 0x66, 0x48, 0x0F, 0x6E, 0xC0, 0x66, 0x0F, 0x38,
+        0x00, 0xC1, 0x66, 0x0F, 0xE5, 0xC2, 0x66, 0x0F, 0xE4, 0xC3, 0x66, 0x0F, 0x38,
+        0x1C, 0xE0, 0xC4, 0xE2, 0x79, 0x1C, 0xC4, 0x66, 0x48, 0x0F, 0x7E, 0xC0, 0x90,
+    };
+    std::vector<uint8_t> data(32, 0);
+    const uint64_t init_x = 0x0123456789ABCDEFULL;
+    std::memcpy(data.data(), &init_x, 8);
+    // pshufb ctrl: reverse low 4 bytes, zero byte 4 (bit 7 set), pick bytes 5,6,7
+    const uint64_t ctrl_lo = 0x0706058000010203ULL;
+    auto snap = make_raw_x64_snapshot(code,
+                                      {{"rcx", kDataBase},
+                                       {"xmm1", ctrl_lo},
+                                       {"xmm2", 0xF0017FFF80011234ULL},
+                                       {"xmm3", 0xFFFF800012345678ULL},
+                                       {"xmm4", 0x5555555555555555ULL}},
+                                      data);
+
+    TraceLifter lifter(Arch::X86_64);
+    TraceLiftOptions opts;
+    opts.injects.push_back(InjectSpec{"x", InjectKind::Mem, "", kDataBase, 64, init_x, false});
+    opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rax", 0, 64});
+    opts.stop.stop_pcs = {kCodeBase + 38};
+    opts.stop.max_steps = 100;
+    opts.optimize_ir = true;
+
+    auto res = lifter.lift_trace(snap, opts);
+    ASSERT_TRUE(res.ok) << res.error;
+    EXPECT_EQ(res.stop_reason, "stop_pc");
+
+    ConcreteForkOracle oracle(Arch::X86_64, snap, lifter.cache());
+    std::vector<std::vector<InjectSpec>> cases = {
+        {InjectSpec{"x", InjectKind::Mem, "", kDataBase, 64, init_x, true}},
+        {InjectSpec{"x", InjectKind::Mem, "", kDataBase, 64, 0x808080807F7F7F7FULL, true}},
+        {InjectSpec{"x", InjectKind::Mem, "", kDataBase, 64, 0xDEADBEEFCAFEBABEULL, true}},
+    };
+    std::vector<std::vector<uint64_t>> ir_args = {
+        {init_x},
+        {0x808080807F7F7F7FULL},
+        {0xDEADBEEFCAFEBABEULL},
+    };
+    auto vr = verify_trace_slice_against_oracle(*res.module, oracle, cases, opts.captures, opts.stop, ir_args);
+    EXPECT_TRUE(vr.passed) << vr.reason;
+  }
+
+  // 4) 256-bit `vpshufb ymm0, ymm1, ymm2` verifies independent 128-bit upper-lane shuffling:
+  //      0: c5 fd 6f 09             vmovdqa ymm1, [rcx]
+  //      4: c5 fd 6f 12             vmovdqa ymm2, [rdx]
+  //      8: c4 e2 75 00 c2          vpshufb ymm0, ymm1, ymm2
+  //     13: c5 fd 7f 00             vmovdqa [rax], ymm0
+  //     17: 90                      nop
+  {
+    std::vector<uint8_t> code = {
+        0xC5, 0xFD, 0x6F, 0x09, 0xC5, 0xFD, 0x6F, 0x12, 0xC4, 0xE2, 0x75, 0x00, 0xC2, 0xC5, 0xFD, 0x7F, 0x00, 0x90,
+    };
+    std::vector<uint8_t> data(96, 0);
+    for (uint8_t i = 0; i < 32; ++i)
+      data[i] = static_cast<uint8_t>(0xA0u + i);
+    for (uint8_t i = 0; i < 16; ++i)
+      data[32 + i] = static_cast<uint8_t>(15u - i);
+    for (uint8_t i = 0; i < 16; ++i)
+      data[48 + i] = (i == 0) ? 0x80u : i;
+
+    auto snap =
+        make_raw_x64_snapshot(code, {{"rcx", kDataBase}, {"rdx", kDataBase + 32}, {"rax", kDataBase + 64}}, data);
+    TraceLifter lifter(Arch::X86_64);
+    TraceLiftOptions opts;
+    opts.injects.push_back(InjectSpec{"hi_q", InjectKind::Mem, "", kDataBase + 16, 64, 0, false});
+    opts.captures.push_back(CaptureSpec{"out_lo", CaptureKind::Mem, "", kDataBase + 64, 64});
+    opts.captures.push_back(CaptureSpec{"out_hi", CaptureKind::Mem, "", kDataBase + 80, 64});
+    opts.stop.stop_pcs = {kCodeBase + 17};
+    opts.stop.max_steps = 50;
+    opts.optimize_ir = true;
+
+    auto res = lifter.lift_trace(snap, opts);
+    ASSERT_TRUE(res.ok) << res.error;
+    uint64_t expected_hi = 0;
+    for (int i = 1; i < 8; ++i)
+      expected_hi |= (static_cast<uint64_t>(0xB0u + i) << (i * 8));
+    EXPECT_EQ(res.concrete_outputs.at("out_hi"), expected_hi);
+
+    ConcreteForkOracle oracle(Arch::X86_64, snap, lifter.cache());
+    std::vector<std::vector<InjectSpec>> cases = {
+        {InjectSpec{"hi_q", InjectKind::Mem, "", kDataBase + 16, 64, 0x1122334455667788ULL, true}},
+        {InjectSpec{"hi_q", InjectKind::Mem, "", kDataBase + 16, 64, 0xFFEEDDCCBBAA9988ULL, true}},
+    };
+    std::vector<std::vector<uint64_t>> ir_args = {{0x1122334455667788ULL}, {0xFFEEDDCCBBAA9988ULL}};
+    auto vr = verify_trace_slice_against_oracle(*res.module, oracle, cases, opts.captures, opts.stop, ir_args);
+    EXPECT_TRUE(vr.passed) << vr.reason;
+  }
+}
+
 }  // namespace

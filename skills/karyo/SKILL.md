@@ -276,6 +276,9 @@ snap = proj.capture_trace_snapshot(
 obs = proj.trace_observe(snap, karyo.TraceStopSpec(max_steps=5_000_000, stop_pcs=[round_end_va]), collect_builtins=True)
 # Built-in `obs.shifts` (with `.src`), `obs.mul_clusters`, `obs.pc_hit_counts`, `obs.mem_summary`, plus optional
 # `perturbations=[InjectSpec.reg(..., xor_delta=True, at_pc=...)]` for differential blinding/sensitivity checks.
+# Fail-closed stepper: any unmodeled P-Code op, width, or `CALLOTHER` userop halts with `obs.stop_reason == "unsupported"`
+# and a diagnostic `obs.error` (never silently writing zeros). `lift_trace` returns `res.ok == False`, `res.ir is None`,
+# and `ConcreteForkOracle.eval`/`advance_to` raise `RuntimeError` (rolling back checkpoint state transactionally).
 res = proj.lift_trace(
     snap,
     injects=[

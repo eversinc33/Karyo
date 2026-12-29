@@ -3,6 +3,7 @@
 #include <karyo/x86_semantics.hpp>
 
 #include <llvm/ADT/APFloat.h>
+#include <llvm/ADT/APSInt.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Intrinsics.h>
@@ -11,6 +12,9 @@
 #include <opcodes.hh>
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
 
 namespace karyo {
 
@@ -60,38 +64,202 @@ bool is_fastfail_pcode_userop(llvm::StringRef userop_name, const PCodeOp& op) {
 
 namespace {
 
-llvm::Value* lower_packed_int_mul(llvm::IRBuilder<>& builder, llvm::Value* lhs, llvm::Value* rhs, unsigned lane_bits) {
+enum class PureUseropKind : uint8_t {
+  None = 0,
+  SwapBytes,
+  PackedMulLow,
+  PackedMulHighSigned,
+  PackedMulHighUnsigned,
+  PackedAbs1,  // unary (src)
+  PackedAbs2,  // binary (dst_ignored, src)
+  Pshufb,
+};
+
+struct PureUseropInfo {
+  PureUseropKind kind = PureUseropKind::None;
+  unsigned arity = 0;
+  unsigned lane_bits = 0;
+};
+
+PureUseropInfo classify_pure_pcode_userop(llvm::StringRef userop_name) {
+  if (userop_name == "swap_bytes" || userop_name == "bswap" || userop_name == "BSWAP") {
+    return {PureUseropKind::SwapBytes, 1, 0};
+  }
+  if (userop_name == "pmulld" || userop_name == "pmulld_avx" || userop_name == "pmulld_avx2" ||
+      userop_name == "vpmulld_avx" || userop_name == "vpmulld_avx2") {
+    return {PureUseropKind::PackedMulLow, 2, 32};
+  }
+  if (userop_name == "pmullw" || userop_name == "pmullw_avx" || userop_name == "pmullw_avx2" ||
+      userop_name == "vpmullw_avx" || userop_name == "vpmullw_avx2") {
+    return {PureUseropKind::PackedMulLow, 2, 16};
+  }
+  if (userop_name == "pmulhw" || userop_name == "pmulhw_avx" || userop_name == "pmulhw_avx2" ||
+      userop_name == "vpmulhw_avx" || userop_name == "vpmulhw_avx2") {
+    return {PureUseropKind::PackedMulHighSigned, 2, 16};
+  }
+  if (userop_name == "pmulhuw" || userop_name == "pmulhuw_avx" || userop_name == "pmulhuw_avx2" ||
+      userop_name == "vpmulhuw_avx" || userop_name == "vpmulhuw_avx2") {
+    return {PureUseropKind::PackedMulHighUnsigned, 2, 16};
+  }
+  if (userop_name == "pabsb") return {PureUseropKind::PackedAbs2, 2, 8};
+  if (userop_name == "pabsw") return {PureUseropKind::PackedAbs2, 2, 16};
+  if (userop_name == "pabsd") return {PureUseropKind::PackedAbs2, 2, 32};
+  if (userop_name == "vpabsb_avx" || userop_name == "vpabsb_avx2") return {PureUseropKind::PackedAbs1, 1, 8};
+  if (userop_name == "vpabsw_avx" || userop_name == "vpabsw_avx2") return {PureUseropKind::PackedAbs1, 1, 16};
+  if (userop_name == "vpabsd_avx" || userop_name == "vpabsd_avx2") return {PureUseropKind::PackedAbs1, 1, 32};
+  if (userop_name == "pshufb" || userop_name == "vpshufb_avx" || userop_name == "vpshufb_avx2") {
+    return {PureUseropKind::Pshufb, 2, 8};
+  }
+  return {};
+}
+
+llvm::Value* lower_swap_bytes(llvm::IRBuilder<>& builder, llvm::Value* val, uint32_t out_bytes) {
+  auto* ity = llvm::dyn_cast_or_null<llvm::IntegerType>(val ? val->getType() : nullptr);
+  if (!ity || out_bytes == 0 || ity->getBitWidth() != out_bytes * 8u) return nullptr;
+  if (out_bytes == 1) return val;
+  if ((out_bytes == 2 || out_bytes == 4 || out_bytes == 8) && builder.GetInsertBlock() &&
+      builder.GetInsertBlock()->getModule()) {
+    llvm::Function* fn =
+        llvm::Intrinsic::getDeclaration(builder.GetInsertBlock()->getModule(), llvm::Intrinsic::bswap, {ity});
+    return builder.CreateCall(fn, {val});
+  }
+  auto* i8_ty = llvm::Type::getInt8Ty(builder.getContext());
+  llvm::Value* acc = nullptr;
+  for (uint32_t bi = 0; bi < out_bytes; ++bi) {
+    const unsigned src_shift = (out_bytes - 1u - bi) * 8u;
+    llvm::Value* s = (src_shift == 0) ? val : builder.CreateLShr(val, llvm::ConstantInt::get(ity, src_shift));
+    llvm::Value* ext = builder.CreateZExt(builder.CreateTrunc(s, i8_ty), ity);
+    llvm::Value* placed = (bi == 0) ? ext : builder.CreateShl(ext, llvm::ConstantInt::get(ity, bi * 8u));
+    acc = acc ? builder.CreateOr(acc, placed) : placed;
+  }
+  return acc;
+}
+
+llvm::Value* lower_packed_int_mul(llvm::IRBuilder<>& builder, llvm::Value* lhs, llvm::Value* rhs, unsigned lane_bits,
+                                  bool high_half, bool is_signed) {
   auto* ity = llvm::dyn_cast_or_null<llvm::IntegerType>(lhs ? lhs->getType() : nullptr);
   if (!ity || !rhs || rhs->getType() != ity) return nullptr;
   const unsigned total_bits = ity->getBitWidth();
   if (lane_bits == 0 || total_bits < lane_bits || (total_bits % lane_bits) != 0) return nullptr;
   const unsigned lanes = total_bits / lane_bits;
   auto* lane_ty = llvm::Type::getIntNTy(builder.getContext(), lane_bits);
+  auto* wide_ty = high_half ? llvm::Type::getIntNTy(builder.getContext(), lane_bits * 2u) : lane_ty;
   llvm::Value* acc = nullptr;
   for (unsigned i = 0; i < lanes; ++i) {
     const unsigned shift = i * lane_bits;
     llvm::Value* a = (shift == 0) ? lhs : builder.CreateLShr(lhs, llvm::ConstantInt::get(ity, shift));
     llvm::Value* b = (shift == 0) ? rhs : builder.CreateLShr(rhs, llvm::ConstantInt::get(ity, shift));
-    llvm::Value* prod = builder.CreateMul(builder.CreateTrunc(a, lane_ty), builder.CreateTrunc(b, lane_ty));
-    llvm::Value* ext = builder.CreateZExt(prod, ity);
+    llvm::Value* la = builder.CreateTrunc(a, lane_ty);
+    llvm::Value* lb = builder.CreateTrunc(b, lane_ty);
+    llvm::Value* lane_res = nullptr;
+    if (high_half) {
+      llvm::Value* wa = is_signed ? builder.CreateSExt(la, wide_ty) : builder.CreateZExt(la, wide_ty);
+      llvm::Value* wb = is_signed ? builder.CreateSExt(lb, wide_ty) : builder.CreateZExt(lb, wide_ty);
+      llvm::Value* prod = builder.CreateMul(wa, wb);
+      lane_res = builder.CreateTrunc(builder.CreateLShr(prod, llvm::ConstantInt::get(wide_ty, lane_bits)), lane_ty);
+    } else {
+      lane_res = builder.CreateMul(la, lb);
+    }
+    llvm::Value* ext = builder.CreateZExt(lane_res, ity);
     llvm::Value* placed = (shift == 0) ? ext : builder.CreateShl(ext, llvm::ConstantInt::get(ity, shift));
     acc = acc ? builder.CreateOr(acc, placed) : placed;
   }
   return acc;
 }
 
+llvm::Value* lower_packed_abs(llvm::IRBuilder<>& builder, llvm::Value* src, unsigned lane_bits) {
+  auto* ity = llvm::dyn_cast_or_null<llvm::IntegerType>(src ? src->getType() : nullptr);
+  if (!ity) return nullptr;
+  const unsigned total_bits = ity->getBitWidth();
+  if (lane_bits == 0 || total_bits < lane_bits || (total_bits % lane_bits) != 0) return nullptr;
+  const unsigned lanes = total_bits / lane_bits;
+  auto* lane_ty = llvm::Type::getIntNTy(builder.getContext(), lane_bits);
+  llvm::Value* zero = llvm::ConstantInt::get(lane_ty, 0);
+  llvm::Value* acc = nullptr;
+  for (unsigned i = 0; i < lanes; ++i) {
+    const unsigned shift = i * lane_bits;
+    llvm::Value* v = (shift == 0) ? src : builder.CreateLShr(src, llvm::ConstantInt::get(ity, shift));
+    llvm::Value* lane = builder.CreateTrunc(v, lane_ty);
+    llvm::Value* is_neg = builder.CreateICmpSLT(lane, zero);
+    llvm::Value* abs_lane = builder.CreateSelect(is_neg, builder.CreateSub(zero, lane), lane);
+    llvm::Value* ext = builder.CreateZExt(abs_lane, ity);
+    llvm::Value* placed = (shift == 0) ? ext : builder.CreateShl(ext, llvm::ConstantInt::get(ity, shift));
+    acc = acc ? builder.CreateOr(acc, placed) : placed;
+  }
+  return acc;
+}
+
+llvm::Value* lower_pshufb(llvm::IRBuilder<>& builder, llvm::Value* src, llvm::Value* ctrl, uint32_t out_bytes) {
+  auto* ity = llvm::dyn_cast_or_null<llvm::IntegerType>(src ? src->getType() : nullptr);
+  if (!ity || !ctrl || ctrl->getType() != ity || ity->getBitWidth() != out_bytes * 8u) return nullptr;
+  if (out_bytes != 8 && out_bytes != 16 && out_bytes != 32) return nullptr;
+  const uint32_t lane_bytes = (out_bytes == 8) ? 8u : 16u;
+  const uint32_t lane_mask = lane_bytes - 1u;
+  const uint32_t num_lanes = out_bytes / lane_bytes;
+  auto* i8_ty = llvm::Type::getInt8Ty(builder.getContext());
+  auto* lane_ty = llvm::Type::getIntNTy(builder.getContext(), lane_bytes * 8u);
+  llvm::Value* zero_i8 = llvm::ConstantInt::get(i8_ty, 0);
+  llvm::Value* acc = nullptr;
+  for (uint32_t l = 0; l < num_lanes; ++l) {
+    const uint32_t lane_bit_off = l * lane_bytes * 8u;
+    llvm::Value* src_lane_wide =
+        (lane_bit_off == 0) ? src : builder.CreateLShr(src, llvm::ConstantInt::get(ity, lane_bit_off));
+    llvm::Value* src_lane = builder.CreateTrunc(src_lane_wide, lane_ty);
+    for (uint32_t b = 0; b < lane_bytes; ++b) {
+      const uint32_t out_byte_idx = l * lane_bytes + b;
+      const uint32_t bit_pos = out_byte_idx * 8u;
+      llvm::Value* c_shifted = (bit_pos == 0) ? ctrl : builder.CreateLShr(ctrl, llvm::ConstantInt::get(ity, bit_pos));
+      llvm::Value* c_byte = builder.CreateTrunc(c_shifted, i8_ty);
+      llvm::Value* is_zero = builder.CreateICmpSLT(c_byte, zero_i8);
+      llvm::Value* idx = builder.CreateAnd(c_byte, llvm::ConstantInt::get(i8_ty, lane_mask));
+      llvm::Value* sh_amt = builder.CreateShl(builder.CreateZExt(idx, lane_ty), llvm::ConstantInt::get(lane_ty, 3));
+      llvm::Value* picked = builder.CreateTrunc(builder.CreateLShr(src_lane, sh_amt), i8_ty);
+      llvm::Value* byte_res = builder.CreateSelect(is_zero, zero_i8, picked);
+      llvm::Value* ext = builder.CreateZExt(byte_res, ity);
+      llvm::Value* placed = (bit_pos == 0) ? ext : builder.CreateShl(ext, llvm::ConstantInt::get(ity, bit_pos));
+      acc = acc ? builder.CreateOr(acc, placed) : placed;
+    }
+  }
+  return acc;
+}
+
+const llvm::fltSemantics* ieee_fp_semantics(uint8_t sz_bytes) {
+  if (sz_bytes == 4) return &llvm::APFloat::IEEEsingle();
+  if (sz_bytes == 8) return &llvm::APFloat::IEEEdouble();
+  if (sz_bytes == 10) return &llvm::APFloat::x87DoubleExtended();
+  return nullptr;
+}
+
+llvm::APInt load_le_apint(const uint8_t* p, uint8_t sz_bytes) {
+  const unsigned bits = static_cast<unsigned>(sz_bytes) * 8u;
+  uint64_t words[8]{};
+  const unsigned num_words = (static_cast<unsigned>(sz_bytes) + 7u) / 8u;
+  std::memcpy(words, p, sz_bytes);
+  return llvm::APInt(bits, llvm::ArrayRef<uint64_t>(words, num_words));
+}
+
+void store_le_apint(const llvm::APInt& v, uint8_t* out, uint8_t sz_bytes) {
+  std::memset(out, 0, sz_bytes);
+  const uint64_t* raw = v.getRawData();
+  const size_t avail = static_cast<size_t>(v.getNumWords()) * sizeof(uint64_t);
+  std::memcpy(out, raw, std::min<size_t>(sz_bytes, avail));
+}
+
+bool load_apfloat(const uint8_t* p, uint8_t sz_bytes, llvm::APFloat& out) {
+  const llvm::fltSemantics* sem = ieee_fp_semantics(sz_bytes);
+  if (!sem || p == nullptr) return false;
+  out = llvm::APFloat(*sem, load_le_apint(p, sz_bytes));
+  return true;
+}
+
+void store_apfloat(const llvm::APFloat& v, uint8_t* out, uint8_t sz_bytes) {
+  store_le_apint(v.bitcastToAPInt(), out, sz_bytes);
+}
+
 }  // namespace
 
-unsigned pure_pcode_userop_lane_bits(llvm::StringRef userop_name) {
-  if (userop_name == "pmulld" || userop_name == "pmulld_avx" || userop_name == "pmulld_avx2" ||
-      userop_name == "vpmulld_avx" || userop_name == "vpmulld_avx2") {
-    return 32;
-  }
-  if (userop_name == "pmullw" || userop_name == "pmullw_avx" || userop_name == "pmullw_avx2" ||
-      userop_name == "vpmullw_avx" || userop_name == "vpmullw_avx2") {
-    return 16;
-  }
-  return 0;
+unsigned pure_pcode_userop_arity(llvm::StringRef userop_name) {
+  return classify_pure_pcode_userop(userop_name).arity;
 }
 
 bool is_boolean_pcode_op(uint32_t opcode) {
@@ -121,19 +289,310 @@ bool is_boolean_pcode_op(uint32_t opcode) {
 }
 
 bool is_pure_pcode_userop(llvm::StringRef userop_name) {
-  return pure_pcode_userop_lane_bits(userop_name) != 0;
+  return classify_pure_pcode_userop(userop_name).kind != PureUseropKind::None;
 }
 
 llvm::Value* try_lower_pure_pcode_userop(llvm::IRBuilder<>& builder, llvm::StringRef userop_name,
                                          llvm::ArrayRef<llvm::Value*> args, uint32_t out_bytes) {
-  if (out_bytes == 0 || args.size() != 2 || !args[0] || !args[1]) return nullptr;
-  const unsigned lane_bits = pure_pcode_userop_lane_bits(userop_name);
-  if (lane_bits == 0) return nullptr;
-  const unsigned out_bits = out_bytes * 8;
-  auto* a0 = llvm::dyn_cast<llvm::IntegerType>(args[0]->getType());
-  auto* a1 = llvm::dyn_cast<llvm::IntegerType>(args[1]->getType());
-  if (!a0 || !a1 || a0->getBitWidth() != out_bits || a1->getBitWidth() != out_bits) return nullptr;
-  return lower_packed_int_mul(builder, args[0], args[1], lane_bits);
+  if (out_bytes == 0 || out_bytes > 64) return nullptr;
+  const PureUseropInfo info = classify_pure_pcode_userop(userop_name);
+  if (info.kind == PureUseropKind::None || args.size() != info.arity) return nullptr;
+  const unsigned out_bits = out_bytes * 8u;
+  for (unsigned i = 0; i < info.arity; ++i) {
+    auto* ai = llvm::dyn_cast_or_null<llvm::IntegerType>(args[i] ? args[i]->getType() : nullptr);
+    if (!ai || ai->getBitWidth() != out_bits) return nullptr;
+  }
+  switch (info.kind) {
+    case PureUseropKind::SwapBytes:
+      return lower_swap_bytes(builder, args[0], out_bytes);
+    case PureUseropKind::PackedMulLow:
+      return lower_packed_int_mul(builder, args[0], args[1], info.lane_bits, /*high_half=*/false, /*is_signed=*/false);
+    case PureUseropKind::PackedMulHighSigned:
+      return lower_packed_int_mul(builder, args[0], args[1], info.lane_bits, /*high_half=*/true, /*is_signed=*/true);
+    case PureUseropKind::PackedMulHighUnsigned:
+      return lower_packed_int_mul(builder, args[0], args[1], info.lane_bits, /*high_half=*/true, /*is_signed=*/false);
+    case PureUseropKind::PackedAbs1:
+      return lower_packed_abs(builder, args[0], info.lane_bits);
+    case PureUseropKind::PackedAbs2:
+      return lower_packed_abs(builder, args[1], info.lane_bits);
+    case PureUseropKind::Pshufb:
+      return lower_pshufb(builder, args[0], args[1], out_bytes);
+    case PureUseropKind::None:
+      return nullptr;
+  }
+  return nullptr;
+}
+
+bool eval_pure_pcode_userop(llvm::StringRef userop_name, const uint8_t* in0, uint8_t in0_sz, const uint8_t* in1,
+                            uint8_t in1_sz, uint8_t* out, uint8_t out_sz) {
+  if (out == nullptr || out_sz == 0 || out_sz > 64) return false;
+  const PureUseropInfo info = classify_pure_pcode_userop(userop_name);
+  if (info.kind == PureUseropKind::None) return false;
+  if (in0 == nullptr || in0_sz != out_sz) return false;
+  if (info.arity == 2 && (in1 == nullptr || in1_sz != out_sz)) return false;
+
+  switch (info.kind) {
+    case PureUseropKind::SwapBytes: {
+      uint8_t tmp[64]{};
+      for (uint8_t bi = 0; bi < out_sz; ++bi) {
+        tmp[bi] = in0[out_sz - 1u - bi];
+      }
+      std::memcpy(out, tmp, out_sz);
+      return true;
+    }
+    case PureUseropKind::PackedMulLow: {
+      const uint8_t lb = static_cast<uint8_t>(info.lane_bits / 8u);
+      if (lb == 0 || (out_sz % lb) != 0) return false;
+      for (uint8_t off = 0; off < out_sz; off += lb) {
+        uint64_t a = 0;
+        uint64_t b = 0;
+        std::memcpy(&a, in0 + off, lb);
+        std::memcpy(&b, in1 + off, lb);
+        const uint64_t p = a * b;
+        std::memcpy(out + off, &p, lb);
+      }
+      return true;
+    }
+    case PureUseropKind::PackedMulHighSigned:
+    case PureUseropKind::PackedMulHighUnsigned: {
+      if (info.lane_bits != 16 || (out_sz % 2u) != 0) return false;
+      const bool is_signed = (info.kind == PureUseropKind::PackedMulHighSigned);
+      for (uint8_t off = 0; off < out_sz; off += 2u) {
+        uint16_t a_u = 0;
+        uint16_t b_u = 0;
+        std::memcpy(&a_u, in0 + off, 2);
+        std::memcpy(&b_u, in1 + off, 2);
+        uint16_t hi = 0;
+        if (is_signed) {
+          const int32_t prod =
+              static_cast<int32_t>(static_cast<int16_t>(a_u)) * static_cast<int32_t>(static_cast<int16_t>(b_u));
+          hi = static_cast<uint16_t>(static_cast<uint32_t>(prod) >> 16u);
+        } else {
+          const uint32_t prod = static_cast<uint32_t>(a_u) * static_cast<uint32_t>(b_u);
+          hi = static_cast<uint16_t>(prod >> 16u);
+        }
+        std::memcpy(out + off, &hi, 2);
+      }
+      return true;
+    }
+    case PureUseropKind::PackedAbs1:
+    case PureUseropKind::PackedAbs2: {
+      const uint8_t* src = (info.kind == PureUseropKind::PackedAbs1) ? in0 : in1;
+      const uint8_t lb = static_cast<uint8_t>(info.lane_bits / 8u);
+      if (lb == 0 || (out_sz % lb) != 0) return false;
+      for (uint8_t off = 0; off < out_sz; off += lb) {
+        if (lb == 1) {
+          const int8_t v = static_cast<int8_t>(src[off]);
+          out[off] = static_cast<uint8_t>(v < 0 ? static_cast<uint8_t>(0u - static_cast<uint8_t>(v))
+                                                : static_cast<uint8_t>(v));
+        } else if (lb == 2) {
+          int16_t v = 0;
+          std::memcpy(&v, src + off, 2);
+          const uint16_t r = (v < 0) ? static_cast<uint16_t>(0u - static_cast<uint16_t>(v)) : static_cast<uint16_t>(v);
+          std::memcpy(out + off, &r, 2);
+        } else if (lb == 4) {
+          int32_t v = 0;
+          std::memcpy(&v, src + off, 4);
+          const uint32_t r = (v < 0) ? static_cast<uint32_t>(0u - static_cast<uint32_t>(v)) : static_cast<uint32_t>(v);
+          std::memcpy(out + off, &r, 4);
+        } else {
+          return false;
+        }
+      }
+      return true;
+    }
+    case PureUseropKind::Pshufb: {
+      if (out_sz != 8 && out_sz != 16 && out_sz != 32) return false;
+      uint8_t tmp[32]{};
+      const uint8_t lane_bytes = (out_sz == 8) ? 8u : 16u;
+      const uint8_t mask = lane_bytes - 1u;
+      for (uint8_t base = 0; base < out_sz; base += lane_bytes) {
+        for (uint8_t bi = 0; bi < lane_bytes; ++bi) {
+          const uint8_t ctrl = in1[base + bi];
+          tmp[base + bi] = (ctrl & 0x80u) ? 0u : in0[base + (ctrl & mask)];
+        }
+      }
+      std::memcpy(out, tmp, out_sz);
+      return true;
+    }
+    case PureUseropKind::None:
+      return false;
+  }
+  return false;
+}
+
+bool eval_pure_pcode_float_op(uint32_t opcode, const uint8_t* in0, uint8_t in0_sz, const uint8_t* in1, uint8_t in1_sz,
+                              uint8_t* out, uint8_t out_sz) {
+  if (in0 == nullptr || out == nullptr || in0_sz == 0 || out_sz == 0) return false;
+  const auto opc = static_cast<ghidra::OpCode>(opcode);
+
+  switch (opc) {
+    case ghidra::CPUI_FLOAT_INT2FLOAT: {
+      const llvm::fltSemantics* dst_sem = ieee_fp_semantics(out_sz);
+      if (!dst_sem || in0_sz > 64) return false;
+      const llvm::APInt si = load_le_apint(in0, in0_sz);
+      llvm::APFloat dst(*dst_sem);
+      dst.convertFromAPInt(si, /*IsSigned=*/true, llvm::APFloat::rmNearestTiesToEven);
+      store_apfloat(dst, out, out_sz);
+      return true;
+    }
+    case ghidra::CPUI_FLOAT_FLOAT2FLOAT: {
+      llvm::APFloat a(0.0);
+      const llvm::fltSemantics* dst_sem = ieee_fp_semantics(out_sz);
+      if (!dst_sem || !load_apfloat(in0, in0_sz, a)) return false;
+      bool loses_info = false;
+      a.convert(*dst_sem, llvm::APFloat::rmNearestTiesToEven, &loses_info);
+      store_apfloat(a, out, out_sz);
+      return true;
+    }
+    case ghidra::CPUI_FLOAT_TRUNC: {
+      llvm::APFloat a(0.0);
+      const llvm::fltSemantics* src_sem = ieee_fp_semantics(in0_sz);
+      if (!src_sem || !load_apfloat(in0, in0_sz, a) || out_sz > 8) return false;
+      const unsigned obits = static_cast<unsigned>(out_sz) * 8u;
+      const llvm::APInt min_i = llvm::APInt::getSignedMinValue(obits);
+      llvm::APFloat min_f(*src_sem);
+      min_f.convertFromAPInt(min_i, /*IsSigned=*/true, llvm::APFloat::rmNearestTiesToEven);
+      llvm::APFloat max_excl_f = min_f;
+      max_excl_f.changeSign();
+      llvm::APInt res_i = min_i;
+      if (a.isFinite() && a.compare(min_f) == llvm::APFloat::cmpGreaterThan &&
+          a.compare(max_excl_f) == llvm::APFloat::cmpLessThan) {
+        bool is_exact = false;
+        llvm::APSInt out_aps(obits, /*isUnsigned=*/false);
+        const auto status = a.convertToInteger(out_aps, llvm::APFloat::rmTowardZero, &is_exact);
+        if ((status & llvm::APFloat::opInvalidOp) == 0) {
+          res_i = out_aps;
+        }
+      }
+      store_le_apint(res_i, out, out_sz);
+      return true;
+    }
+    case ghidra::CPUI_FLOAT_CEIL:
+    case ghidra::CPUI_FLOAT_FLOOR:
+    case ghidra::CPUI_FLOAT_ROUND:
+    case ghidra::CPUI_FLOAT_NEG:
+    case ghidra::CPUI_FLOAT_ABS: {
+      if (in0_sz != out_sz) return false;
+      llvm::APFloat a(0.0);
+      if (!load_apfloat(in0, in0_sz, a)) return false;
+      if (opc == ghidra::CPUI_FLOAT_CEIL) a.roundToIntegral(llvm::APFloat::rmTowardPositive);
+      else if (opc == ghidra::CPUI_FLOAT_FLOOR) a.roundToIntegral(llvm::APFloat::rmTowardNegative);
+      else if (opc == ghidra::CPUI_FLOAT_ROUND) a.roundToIntegral(llvm::APFloat::rmNearestTiesToEven);
+      else if (opc == ghidra::CPUI_FLOAT_NEG) a.changeSign();
+      else a.clearSign();
+      store_apfloat(a, out, out_sz);
+      return true;
+    }
+    case ghidra::CPUI_FLOAT_SQRT: {
+      if (in0_sz != out_sz) return false;
+      if (out_sz == 4) {
+        float f = 0.0f;
+        std::memcpy(&f, in0, 4);
+        f = std::sqrt(f);
+        std::memcpy(out, &f, 4);
+        return true;
+      }
+      if (out_sz == 8) {
+        double d = 0.0;
+        std::memcpy(&d, in0, 8);
+        d = std::sqrt(d);
+        std::memcpy(out, &d, 8);
+        return true;
+      }
+      if (out_sz == 10) {
+        llvm::APFloat a(0.0);
+        if (!load_apfloat(in0, 10, a)) return false;
+        if (a.isNaN()) {
+          store_apfloat(llvm::APFloat::getQNaN(llvm::APFloat::x87DoubleExtended()), out, 10);
+          return true;
+        }
+        if (a.isZero()) {
+          store_apfloat(a, out, 10);
+          return true;
+        }
+        if (a.isNegative()) {
+          store_apfloat(llvm::APFloat::getQNaN(llvm::APFloat::x87DoubleExtended()), out, 10);
+          return true;
+        }
+        if (a.isInfinity()) {
+          store_apfloat(a, out, 10);
+          return true;
+        }
+        if constexpr (std::numeric_limits<long double>::digits == 64 && sizeof(long double) >= 10) {
+          long double ld = 0.0L;
+          std::memcpy(&ld, in0, 10);
+          ld = std::sqrt(ld);
+          std::memcpy(out, &ld, 10);
+          return true;
+        }
+        int exp = 0;
+        llvm::APFloat m = llvm::frexp(a, exp, llvm::APFloat::rmNearestTiesToEven);
+        if ((exp & 1) != 0) {
+          m = llvm::scalbn(m, 1, llvm::APFloat::rmNearestTiesToEven);
+          --exp;
+        }
+        llvm::APFloat d_ap = m;
+        bool loses = false;
+        d_ap.convert(llvm::APFloat::IEEEdouble(), llvm::APFloat::rmNearestTiesToEven, &loses);
+        llvm::APFloat x(std::sqrt(d_ap.convertToDouble()));
+        x.convert(llvm::APFloat::x87DoubleExtended(), llvm::APFloat::rmNearestTiesToEven, &loses);
+        llvm::APFloat half(0.5);
+        half.convert(llvm::APFloat::x87DoubleExtended(), llvm::APFloat::rmNearestTiesToEven, &loses);
+        for (int iter = 0; iter < 3; ++iter) {
+          llvm::APFloat q = m;
+          q.divide(x, llvm::APFloat::rmNearestTiesToEven);
+          x.add(q, llvm::APFloat::rmNearestTiesToEven);
+          x.multiply(half, llvm::APFloat::rmNearestTiesToEven);
+        }
+        x = llvm::scalbn(x, exp / 2, llvm::APFloat::rmNearestTiesToEven);
+        store_apfloat(x, out, 10);
+        return true;
+      }
+      return false;
+    }
+    case ghidra::CPUI_FLOAT_ADD:
+    case ghidra::CPUI_FLOAT_SUB:
+    case ghidra::CPUI_FLOAT_MULT:
+    case ghidra::CPUI_FLOAT_DIV: {
+      if (in1 == nullptr || in0_sz != in1_sz || in0_sz != out_sz) return false;
+      llvm::APFloat a(0.0);
+      llvm::APFloat b(0.0);
+      if (!load_apfloat(in0, in0_sz, a) || !load_apfloat(in1, in1_sz, b)) return false;
+      if (opc == ghidra::CPUI_FLOAT_ADD) a.add(b, llvm::APFloat::rmNearestTiesToEven);
+      else if (opc == ghidra::CPUI_FLOAT_SUB) a.subtract(b, llvm::APFloat::rmNearestTiesToEven);
+      else if (opc == ghidra::CPUI_FLOAT_MULT) a.multiply(b, llvm::APFloat::rmNearestTiesToEven);
+      else a.divide(b, llvm::APFloat::rmNearestTiesToEven);
+      store_apfloat(a, out, out_sz);
+      return true;
+    }
+    case ghidra::CPUI_FLOAT_EQUAL:
+    case ghidra::CPUI_FLOAT_NOTEQUAL:
+    case ghidra::CPUI_FLOAT_LESS:
+    case ghidra::CPUI_FLOAT_LESSEQUAL:
+    case ghidra::CPUI_FLOAT_NAN: {
+      llvm::APFloat a(0.0);
+      if (!load_apfloat(in0, in0_sz, a)) return false;
+      bool res = false;
+      if (opc == ghidra::CPUI_FLOAT_NAN) {
+        res = a.isNaN();
+      } else {
+        if (in1 == nullptr || in1_sz != in0_sz) return false;
+        llvm::APFloat b(0.0);
+        if (!load_apfloat(in1, in1_sz, b)) return false;
+        const auto cmp = a.compare(b);
+        if (opc == ghidra::CPUI_FLOAT_EQUAL) res = (cmp == llvm::APFloat::cmpEqual);
+        else if (opc == ghidra::CPUI_FLOAT_NOTEQUAL) res = (cmp != llvm::APFloat::cmpEqual);
+        else if (opc == ghidra::CPUI_FLOAT_LESS) res = (cmp == llvm::APFloat::cmpLessThan);
+        else res = (cmp == llvm::APFloat::cmpLessThan || cmp == llvm::APFloat::cmpEqual);
+      }
+      std::memset(out, 0, out_sz);
+      out[0] = res ? 1u : 0u;
+      return true;
+    }
+    default:
+      return false;
+  }
 }
 
 llvm::Value* emit_x86_cpuid_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, llvm::Value* eax_in,

@@ -7,8 +7,8 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <cstring>
+#include <sstream>
 #include <stdexcept>
 
 namespace karyo {
@@ -19,52 +19,71 @@ namespace {
 
 constexpr size_t kMaxVnBytes = 64;
 
-inline bool read_vn_bytes(const FlatVarnode& vn, uint8_t* dst, const RegFile& regs, const uint8_t* uniq,
-                          const PagedMemory& mem, Arch arch) {
+enum class VnStatus : uint8_t {
+  Ok = 0,
+  Unmapped = 1,
+  Unsupported = 2,
+};
+
+std::string format_hex_va(VA va) {
+  std::ostringstream oss;
+  oss << "0x" << std::hex << va;
+  return oss.str();
+}
+
+std::string format_unsupported_op(const FlatOp& op, VA va) {
+  std::ostringstream oss;
+  oss << "unsupported P-Code op " << SleighEngine::opcode_name(op.opcode) << " (opcode=" << op.opcode
+      << ", inputs=" << static_cast<unsigned>(op.num_inputs) << ", out_bytes=" << static_cast<unsigned>(op.out.size)
+      << ") at " << format_hex_va(va);
+  return oss.str();
+}
+
+inline VnStatus read_vn_bytes(const FlatVarnode& vn, uint8_t* dst, const RegFile& regs, const uint8_t* uniq,
+                              const PagedMemory& mem, Arch arch) {
   const uint8_t sz = vn.size;
-  if (sz == 0) return true;
-  if (sz > kMaxVnBytes) return false;
+  if (sz == 0) return VnStatus::Ok;
+  if (sz > kMaxVnBytes) return VnStatus::Unsupported;
   switch (vn.space) {
     case VarnodeSpace::Const: {
       std::memset(dst, 0, sz);
       const uint8_t n = (sz > 8) ? 8 : sz;
       std::memcpy(dst, &vn.offset, n);
-      return true;
+      return VnStatus::Ok;
     }
     case VarnodeSpace::Register:
       regs.read_bytes(vn.offset, dst, sz);
-      return true;
+      return VnStatus::Ok;
     case VarnodeSpace::Unique:
       std::memcpy(dst, uniq + vn.unique_off, sz);
-      return true;
+      return VnStatus::Ok;
     case VarnodeSpace::Ram:
-      return mem.read_bytes(mask_va(vn.offset, arch), dst, sz);
+      return mem.read_bytes(mask_va(vn.offset, arch), dst, sz) ? VnStatus::Ok : VnStatus::Unmapped;
     case VarnodeSpace::Other:
-      std::memset(dst, 0, sz);
-      return true;
+      return VnStatus::Unsupported;
   }
-  return false;
+  return VnStatus::Unsupported;
 }
 
-inline bool write_vn_bytes(const FlatVarnode& vn, const uint8_t* src, RegFile& regs, uint8_t* uniq, PagedMemory& mem,
-                           Arch arch) {
+inline VnStatus write_vn_bytes(const FlatVarnode& vn, const uint8_t* src, RegFile& regs, uint8_t* uniq,
+                               PagedMemory& mem, Arch arch) {
   const uint8_t sz = vn.size;
-  if (sz == 0) return true;
-  if (sz > kMaxVnBytes) return false;
+  if (sz == 0) return VnStatus::Ok;
+  if (sz > kMaxVnBytes) return VnStatus::Unsupported;
   switch (vn.space) {
     case VarnodeSpace::Register:
       regs.write_bytes(vn.offset, src, sz);
-      return true;
+      return VnStatus::Ok;
     case VarnodeSpace::Unique:
       std::memcpy(uniq + vn.unique_off, src, sz);
-      return true;
+      return VnStatus::Ok;
     case VarnodeSpace::Ram:
-      return mem.write_bytes(mask_va(vn.offset, arch), src, sz);
+      return mem.write_bytes(mask_va(vn.offset, arch), src, sz) ? VnStatus::Ok : VnStatus::Unmapped;
     case VarnodeSpace::Const:
     case VarnodeSpace::Other:
-      return true;
+      return VnStatus::Unsupported;
   }
-  return false;
+  return VnStatus::Unsupported;
 }
 
 inline void clear_vn_taint(TaintState& taint, const FlatVarnode& vn, Arch arch) {
@@ -106,133 +125,6 @@ bool is_div_or_rem_opcode(uint32_t opcode) {
     case ghidra::CPUI_INT_SDIV:
     case ghidra::CPUI_INT_SREM:
       return true;
-    default:
-      return false;
-  }
-}
-
-uint8_t packed_mul_lane_bytes(std::string_view uname) {
-  return static_cast<uint8_t>(pure_pcode_userop_lane_bits(llvm::StringRef(uname.data(), uname.size())) / 8u);
-}
-
-bool try_eval_ieee_float_op(uint32_t opcode, const uint8_t* in0, uint8_t in0_sz, const uint8_t* in1, uint8_t in1_sz,
-                            uint8_t* out, uint8_t out_sz) {
-  const auto opc = static_cast<ghidra::OpCode>(opcode);
-  auto load_f = [](const uint8_t* p, uint8_t sz, double& v) -> bool {
-    if (sz == 4) {
-      float f = 0.0f;
-      std::memcpy(&f, p, 4);
-      v = static_cast<double>(f);
-      return true;
-    }
-    if (sz == 8) {
-      std::memcpy(&v, p, 8);
-      return true;
-    }
-    return false;
-  };
-  auto store_f = [](double v, uint8_t* p, uint8_t sz) -> bool {
-    if (sz == 4) {
-      float f = static_cast<float>(v);
-      std::memcpy(p, &f, 4);
-      return true;
-    }
-    if (sz == 8) {
-      std::memcpy(p, &v, 8);
-      return true;
-    }
-    return false;
-  };
-
-  switch (opc) {
-    case ghidra::CPUI_FLOAT_INT2FLOAT: {
-      if (in0_sz == 0 || in0_sz > 8) return false;
-      const int64_t si = llvm::APInt(in0_sz * 8u, load_le_u64(in0, in0_sz)).getSExtValue();
-      return store_f(static_cast<double>(si), out, out_sz);
-    }
-    case ghidra::CPUI_FLOAT_FLOAT2FLOAT: {
-      double a = 0.0;
-      if (!load_f(in0, in0_sz, a)) return false;
-      return store_f(a, out, out_sz);
-    }
-    case ghidra::CPUI_FLOAT_TRUNC: {
-      double a = 0.0;
-      if (!load_f(in0, in0_sz, a) || out_sz == 0 || out_sz > 8) return false;
-      const unsigned obits = out_sz * 8u;
-      const llvm::APInt min_s = llvm::APInt::getSignedMinValue(obits);
-      const double min_d = static_cast<double>(min_s.getSExtValue());
-      const double max_excl = -min_d;
-      uint64_t r = min_s.getZExtValue();
-      if (std::isfinite(a) && a > min_d && a < max_excl) {
-        r = static_cast<uint64_t>(static_cast<int64_t>(std::trunc(a)));
-      }
-      store_le_u64(out, out_sz, r);
-      return true;
-    }
-    case ghidra::CPUI_FLOAT_CEIL:
-    case ghidra::CPUI_FLOAT_FLOOR:
-    case ghidra::CPUI_FLOAT_ROUND:
-    case ghidra::CPUI_FLOAT_NEG:
-    case ghidra::CPUI_FLOAT_ABS:
-    case ghidra::CPUI_FLOAT_SQRT: {
-      double a = 0.0;
-      if (!load_f(in0, in0_sz, a)) return false;
-      double r = a;
-      if (opc == ghidra::CPUI_FLOAT_CEIL) r = std::ceil(a);
-      else if (opc == ghidra::CPUI_FLOAT_FLOOR) r = std::floor(a);
-      else if (opc == ghidra::CPUI_FLOAT_ROUND) r = std::nearbyint(a);
-      else if (opc == ghidra::CPUI_FLOAT_NEG) r = -a;
-      else if (opc == ghidra::CPUI_FLOAT_ABS) r = std::fabs(a);
-      else if (opc == ghidra::CPUI_FLOAT_SQRT) r = std::sqrt(a);
-      return store_f(r, out, out_sz);
-    }
-    case ghidra::CPUI_FLOAT_ADD:
-    case ghidra::CPUI_FLOAT_SUB:
-    case ghidra::CPUI_FLOAT_MULT:
-    case ghidra::CPUI_FLOAT_DIV: {
-      double a = 0.0;
-      double b = 0.0;
-      if (!load_f(in0, in0_sz, a) || !load_f(in1, in1_sz, b)) return false;
-      if (out_sz == 4) {
-        const float fa = static_cast<float>(a);
-        const float fb = static_cast<float>(b);
-        float fr = 0.0f;
-        if (opc == ghidra::CPUI_FLOAT_ADD) fr = fa + fb;
-        else if (opc == ghidra::CPUI_FLOAT_SUB) fr = fa - fb;
-        else if (opc == ghidra::CPUI_FLOAT_MULT) fr = fa * fb;
-        else fr = fa / fb;
-        std::memcpy(out, &fr, 4);
-        return true;
-      }
-      double r = 0.0;
-      if (opc == ghidra::CPUI_FLOAT_ADD) r = a + b;
-      else if (opc == ghidra::CPUI_FLOAT_SUB) r = a - b;
-      else if (opc == ghidra::CPUI_FLOAT_MULT) r = a * b;
-      else r = a / b;
-      return store_f(r, out, out_sz);
-    }
-    case ghidra::CPUI_FLOAT_EQUAL:
-    case ghidra::CPUI_FLOAT_NOTEQUAL:
-    case ghidra::CPUI_FLOAT_LESS:
-    case ghidra::CPUI_FLOAT_LESSEQUAL:
-    case ghidra::CPUI_FLOAT_NAN: {
-      double a = 0.0;
-      if (!load_f(in0, in0_sz, a)) return false;
-      bool res = false;
-      if (opc == ghidra::CPUI_FLOAT_NAN) {
-        res = std::isnan(a);
-      } else {
-        double b = 0.0;
-        if (!load_f(in1, in1_sz, b)) return false;
-        if (opc == ghidra::CPUI_FLOAT_EQUAL) res = (a == b);
-        else if (opc == ghidra::CPUI_FLOAT_NOTEQUAL) res = (a != b);
-        else if (opc == ghidra::CPUI_FLOAT_LESS) res = (a < b);
-        else res = (a <= b);
-      }
-      std::memset(out, 0, out_sz);
-      if (out_sz > 0) out[0] = res ? 1u : 0u;
-      return true;
-    }
     default:
       return false;
   }
@@ -582,6 +474,22 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
       bool hit_stop_write = false;
       bool smc_hit = false;
 
+      auto fail_unsupported = [&](VA va, std::string msg) {
+        pc = va;
+        stop_reason = "unsupported";
+        res.error = std::move(msg);
+        faulted = true;
+      };
+      auto fail_vn_status = [&](VnStatus st, VA va, const FlatOp& fop) {
+        if (st == VnStatus::Unmapped) {
+          pc = va;
+          stop_reason = "unmapped";
+          faulted = true;
+        } else {
+          fail_unsupported(va, "unsupported varnode access in " + format_unsupported_op(fop, va));
+        }
+      };
+
       for (uint32_t idx = insn.op_begin; idx < insn.op_end;) {
         const FlatOp& op = blk->ops[idx];
         ++res.stats.pcode_ops_executed;
@@ -590,11 +498,14 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
         switch (opc) {
           case ghidra::CPUI_COPY: {
             uint8_t buf[kMaxVnBytes]{};
-            if (!read_vn_bytes(op.in[0], buf, regs, uniq_mem.data(), mem, arch) ||
-                !write_vn_bytes(op.out, buf, regs, uniq_mem.data(), mem, arch)) {
-              pc = insn.va;
-              stop_reason = "unmapped";
-              faulted = true;
+            if (const VnStatus rst = read_vn_bytes(op.in[0], buf, regs, uniq_mem.data(), mem, arch);
+                rst != VnStatus::Ok) {
+              fail_vn_status(rst, insn.va, op);
+              break;
+            }
+            if (const VnStatus wst = write_vn_bytes(op.out, buf, regs, uniq_mem.data(), mem, arch);
+                wst != VnStatus::Ok) {
+              fail_vn_status(wst, insn.va, op);
               break;
             }
             bool val_tainted = false;
@@ -617,10 +528,13 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
 
           case ghidra::CPUI_LOAD: {
             uint8_t addr_buf[kMaxVnBytes]{};
-            if (!read_vn_bytes(op.in[1], addr_buf, regs, uniq_mem.data(), mem, arch)) {
-              pc = insn.va;
-              stop_reason = "unmapped";
-              faulted = true;
+            if (const VnStatus ast = read_vn_bytes(op.in[1], addr_buf, regs, uniq_mem.data(), mem, arch);
+                ast != VnStatus::Ok) {
+              fail_vn_status(ast, insn.va, op);
+              break;
+            }
+            if (op.out.size > kMaxVnBytes) {
+              fail_unsupported(insn.va, format_unsupported_op(op, insn.va));
               break;
             }
             const VA addr = mask_va(load_le_u64(addr_buf, op.in[1].size), arch);
@@ -631,19 +545,24 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
               taint->record_tainted_mem_addr(steps, insn.va, addr, addr_val, /*is_write=*/false);
             }
 
-            uint8_t val_buf[kMaxVnBytes];
+            uint8_t val_buf[kMaxVnBytes]{};
             bool read_ok = false;
             if (op.out.size <= 8) {
               uint64_t tmp = 0;
               read_ok = mem.read_u64(addr, op.out.size, tmp);
               if (read_ok) store_le_u64(val_buf, op.out.size, tmp);
-            } else if (op.out.size <= kMaxVnBytes) {
+            } else {
               read_ok = mem.read_bytes(addr, val_buf, op.out.size);
             }
-            if (!read_ok || !write_vn_bytes(op.out, val_buf, regs, uniq_mem.data(), mem, arch)) {
+            if (!read_ok) {
               pc = insn.va;
               stop_reason = "unmapped";
               faulted = true;
+              break;
+            }
+            if (const VnStatus wst = write_vn_bytes(op.out, val_buf, regs, uniq_mem.data(), mem, arch);
+                wst != VnStatus::Ok) {
+              fail_vn_status(wst, insn.va, op);
               break;
             }
 
@@ -672,11 +591,18 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
           case ghidra::CPUI_STORE: {
             uint8_t addr_buf[kMaxVnBytes]{};
             uint8_t val_buf[kMaxVnBytes]{};
-            if (!read_vn_bytes(op.in[1], addr_buf, regs, uniq_mem.data(), mem, arch) ||
-                !read_vn_bytes(op.in[2], val_buf, regs, uniq_mem.data(), mem, arch)) {
-              pc = insn.va;
-              stop_reason = "unmapped";
-              faulted = true;
+            if (const VnStatus ast = read_vn_bytes(op.in[1], addr_buf, regs, uniq_mem.data(), mem, arch);
+                ast != VnStatus::Ok) {
+              fail_vn_status(ast, insn.va, op);
+              break;
+            }
+            if (const VnStatus vst = read_vn_bytes(op.in[2], val_buf, regs, uniq_mem.data(), mem, arch);
+                vst != VnStatus::Ok) {
+              fail_vn_status(vst, insn.va, op);
+              break;
+            }
+            if (op.in[2].size > kMaxVnBytes) {
+              fail_unsupported(insn.va, format_unsupported_op(op, insn.va));
               break;
             }
             const VA addr = mask_va(load_le_u64(addr_buf, op.in[1].size), arch);
@@ -690,7 +616,7 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
             bool write_ok = false;
             if (op.in[2].size <= 8) {
               write_ok = mem.write_u64(addr, op.in[2].size, load_le_u64(val_buf, op.in[2].size));
-            } else if (op.in[2].size <= kMaxVnBytes) {
+            } else {
               write_ok = mem.write_bytes(addr, val_buf, op.in[2].size);
             }
             if (!write_ok) {
@@ -747,10 +673,9 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
 
           case ghidra::CPUI_CBRANCH: {
             uint8_t cond_buf[kMaxVnBytes]{};
-            if (!read_vn_bytes(op.in[1], cond_buf, regs, uniq_mem.data(), mem, arch)) {
-              pc = insn.va;
-              stop_reason = "unmapped";
-              faulted = true;
+            if (const VnStatus cst = read_vn_bytes(op.in[1], cond_buf, regs, uniq_mem.data(), mem, arch);
+                cst != VnStatus::Ok) {
+              fail_vn_status(cst, insn.va, op);
               break;
             }
             const bool taken = load_le_u64(cond_buf, op.in[1].size) != 0;
@@ -776,8 +701,8 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
                 if (is_cmov_op) {
                   uint8_t old_dst_buf[8]{};
                   uint8_t src_buf[8]{};
-                  if (read_vn_bytes(skipped.out, old_dst_buf, regs, uniq_mem.data(), mem, arch) &&
-                      read_vn_bytes(skipped.in[0], src_buf, regs, uniq_mem.data(), mem, arch)) {
+                  if (read_vn_bytes(skipped.out, old_dst_buf, regs, uniq_mem.data(), mem, arch) == VnStatus::Ok &&
+                      read_vn_bytes(skipped.in[0], src_buf, regs, uniq_mem.data(), mem, arch) == VnStatus::Ok) {
                     llvm::Value* cond_val = taint->read_varnode_val(op.in[1], cond_buf);
                     auto& b = taint->builder();
                     llvm::Value* skip_i1 =
@@ -803,7 +728,7 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
                                                     static_cast<unsigned>(skipped.in[0].size) * 8u);
                       uint8_t dst_out_buf[8]{};
                       store_le_u64(dst_out_buf, skipped.out.size, mask_bits(sv, dst_bits));
-                      write_vn_bytes(skipped.out, dst_out_buf, regs, uniq_mem.data(), mem, arch);
+                      (void)write_vn_bytes(skipped.out, dst_out_buf, regs, uniq_mem.data(), mem, arch);
                     }
                     taint->write_varnode_val(skipped.out, sel);
                     idx = insn.op_end;
@@ -858,10 +783,9 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
           case ghidra::CPUI_CALLIND:
           case ghidra::CPUI_RETURN: {
             uint8_t tgt_buf[kMaxVnBytes]{};
-            if (!read_vn_bytes(op.in[0], tgt_buf, regs, uniq_mem.data(), mem, arch)) {
-              pc = insn.va;
-              stop_reason = "unmapped";
-              faulted = true;
+            if (const VnStatus tst = read_vn_bytes(op.in[0], tgt_buf, regs, uniq_mem.data(), mem, arch);
+                tst != VnStatus::Ok) {
+              fail_vn_status(tst, insn.va, op);
               break;
             }
             const VA target = mask_va(load_le_u64(tgt_buf, op.in[0].size), arch);
@@ -900,7 +824,7 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
           case ghidra::CPUI_CALLOTHER: {
             const std::string& uname = cache.userop_name(op.userop_idx);
             if (is_benign_pcode_userop(uname) || uname == "MFENCE" || uname == "LFENCE" || uname == "SFENCE" ||
-                uname == "LOCK" || uname == "UNLOCK") {
+                uname == "LOCK" || uname == "UNLOCK" || uname == "XACQUIRE" || uname == "XRELEASE") {
               ++idx;
               break;
             }
@@ -914,24 +838,35 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
             uint8_t in0_buf[kMaxVnBytes]{};
             uint8_t in1_buf[kMaxVnBytes]{};
             uint8_t out_buf[kMaxVnBytes]{};
-            if (op.num_inputs >= 1 && !read_vn_bytes(op.in[0], in0_buf, regs, uniq_mem.data(), mem, arch)) {
-              pc = insn.va;
-              stop_reason = "unmapped";
-              faulted = true;
-              break;
+            if (op.num_inputs >= 1) {
+              if (const VnStatus st0 = read_vn_bytes(op.in[0], in0_buf, regs, uniq_mem.data(), mem, arch);
+                  st0 != VnStatus::Ok) {
+                fail_vn_status(st0, insn.va, op);
+                break;
+              }
             }
-            if (op.num_inputs >= 2 && !read_vn_bytes(op.in[1], in1_buf, regs, uniq_mem.data(), mem, arch)) {
-              pc = insn.va;
-              stop_reason = "unmapped";
-              faulted = true;
-              break;
+            if (op.num_inputs >= 2) {
+              if (const VnStatus st1 = read_vn_bytes(op.in[1], in1_buf, regs, uniq_mem.data(), mem, arch);
+                  st1 != VnStatus::Ok) {
+                fail_vn_status(st1, insn.va, op);
+                break;
+              }
             }
 
             if (uname == "rdtsc" || uname == "rdtscp" || uname == "RDTSC" || uname == "RDTSCP") {
               const uint64_t tsc = 0x10000ULL + steps * 16ULL;
               if (op.has_output) {
+                if (op.out.size > 8) {
+                  fail_unsupported(insn.va, "unsupported CALLOTHER userop '" + uname + "' output width at " +
+                                                format_hex_va(insn.va));
+                  break;
+                }
                 store_le_u64(out_buf, op.out.size, tsc);
-                write_vn_bytes(op.out, out_buf, regs, uniq_mem.data(), mem, arch);
+                if (const VnStatus wst = write_vn_bytes(op.out, out_buf, regs, uniq_mem.data(), mem, arch);
+                    wst != VnStatus::Ok) {
+                  fail_vn_status(wst, insn.va, op);
+                  break;
+                }
               } else {
                 const uint8_t rw = (arch == Arch::X86_64) ? 8 : 4;
                 const uint64_t rdx_off = (arch == Arch::X86_64) ? 0x10ULL : 0x08ULL;
@@ -947,34 +882,26 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
                   if (taint) taint->clear_reg_taint(rcx_off, rw);
                 }
               }
-            } else if (uname == "cpuid" || uname == "CPUID") {
-              const uint8_t rw = (arch == Arch::X86_64) ? 8 : 4;
-              for (uint64_t reg_i = 0; reg_i < 4; ++reg_i) {
-                const uint64_t roff = reg_i * rw;
-                regs.write_u64(roff, rw, 0);
-                if (taint) taint->clear_reg_taint(roff, rw);
+            } else if (const unsigned pure_arity = pure_pcode_userop_arity(uname);
+                       pure_arity != 0 && op.has_output && op.num_inputs == pure_arity && op.out.size <= kMaxVnBytes &&
+                       eval_pure_pcode_userop(uname, in0_buf, op.in[0].size, (op.num_inputs >= 2) ? in1_buf : nullptr,
+                                              (op.num_inputs >= 2) ? op.in[1].size : 0, out_buf, op.out.size)) {
+              if (const VnStatus wst = write_vn_bytes(op.out, out_buf, regs, uniq_mem.data(), mem, arch);
+                  wst != VnStatus::Ok) {
+                fail_vn_status(wst, insn.va, op);
+                break;
               }
-            } else if ((uname == "bswap" || uname == "BSWAP") && op.has_output && op.num_inputs >= 1 &&
-                       op.out.size <= kMaxVnBytes) {
-              const uint8_t sz = op.out.size;
-              for (uint8_t bi = 0; bi < sz; ++bi) {
-                out_buf[bi] = in0_buf[sz - 1u - bi];
-              }
-              write_vn_bytes(op.out, out_buf, regs, uniq_mem.data(), mem, arch);
-            } else if (const uint8_t lane_bytes = packed_mul_lane_bytes(uname);
-                       lane_bytes != 0 && op.has_output && op.num_inputs >= 2 && op.out.size <= kMaxVnBytes) {
-              for (uint8_t off = 0; off + lane_bytes <= op.out.size; off += lane_bytes) {
-                const uint64_t a = load_le_u64(in0_buf + off, lane_bytes);
-                const uint64_t b = load_le_u64(in1_buf + off, lane_bytes);
-                store_le_u64(out_buf + off, lane_bytes, a * b);
-              }
-              write_vn_bytes(op.out, out_buf, regs, uniq_mem.data(), mem, arch);
-            } else if (op.has_output && op.out.size <= kMaxVnBytes) {
-              write_vn_bytes(op.out, out_buf, regs, uniq_mem.data(), mem, arch);
+            } else {
+              fail_unsupported(insn.va, "unsupported CALLOTHER userop '" + uname + "' at " + format_hex_va(insn.va));
+              break;
             }
 
             if (taint) {
-              taint->handle_callother(op, uname, in0_buf, in1_buf, out_buf);
+              if (!taint->handle_callother(op, uname, in0_buf, in1_buf, out_buf)) {
+                fail_unsupported(insn.va,
+                                 "unsupported symbolic CALLOTHER userop '" + uname + "' at " + format_hex_va(insn.va));
+                break;
+              }
             }
             if (op.has_output && op.out.space == VarnodeSpace::Ram) {
               const bool out_t = taint && taint->is_varnode_tainted(op.out);
@@ -987,7 +914,7 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
 
           default: {
             if (!op.has_output || op.num_inputs == 0 || op.out.size == 0 || op.out.size > kMaxVnBytes) {
-              ++idx;
+              fail_unsupported(insn.va, format_unsupported_op(op, insn.va));
               break;
             }
 
@@ -995,23 +922,27 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
             uint8_t in1_buf[kMaxVnBytes]{};
             uint8_t out_buf[kMaxVnBytes]{};
 
-            if (!read_vn_bytes(op.in[0], in0_buf, regs, uniq_mem.data(), mem, arch)) {
-              pc = insn.va;
-              stop_reason = "unmapped";
-              faulted = true;
+            if (const VnStatus st0 = read_vn_bytes(op.in[0], in0_buf, regs, uniq_mem.data(), mem, arch);
+                st0 != VnStatus::Ok) {
+              fail_vn_status(st0, insn.va, op);
               break;
             }
             const bool has_in1 = (op.num_inputs >= 2);
-            if (has_in1 && !read_vn_bytes(op.in[1], in1_buf, regs, uniq_mem.data(), mem, arch)) {
-              pc = insn.va;
-              stop_reason = "unmapped";
-              faulted = true;
-              break;
+            if (has_in1) {
+              if (const VnStatus st1 = read_vn_bytes(op.in[1], in1_buf, regs, uniq_mem.data(), mem, arch);
+                  st1 != VnStatus::Ok) {
+                fail_vn_status(st1, insn.va, op);
+                break;
+              }
             }
 
             const uint8_t in0_sz = op.in[0].size;
             const uint8_t in1_sz = (has_in1 && opc != ghidra::CPUI_SUBPIECE) ? op.in[1].size : 0;
             const uint8_t out_sz = op.out.size;
+            if (in0_sz == 0 || (has_in1 && opc != ghidra::CPUI_SUBPIECE && in1_sz == 0)) {
+              fail_unsupported(insn.va, format_unsupported_op(op, insn.va));
+              break;
+            }
 
             bool evaluated = false;
             if (in0_sz <= 8 && in1_sz <= 8 && out_sz <= 8) {
@@ -1035,19 +966,25 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
             }
 
             if (!evaluated) {
-              if (is_div_or_rem_opcode(op.opcode)) {
+              if (is_div_or_rem_opcode(op.opcode) && has_in1 && in0_sz <= kMaxVnBytes && in1_sz <= kMaxVnBytes &&
+                  out_sz <= kMaxVnBytes) {
                 pc = insn.va;
                 stop_reason = "halt";
                 faulted = true;
                 break;
               }
-              evaluated = try_eval_ieee_float_op(op.opcode, in0_buf, in0_sz, in1_buf, in1_sz, out_buf, out_sz);
+              evaluated = eval_pure_pcode_float_op(op.opcode, in0_buf, in0_sz, has_in1 ? in1_buf : nullptr, in1_sz,
+                                                   out_buf, out_sz);
             }
 
-            if (!write_vn_bytes(op.out, out_buf, regs, uniq_mem.data(), mem, arch)) {
-              pc = insn.va;
-              stop_reason = "unmapped";
-              faulted = true;
+            if (!evaluated) {
+              fail_unsupported(insn.va, format_unsupported_op(op, insn.va));
+              break;
+            }
+
+            if (const VnStatus wst = write_vn_bytes(op.out, out_buf, regs, uniq_mem.data(), mem, arch);
+                wst != VnStatus::Ok) {
+              fail_vn_status(wst, insn.va, op);
               break;
             }
 
@@ -1069,7 +1006,10 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
 
             if (taint) {
               if (any_in_tainted) {
-                taint->handle_pure_op(op, in0_buf, in1_buf, out_buf);
+                if (!taint->handle_pure_op(op, in0_buf, in1_buf, out_buf)) {
+                  fail_unsupported(insn.va, "unsupported symbolic " + format_unsupported_op(op, insn.va));
+                  break;
+                }
               } else if (taint->is_varnode_tainted(op.out)) {
                 clear_vn_taint(*taint, op.out, arch);
               }
@@ -1210,7 +1150,7 @@ TraceObservationReport TraceLifter::observe(const TraceSnapshot& snap, const Tra
 
   std::map<std::string, uint64_t> final_regs;
   regs.export_canonical_regs(cache_->impl(), final_regs);
-  obs.finalize(sr.stats.steps_executed, sr.stats.unique_pcs, sr.final_pc, sr.stop_reason, final_regs);
+  obs.finalize(sr.stats.steps_executed, sr.stats.unique_pcs, sr.final_pc, sr.stop_reason, final_regs, sr.error);
   return std::move(obs.report);
 }
 

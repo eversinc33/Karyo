@@ -425,9 +425,9 @@ llvm::Value* TaintState::assemble_bytes(const TaintedByte* slots, const uint8_t*
   return acc;
 }
 
-void TaintState::handle_pure_op(const FlatOp& op, const uint8_t* in0_conc, const uint8_t* in1_conc,
+bool TaintState::handle_pure_op(const FlatOp& op, const uint8_t* in0_conc, const uint8_t* in1_conc,
                                 const uint8_t* /*out_conc*/) {
-  if (!op.has_output || op.out.size == 0) return;
+  if (!op.has_output || op.out.size == 0) return true;
 
   const uint8_t n_in = std::min<uint8_t>(op.num_inputs, 3);
   bool any_tainted = false;
@@ -439,18 +439,18 @@ void TaintState::handle_pure_op(const FlatOp& op, const uint8_t* in0_conc, const
   }
   if (!any_tainted) {
     write_varnode_val(op.out, nullptr);
-    return;
+    return true;
   }
 
   const auto opc = static_cast<ghidra::OpCode>(op.opcode);
   if (opc == ghidra::CPUI_COPY) {
     if (n_in < 1) {
       write_varnode_val(op.out, nullptr);
-      return;
+      return false;
     }
     llvm::Value* v = read_varnode_val(op.in[0], in0_conc);
     write_varnode_val(op.out, v);
-    return;
+    return true;
   }
 
   const uint8_t arg_count = (opc == ghidra::CPUI_SUBPIECE) ? std::min<uint8_t>(n_in, 1) : std::min<uint8_t>(n_in, 2);
@@ -461,7 +461,7 @@ void TaintState::handle_pure_op(const FlatOp& op, const uint8_t* in0_conc, const
     llvm::Value* v = materialize_operand(*this, ctx_, op.in[k], conc);
     if (v == nullptr) {
       write_varnode_val(op.out, nullptr);
-      return;
+      return false;
     }
     args.push_back(v);
   }
@@ -474,18 +474,23 @@ void TaintState::handle_pure_op(const FlatOp& op, const uint8_t* in0_conc, const
   }
 
   llvm::Value* res = karyo::lower_pure_pcode_op(builder(), mod_, op.opcode, args, op.out.size, aux);
-  if (res == nullptr || llvm::isa<llvm::ConstantInt>(res)) {
+  if (res == nullptr) {
     write_varnode_val(op.out, nullptr);
-    return;
+    return false;
+  }
+  if (llvm::isa<llvm::ConstantInt>(res)) {
+    write_varnode_val(op.out, nullptr);
+    return true;
   }
 
   ++tainted_ops_emitted_;
   write_varnode_val(op.out, res);
+  return true;
 }
 
-void TaintState::handle_callother(const FlatOp& op, std::string_view userop_name, const uint8_t* in0_conc,
+bool TaintState::handle_callother(const FlatOp& op, std::string_view userop_name, const uint8_t* in0_conc,
                                   const uint8_t* in1_conc, const uint8_t* /*out_conc*/) {
-  if (!op.has_output || op.out.size == 0) return;
+  if (!op.has_output || op.out.size == 0) return true;
 
   const uint8_t n_in = std::min<uint8_t>(op.num_inputs, 3);
   bool any_tainted = false;
@@ -497,43 +502,45 @@ void TaintState::handle_callother(const FlatOp& op, std::string_view userop_name
   }
   if (!any_tainted) {
     write_varnode_val(op.out, nullptr);
-    return;
+    return true;
   }
 
   const llvm::StringRef uname(userop_name.data(), userop_name.size());
-  if ((uname == "bswap" || uname == "BSWAP") && n_in >= 1 &&
-      (op.out.size == 2 || op.out.size == 4 || op.out.size == 8)) {
-    llvm::Value* a0 = materialize_operand(*this, ctx_, op.in[0], in0_conc);
-    if (a0 != nullptr) {
-      llvm::Value* coerced = coerce_pcode_int(builder(), a0, op.out.size * 8u);
-      llvm::Function* bswap_fn = llvm::Intrinsic::getDeclaration(&mod_, llvm::Intrinsic::bswap, {coerced->getType()});
-      llvm::Value* res = builder().CreateCall(bswap_fn, {coerced});
-      ++tainted_ops_emitted_;
-      write_varnode_val(op.out, res);
-      return;
+  if (uname == "rdtsc" || uname == "rdtscp" || uname == "RDTSC" || uname == "RDTSCP") {
+    write_varnode_val(op.out, nullptr);
+    return true;
+  }
+  const unsigned arity = karyo::pure_pcode_userop_arity(uname);
+  if (arity == 0 || n_in != arity) {
+    write_varnode_val(op.out, nullptr);
+    return false;
+  }
+
+  llvm::SmallVector<llvm::Value*, 2> args;
+  args.reserve(arity);
+  for (unsigned k = 0; k < arity; ++k) {
+    const uint8_t* conc = (k == 0) ? in0_conc : in1_conc;
+    llvm::Value* v = materialize_operand(*this, ctx_, op.in[k], conc);
+    if (v == nullptr) {
+      write_varnode_val(op.out, nullptr);
+      return false;
     }
-  }
-  if (!karyo::is_pure_pcode_userop(uname) || n_in < 2) {
-    write_varnode_val(op.out, nullptr);
-    return;
+    args.push_back(v);
   }
 
-  llvm::Value* a0 = materialize_operand(*this, ctx_, op.in[0], in0_conc);
-  llvm::Value* a1 = materialize_operand(*this, ctx_, op.in[1], in1_conc);
-  if (a0 == nullptr || a1 == nullptr) {
-    write_varnode_val(op.out, nullptr);
-    return;
-  }
-
-  llvm::SmallVector<llvm::Value*, 2> args = {a0, a1};
   llvm::Value* res = karyo::try_lower_pure_pcode_userop(builder(), uname, args, op.out.size);
-  if (res == nullptr || llvm::isa<llvm::ConstantInt>(res)) {
+  if (res == nullptr) {
     write_varnode_val(op.out, nullptr);
-    return;
+    return false;
+  }
+  if (llvm::isa<llvm::ConstantInt>(res)) {
+    write_varnode_val(op.out, nullptr);
+    return true;
   }
 
   ++tainted_ops_emitted_;
   write_varnode_val(op.out, res);
+  return true;
 }
 
 void TaintState::set_eflags_taint(llvm::Value* val) {
@@ -802,6 +809,26 @@ TraceLiftResult TraceLifter::lift_trace(const TraceSnapshot& snap, const TraceLi
   }
   step_res.stats.inject_hits = hooks.inject_hits;
 
+  if (step_res.stop_reason == "unsupported") {
+    if (obs_ptr != nullptr) {
+      std::map<std::string, uint64_t> final_regs;
+      regs.export_canonical_regs(cache_->impl(), final_regs);
+      obs.finalize(step_res.stats.steps_executed, step_res.stats.unique_pcs, step_res.final_pc, step_res.stop_reason,
+                   final_regs, step_res.error);
+      res.observations = std::move(obs.report);
+    }
+    res.ok = false;
+    res.stop_reason = std::move(step_res.stop_reason);
+    res.final_pc = step_res.final_pc;
+    res.error = step_res.error.empty() ? "unsupported P-Code operation in trace stepper" : std::move(step_res.error);
+    res.tainted_branches = taint.tainted_branches();
+    res.stats = step_res.stats;
+    res.stats.tainted_ops_emitted = taint.tainted_ops_emitted();
+    res.stats.tainted_branches = res.tainted_branches.size();
+    res.stats.tainted_mem_addrs = taint.tainted_mem_addrs();
+    return res;
+  }
+
   // Materialize concrete outputs and symbolic capture values before emitting any guard branch.
   std::vector<llvm::Value*> cap_vals;
   cap_vals.reserve(opts.captures.size());
@@ -875,7 +902,7 @@ TraceLiftResult TraceLifter::lift_trace(const TraceSnapshot& snap, const TraceLi
     std::map<std::string, uint64_t> final_regs;
     regs.export_canonical_regs(cache_->impl(), final_regs);
     obs.finalize(step_res.stats.steps_executed, step_res.stats.unique_pcs, step_res.final_pc, step_res.stop_reason,
-                 final_regs);
+                 final_regs, step_res.error);
     res.observations = std::move(obs.report);
   }
 

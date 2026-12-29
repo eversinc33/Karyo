@@ -43,15 +43,24 @@ bool is_benign_pcode_userop(llvm::StringRef userop_name);
 bool try_lower_pcode_fence_userop(llvm::IRBuilder<>& builder, llvm::StringRef userop_name);
 bool is_fastfail_pcode_userop(llvm::StringRef userop_name, const PCodeOp& op);
 /// Returns true iff `userop_name` is a recognized pure value-producing `CPUI_CALLOTHER`
-/// (e.g. packed integer SIMD muls `pmulld`/`pmullw`/`vpmulld_*`/`vpmullw_*`).
+/// (e.g. `swap_bytes`/`bswap`, packed integer SIMD muls `pmulld`/`pmullw`/`pmulhw`/`pmulhuw`,
+/// packed abs `pabs*`/`vpabs*`, or byte shuffle `pshufb`/`vpshufb_*`).
 bool is_pure_pcode_userop(llvm::StringRef userop_name);
-/// Returns lane bitwidth (32 or 16) for recognized packed integer multiply `CPUI_CALLOTHER` userops, or 0.
-unsigned pure_pcode_userop_lane_bits(llvm::StringRef userop_name);
-/// Lowers pure value-producing x86 SLEIGH `CPUI_CALLOTHER` userops (e.g. packed integer SIMD ops
-/// like `pmulld` / `vpmulld_*` / `vpmullw_*`) into scalar integer LLVM IR. Returns `nullptr` if
-/// `userop_name` or the operand/result widths are not recognized.
+/// Returns expected operand count (1 or 2) for recognized pure `CPUI_CALLOTHER` userops, or 0.
+unsigned pure_pcode_userop_arity(llvm::StringRef userop_name);
+/// Lowers pure value-producing x86 SLEIGH `CPUI_CALLOTHER` userops into scalar integer LLVM IR.
+/// Returns `nullptr` if `userop_name` or the operand/result widths are not recognized.
 llvm::Value* try_lower_pure_pcode_userop(llvm::IRBuilder<>& builder, llvm::StringRef userop_name,
                                          llvm::ArrayRef<llvm::Value*> args, uint32_t out_bytes);
+/// Single-owner concrete evaluator for recognized pure `CPUI_CALLOTHER` userops on little-endian
+/// byte buffers (1..64 bytes). Returns true iff `userop_name` and operand/output widths are supported.
+bool eval_pure_pcode_userop(llvm::StringRef userop_name, const uint8_t* in0, uint8_t in0_sz, const uint8_t* in1,
+                            uint8_t in1_sz, uint8_t* out, uint8_t out_sz);
+
+/// Single-owner concrete evaluator for IEEE-754 32-bit, 64-bit, and 80-bit x87 `CPUI_FLOAT_*`
+/// opcodes on little-endian byte buffers. Matches `lower_pure_pcode_op` semantics.
+bool eval_pure_pcode_float_op(uint32_t opcode, const uint8_t* in0, uint8_t in0_sz, const uint8_t* in1, uint8_t in1_sz,
+                              uint8_t* out, uint8_t out_sz);
 
 /// Returns true iff `opcode` is a SLEIGH P-Code opcode whose semantic output is always boolean `{0, 1}`.
 bool is_boolean_pcode_op(uint32_t opcode);
