@@ -27,8 +27,8 @@ class Overlay:
         if width not in (1, 2, 4, 8):
             raise ValueError(f'unsupported global load width {width}')
         matches = [entry for entry in self._ranges
-                   if entry[0] <= va and va + width <= entry[0] + entry[3]]
-        if len(matches) != 1:
+                   if entry[3] and entry[0] < va + width and va < entry[0] + entry[3]]
+        if len(matches) != 1 or not (matches[0][0] <= va and va + width <= matches[0][0] + matches[0][3]):
             raise ValueError(f'global address {va:#x} is not uniquely mapped')
         return matches[0]
 
@@ -39,10 +39,12 @@ class Overlay:
         if any(start < va + width and va < start + size for start, size in self._relocated):
             raise ValueError(f'global address {va:#x} is relocated; initial value is unknown')
 
-    def read_const(self, va: int, width: int) -> bytes:
+    def read_const(self, va: int, width: int, *, file_backed=False) -> bytes:
         start, chunk, writable, _ = self._range(va, width)
         if writable:
             raise ValueError(f'global address {va:#x} is writable; use a constant overlay')
+        if file_backed and va + width > start + len(chunk):
+            raise ValueError(f'global address {va:#x} is not fully file-backed')
         self._check_relocated(va, width)
         raw = chunk[va - start:va - start + width]
         return raw + b'\0' * (width - len(raw))

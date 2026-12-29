@@ -1,6 +1,7 @@
 """Bounded constant facts for static ARM indirect control-flow targets."""
 
 from collections import deque
+from dataclasses import dataclass
 from itertools import product
 
 
@@ -8,6 +9,12 @@ CONTROL = frozenset({'RETURN', 'BRANCH', 'CBRANCH', 'BRANCHIND', 'CALL', 'CALLIN
 _MAX_BLOCKS = 8192
 _MAX_WORK = 500_000
 _MAX_VALUES = 8
+
+
+@dataclass(frozen=True)
+class ConstantFacts:
+    indirect: dict[int, tuple[int, ...]]
+    loads: dict[int, tuple[tuple[int, int], ...]]
 
 
 def direct_destination(ops, marks, index):
@@ -113,10 +120,33 @@ def _merge(current, outgoing):
     return merged
 
 
-def resolve_indirect(ops, marks):
+def _table_load(op, env, overlay):
+    if (overlay is None or op.output is None or len(op.inputs) != 2
+            or op.output.size not in (1, 2, 4, 8)
+            or op.inputs[0].getSpaceFromConst().name != 'ram'):
+        return (), 0
+    addresses = _read(env, op.inputs[1])
+    if not addresses:
+        return (), 0
+    entries, work = [], 0
+    width = op.output.size
+    for address in sorted(addresses):
+        work += width
+        if address + width > 1 << (op.inputs[1].size * 8):
+            return (), work
+        try:
+            raw = overlay.read_const(address, width, file_backed=True)
+        except ValueError:
+            return (), work
+        entries.append((address, int.from_bytes(raw, 'little')))
+    return tuple(entries), work
+
+
+def analyze_constants(ops, marks, *, overlay=None):
     """Union bounded alternatives on every incoming path, retaining discovered edges."""
-    if not any(op.opcode.name in ('BRANCHIND', 'CALLIND') for op in ops):
-        return {}
+    facts = ConstantFacts({}, {})
+    if not any(op.opcode.name in ('BRANCHIND', 'CALLIND', 'LOAD') for op in ops):
+        return facts
     leaders = {0, len(ops)} | set(marks.values())
     for index, op in enumerate(ops):
         name = op.opcode.name
@@ -134,7 +164,7 @@ def resolve_indirect(ops, marks):
     pending = deque([0])
     queued = {0}
     discovered = {}
-    targets = {}
+    targets = facts.indirect
     remaining = _MAX_WORK
 
     while pending:
@@ -153,7 +183,14 @@ def resolve_indirect(ops, marks):
             elif name == 'CALLOTHER':
                 env.clear()
             elif name not in CONTROL:
-                values, work = _evaluate(op, [_read(env, var) for var in op.inputs])
+                if name == 'LOAD':
+                    facts.loads.pop(index, None)
+                    entries, work = _table_load(op, env, overlay)
+                    values = frozenset(value for _, value in entries) if entries else None
+                    if entries:
+                        facts.loads[index] = entries
+                else:
+                    values, work = _evaluate(op, [_read(env, var) for var in op.inputs])
                 remaining -= work
                 if remaining < 0:
                     raise ValueError('ARM indirect target analysis budget exceeded')
@@ -198,4 +235,4 @@ def resolve_indirect(ops, marks):
                 if dest not in queued:
                     pending.append(dest)
                     queued.add(dest)
-    return targets
+    return facts

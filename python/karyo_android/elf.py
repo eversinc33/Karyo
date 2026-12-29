@@ -280,8 +280,7 @@ def read_elf(data: bytes, *, symbol=None, va=None, mode=None, count=16, lift=Fal
         imports, exports, function, has_dynsym, dynamic_names = _symbols(elf, data, symbol)
         instructions = _listing(data, loads, arch, decoder_mode, function, va, mode, count,
                                 extend=bool(inline_depth))
-        relocation_ranges, relocations = (_relocations(elf, data, loads, dynamic, dynamic_names)
-                                          if lift else ((), ()))
+        relocation_ranges, relocations = _relocations(elf, data, loads, dynamic, dynamic_names)
     except (ELFError, cs.CsError, KeyError, IndexError, OverflowError) as exc:
         raise ValueError(f'invalid ELF: {exc}') from exc
 

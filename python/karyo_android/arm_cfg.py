@@ -5,7 +5,7 @@ from graphlib import CycleError, TopologicalSorter
 
 import pypcode
 
-from .arm_constants import CONTROL, direct_destination, resolve_indirect
+from .arm_constants import CONTROL, analyze_constants, direct_destination
 
 
 MAX_BLOCKS = 1024
@@ -31,7 +31,8 @@ _TARGETS = {
 
 
 class Graph:
-    def __init__(self, data: bytes, abi: str, listing: list[dict], *, allow_cycles=False, inline_depth=0):
+    def __init__(self, data: bytes, abi: str, listing: list[dict], *, allow_cycles=False, inline_depth=0,
+                 overlay=None):
         if not listing:
             raise ValueError('ARM lifting requires a nonempty instruction listing')
         self.target = _TARGETS.get((abi, listing[0]['mode']))
@@ -62,7 +63,9 @@ class Graph:
             self.address.append(va)
         if self.marks.get(self.entry) != 0 or len(self.ops) > 100_000:
             raise ValueError('invalid or excessive SLEIGH translation')
-        self.indirect = resolve_indirect(self.ops, self.marks)
+        facts = analyze_constants(self.ops, self.marks, overlay=overlay)
+        self.indirect = facts.indirect
+        self.loads = facts.loads
         self.edges = {}
         self.ends = {}
         self.predecessors = {}

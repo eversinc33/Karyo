@@ -165,7 +165,7 @@ class _Block:
         else:
             raise ValueError(f'unsupported {space} destination')
 
-    def memory(self, op):
+    def memory(self, op, candidates):
         store = op.opcode.name == 'STORE'
         address = self.read(op.inputs[1])
         width = op.inputs[2].size if store else op.output.size
@@ -179,6 +179,17 @@ class _Block:
                 _store(self.builder, self.state, off, width, self.read(op.inputs[2]))
             else:
                 self.write(op.output, _load(self.builder, self.state, off, width))
+            return
+        if not store and candidates:
+            address = _integer(address, 'table load address')
+            word = ir.IntType(width * 8)
+            value = ir.Constant(word, candidates[-1][1])
+            # The final alternative is exhaustive only because every incoming
+            # address was proved finite by the shared constant analysis.
+            for va, number in reversed(candidates[:-1]):
+                match = self.builder.icmp_unsigned('==', address, ir.Constant(address.type, va))
+                value = self.builder.select(match, ir.Constant(word, number), value)
+            self.write(op.output, value)
             return
         const_address = _constant_int(address)
         if const_address is not None and self.overlay is not None:
@@ -204,12 +215,12 @@ class _Block:
             raise ValueError('stores to global memory require an ELF overlay')
         raise ValueError('only fixed private stack slots and read-only global constants are supported')
 
-    def step(self, op, returns, call_site=False):
+    def step(self, op, returns, call_site=False, load_values=()):
         code = op.opcode.name
         if code == 'IMARK':
             self.state = {k: v for k, v in self.state.items() if not (isinstance(k, tuple) and k[0] == 'tmp')}
         elif code in ('LOAD', 'STORE'):
-            self.memory(op)
+            self.memory(op, load_values)
         elif code == 'CALLOTHER':
             # ISA changes at a return or at a direct Thumb call affect the caller, not the projected result.
             if not (returns or call_site) or op.inputs[0].getUserDefinedOpName() != 'setISAMode':
@@ -243,7 +254,7 @@ class _Block:
                     self.state[self.target.link] = _CallLink(start, sp)
                 else:
                     self.step(graph.ops[index], returns and graph.address[index] == graph.address[last],
-                              graph.ops[last].opcode.name == 'CALL')
+                              graph.ops[last].opcode.name == 'CALL', graph.loads.get(index, ()))
             except ValueError as exc:
                 raise ValueError(f'{graph.address[index]:#x}: {exc}') from exc
 
@@ -418,7 +429,8 @@ def lift_arm(data: bytes, abi: str, instructions: list[dict], *, unroll=0, inlin
         raise ValueError('path_split must be a boolean')
     if path_split and not unroll:
         raise ValueError('path_split requires unroll > 0')
-    graph = Graph(data, abi, instructions, allow_cycles=bool(unroll), inline_depth=inline_depth)
+    graph = Graph(data, abi, instructions, allow_cycles=bool(unroll), inline_depth=inline_depth,
+                  overlay=overlay)
     target = graph.target
     if arg_count > len(target.inputs):
         raise ValueError(f'arg_count must be at most {len(target.inputs)} for {abi}')

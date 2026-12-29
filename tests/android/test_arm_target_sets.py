@@ -2,7 +2,7 @@
 
 import pytest
 
-from karyo_android.arm_constants import resolve_indirect
+from karyo_android.arm_constants import analyze_constants
 from test_arm_constants import R, S, UNKNOWN, op, program, var
 
 
@@ -23,7 +23,7 @@ def test_finite_join_preserves_all_local_targets():
         (160, [op('RETURN', UNKNOWN)]),
         (170, [op('RETURN', UNKNOWN)]),
     ])
-    assert resolve_indirect(ops, marks) == {marks[140] + 1: (marks[160], marks[170])}
+    assert analyze_constants(ops, marks).indirect == {marks[140] + 1: (marks[160], marks[170])}
 
 
 @pytest.mark.parametrize('count', [1, 2, 8, 9])
@@ -33,7 +33,7 @@ def test_target_set_limit_never_truncates_a_reachable_alternative(count):
         (2000, [op('BRANCHIND', R)]),
     ] + [(value, [op('RETURN', UNKNOWN)]) for value in values])
     expected = {marks[2000] + 1: tuple(marks[value] for value in values)} if count <= 8 else {}
-    assert resolve_indirect(ops, marks) == expected
+    assert analyze_constants(ops, marks).indirect == expected
 
 
 def test_narrow_values_are_masked_before_the_set_limit():
@@ -42,7 +42,7 @@ def test_narrow_values_are_masked_before_the_set_limit():
         (2000, [op('BRANCHIND', byte)]),
         (160, [op('RETURN', UNKNOWN)]),
     ])
-    assert resolve_indirect(ops, marks) == {marks[2000] + 1: (marks[160],)}
+    assert analyze_constants(ops, marks).indirect == {marks[2000] + 1: (marks[160],)}
 
 
 @pytest.mark.parametrize('outside', [4001, 9000])
@@ -51,7 +51,7 @@ def test_one_nonboundary_or_external_value_invalidates_the_whole_set(outside):
         (2000, [op('BRANCHIND', R)]),
         (4000, [op('RETURN', UNKNOWN)]),
     ])
-    assert resolve_indirect(ops, marks) == {}
+    assert analyze_constants(ops, marks).indirect == {}
 
 
 @pytest.mark.parametrize('mutation', [
@@ -67,7 +67,7 @@ def test_finite_values_do_not_survive_unknown_outputs_or_overlapping_writes(muta
         (4000, [op('RETURN', UNKNOWN)]),
         (4016, [op('RETURN', UNKNOWN)]),
     ])
-    assert resolve_indirect(ops, marks) == {}
+    assert analyze_constants(ops, marks).indirect == {}
 
 
 def test_every_alternative_of_a_contained_register_view_is_preserved():
@@ -76,7 +76,7 @@ def test_every_alternative_of_a_contained_register_view_is_preserved():
         (4000, [op('RETURN', UNKNOWN)]),
         (4016, [op('RETURN', UNKNOWN)]),
     ])
-    assert resolve_indirect(ops, marks) == {marks[2000] + 2: (marks[4000], marks[4016])}
+    assert analyze_constants(ops, marks).indirect == {marks[2000] + 2: (marks[4000], marks[4016])}
 
 
 def test_arithmetic_masks_each_result_to_the_output_width():
@@ -86,7 +86,7 @@ def test_arithmetic_masks_each_result_to_the_output_width():
         (160, [op('RETURN', UNKNOWN)]),
         (0x800000a0, [op('RETURN', UNKNOWN)]),
     ])
-    assert resolve_indirect(ops, marks) == {marks[2000] + 2: (marks[160], marks[0x800000a0])}
+    assert analyze_constants(ops, marks).indirect == {marks[2000] + 2: (marks[160], marks[0x800000a0])}
 
 
 @pytest.mark.parametrize('left,right,targets', [
@@ -98,7 +98,7 @@ def test_operand_combinations_are_exhaustive_or_wholly_unknown(left, right, targ
         (2000, [op('INT_ADD', R, S, output=R), op('BRANCHIND', R)]),
     ] + [(value, [op('RETURN', UNKNOWN)]) for value in targets])
     expected = {marks[2000] + 2: tuple(marks[value] for value in targets)} if len(targets) <= 8 else {}
-    assert resolve_indirect(ops, marks) == expected
+    assert analyze_constants(ops, marks).indirect == expected
 
 
 @pytest.mark.parametrize('call', [op('CALL', var('ram', 5000)), op('CALLIND', S)])
@@ -111,7 +111,7 @@ def test_calls_kill_finite_facts_at_both_callee_and_continuation(call):
         (5000, [op('BRANCHIND', R)]),
     ])
     expected = {marks[2000] + 2: (marks[5000],)} if call.opcode.name == 'CALLIND' else {}
-    assert resolve_indirect(ops, marks) == expected
+    assert analyze_constants(ops, marks).indirect == expected
 
 
 def test_a_late_backedge_adds_all_new_targets_until_the_fixed_point():
@@ -121,7 +121,7 @@ def test_a_late_backedge_adds_all_new_targets_until_the_fixed_point():
         (140, [op('COPY', var('const', 160), output=R), op('BRANCH', var('ram', 120))]),
         (160, [op('RETURN', UNKNOWN)]),
     ])
-    assert resolve_indirect(ops, marks) == {marks[120] + 1: (marks[140], marks[160])}
+    assert analyze_constants(ops, marks).indirect == {marks[120] + 1: (marks[140], marks[160])}
 
 
 def test_a_late_undefined_path_revokes_an_already_finite_set():
@@ -130,4 +130,4 @@ def test_a_late_undefined_path_revokes_an_already_finite_set():
         (4000, [op('RETURN', UNKNOWN)]),
         (4016, [op('COPY', UNKNOWN, output=R), op('BRANCH', var('ram', 2000))]),
     ])
-    assert resolve_indirect(ops, marks) == {}
+    assert analyze_constants(ops, marks).indirect == {}
