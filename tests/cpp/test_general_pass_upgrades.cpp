@@ -1689,12 +1689,176 @@ entry:
   %v = load i64, ptr addrspace(1) %p0, align 1
   ret i64 %v
 })",
+      // `win_arg` compared against non-constant `%rcx` must fail closed!
+      R"(
+define i64 @neg_icmp_non_const(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  %cmp = icmp eq i64 %rdx, %rcx
+  br i1 %cmp, label %t, label %exit
+t:
+  %off_p = inttoptr i64 %rcx to ptr addrspace(1)
+  %off_v = load i64, ptr addrspace(1) %off_p, align 1
+  %dyn = add i64 %rcx, %off_v
+  %dp = inttoptr i64 %dyn to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %dp, align 1
+  br label %exit
+exit:
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+})",
+      // 1-bit compare flag escaping via `zext` to `*other_arg` store must fail closed!
+      R"(
+define i64 @neg_flag_zext_escape(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  %cmp = icmp ult i64 %rdx, 4096
+  %z = zext i1 %cmp to i64
+  %cp = inttoptr i64 %rcx to ptr addrspace(1)
+  store i64 %z, ptr addrspace(1) %cp, align 1
+  %off_v = load i64, ptr addrspace(1) %cp, align 1
+  %dyn = add i64 %rcx, %off_v
+  %dp = inttoptr i64 %dyn to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %dp, align 1
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+})",
+      // Real x86 `cmp rdx, rcx` lowered as `sub %rdx, %rcx; icmp eq %diff, C; br` + PHI offset!
+      R"(
+define i64 @neg_sub_icmp_br(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  %diff = sub i64 %rdx, %rcx
+  %cmp = icmp eq i64 %diff, 1048576
+  br i1 %cmp, label %hit, label %miss
+hit:
+  br label %join
+miss:
+  br label %join
+join:
+  %off = phi i64 [ 1048576, %hit ], [ 0, %miss ]
+  %dyn = add i64 %rcx, %off
+  %dp = inttoptr i64 %dyn to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %dp, align 1
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+})",
+      // Real x86 `sub %rdx, %rcx; icmp eq %diff, C; select` stored into window and reloaded!
+      R"(
+define i64 @neg_sub_icmp_select_store(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  %diff = sub i64 %rdx, %rcx
+  %cmp = icmp eq i64 %diff, 1048576
+  %off_s = select i1 %cmp, i64 1048576, i64 0
+  store i64 %off_s, ptr addrspace(1) %p0, align 1
+  %off = load i64, ptr addrspace(1) %p0, align 1
+  %dyn = add i64 %rcx, %off
+  %dp = inttoptr i64 %dyn to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %dp, align 1
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+})",
   };
   for (const char* nir : neg_disjoint_dyn) {
     auto mn = karyo::LiftedModule::from_ir(nir, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mn, nullptr);
     EXPECT_EQ(karyo::passes::promote_symbolic_stack_window(mn->module(), karyo::Arch::X86_64, 4096, 2, true), 0u)
         << mn->to_ir_string();
+  }
+
+  // Positive: pure `bswap`/`fshl` intrinsics + window load in dynamic `%rcx` offset + wrap-flag
+  // `icmp ult %rdx, -8` + read-only `[%rdx+8]` + post-`%rcx`-load disjoint `[%rdx+16]` shrinking.
+  {
+    const std::string ir_enigma_like = R"(
+declare i64 @llvm.bswap.i64(i64) #0
+declare i64 @llvm.fshl.i64(i64, i64, i64) #0
+define i64 @hdl_enigma_like(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  %imm = load i64, ptr addrspace(1) %p0, align 1
+  store i64 100, ptr addrspace(1) %p0, align 1
+  %wrap = icmp ult i64 %rdx, -8
+  br i1 %wrap, label %join, label %alt
+alt:
+  %c_a = add i64 %rcx, 176
+  %c_p = inttoptr i64 %c_a to ptr addrspace(1)
+  %cv = load i64, ptr addrspace(1) %c_p, align 1
+  br label %join
+join:
+  %s = phi i64 [ 7, %entry ], [ %cv, %alt ]
+  %b = call i64 @llvm.bswap.i64(i64 %imm)
+  %r = call i64 @llvm.fshl.i64(i64 %b, i64 %b, i64 11)
+  %dyn = add i64 %rcx, %r
+  %dp = inttoptr i64 %dyn to ptr addrspace(1)
+  %dv = load i64, ptr addrspace(1) %dp, align 1
+  %p8_a = add i64 %rdx, 8
+  %p8 = inttoptr i64 %p8_a to ptr addrspace(1)
+  %ro = load i64, ptr addrspace(1) %p8, align 1
+  %p16_a = add i64 %rdx, 16
+  %p16 = inttoptr i64 %p16_a to ptr addrspace(1)
+  %v16 = load i64, ptr addrspace(1) %p16, align 1
+  %nv16 = add i64 %v16, %ro
+  store i64 %nv16, ptr addrspace(1) %p16, align 1
+  %cur = load i64, ptr addrspace(1) %p0, align 1
+  %out = add i64 %cur, %dv
+  %out2 = add i64 %out, %s
+  store i64 %out2, ptr addrspace(1) %p0, align 1
+  ret i64 %out2
+}
+attributes #0 = { nocallback nofree nosync nounwind speculatable willreturn memory(none) }
+)";
+    auto me = karyo::LiftedModule::from_ir(ir_enigma_like, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(me, nullptr);
+    // `[%rdx+0]` (4 accesses) promotes cleanly while read-only `[%rdx+8]` and post-load `[%rdx+16]` stay in place.
+    EXPECT_EQ(karyo::passes::promote_symbolic_stack_window(me->module(), karyo::Arch::X86_64, 4096, 2, true), 4u);
+    ASSERT_TRUE(me->verify(&err)) << err << "\n" << me->to_ir_string();
+  }
+
+  // `localize_stack_frame`: unsigned comparisons between strictly in-bounds
+  // `(ptrtoint %static_alloca) + C` (`C < alloc_sz`) fold directly, while `C == alloc_sz` stays untouched.
+  {
+    const std::string ir_nuw = R"(
+define i1 @cstack_bounds_cmp(i1 %sel) {
+entry:
+  %karyo_cstack = alloca [65576 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i64
+  %a = add i64 %base, 65120
+  %b = add i64 %base, 65376
+  %oob = add i64 %base, 65576
+  %c1 = icmp ult i64 %b, %a
+  %c2 = icmp ult i64 %oob, %a
+  %res = select i1 %sel, i1 %c1, i1 %c2
+  ret i1 %res
+}
+)";
+    auto mn = karyo::LiftedModule::from_ir(ir_nuw, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mn, nullptr);
+    EXPECT_EQ(karyo::passes::localize_stack_frame(mn->module(), karyo::Arch::X86_64), 1u);
+    const std::string ir_after = mn->to_ir_string();
+    EXPECT_NE(ir_after.find("select i1 %sel, i1 false, i1 %c2"), std::string::npos) << ir_after;
+    EXPECT_NE(ir_after.find("%c2 = icmp ult i64 %oob, %a"), std::string::npos) << ir_after;
+
+    // Adversarial negative: Arch::X86 (`ptr_bits=32`) on 64-bit DataLayout truncating `ptrtoint`
+    // MUST fail closed because truncated low 32 bits can wrap even for `off < alloc_sz`.
+    const std::string ir_trunc = R"(
+define i1 @cstack_trunc_ptrtoint() {
+entry:
+  %karyo_cstack = alloca [65576 x i8], align 16
+  %base32 = ptrtoint ptr %karyo_cstack to i32
+  %a = add i32 %base32, 65120
+  %b = add i32 %base32, 65376
+  %c = icmp ult i32 %b, %a
+  ret i1 %c
+}
+)";
+    auto mt = karyo::LiftedModule::from_ir(ir_trunc, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mt, nullptr);
+    EXPECT_EQ(karyo::passes::localize_stack_frame(mt->module(), karyo::Arch::X86), 0u) << mt->to_ir_string();
   }
 }
 

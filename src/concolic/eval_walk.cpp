@@ -461,7 +461,7 @@ void EvalWalk::sync_way_phi_domain(WalkNode& node) {
     facts_.set_values(node.way_phi, std::move(surviving_ways));
   } else {
     for (const auto& m : node.merges) {
-      merge_defs_.erase(m.phi_value);
+      erase_merge_def(m.phi_value);
       merge_way_phi_.erase(m.phi_value);
       merge_arm_is_stack_ptr_.erase(m.phi_value);
     }
@@ -492,7 +492,7 @@ void EvalWalk::cleanup_dropped_successor(uint32_t seed_id) {
         site_id_to_node_.erase(n.call->tail_site_id);
       }
       for (const auto& m : n.merges) {
-        merge_defs_.erase(m.phi_value);
+        erase_merge_def(m.phi_value);
         merge_way_phi_.erase(m.phi_value);
         merge_arm_is_stack_ptr_.erase(m.phi_value);
       }
@@ -572,7 +572,7 @@ void EvalWalk::clear_outgoing_edges(uint32_t from_id) {
         unqueue_node(succ_id);
         key_to_node_.erase(succ.key);
         for (const auto& m : succ.merges) {
-          merge_defs_.erase(m.phi_value);
+          erase_merge_def(m.phi_value);
           merge_way_phi_.erase(m.phi_value);
           merge_arm_is_stack_ptr_.erase(m.phi_value);
         }
@@ -1784,7 +1784,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
   auto rollback = [&]() {
     WalkNode& tn = nodes_[target_id];
     for (const auto& m : tn.merges) {
-      merge_defs_.erase(m.phi_value);
+      erase_merge_def(m.phi_value);
       merge_way_phi_.erase(m.phi_value);
       merge_arm_is_stack_ptr_.erase(m.phi_value);
       facts_.clear_values(m.phi_value);
@@ -1800,7 +1800,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
     tn.entry_constraints = prev_entry_constraints;
     tn.pending_rebuild = prev_pending_rebuild;
     for (const auto& sm : prev_merge_maps) {
-      if (sm.def) merge_defs_[sm.phi] = *sm.def;
+      if (sm.def) set_merge_def(sm.phi, *sm.def);
       if (sm.wp) merge_way_phi_[sm.phi] = *sm.wp;
       if (sm.arm_stk) merge_arm_is_stack_ptr_[sm.phi] = *sm.arm_stk;
       if (sm.origin) unknown_origins_[sm.phi] = *sm.origin;

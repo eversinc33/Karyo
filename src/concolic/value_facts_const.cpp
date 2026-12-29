@@ -513,21 +513,28 @@ std::optional<uint64_t> ValueFacts::try_prove_const_smt(ValueId root, bool* out_
 
     // Simplify stacked linear/bitwise MBA identities before handing the cone to Bitwuzla
     // (only reached after all concrete probes matched `candidate`).
-    auto ret_is_const = [&]() {
-      if (fn->size() != 1) return false;
+    auto get_const_ret = [&]() -> std::optional<uint64_t> {
+      if (fn->size() != 1) return std::nullopt;
       auto* r = llvm::dyn_cast_or_null<llvm::ReturnInst>(fn->getEntryBlock().getTerminator());
-      return r && r->getReturnValue() && llvm::isa<llvm::ConstantInt>(r->getReturnValue());
+      if (!r || !r->getReturnValue()) return std::nullopt;
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(r->getReturnValue()); ci && ci->getBitWidth() <= 64) {
+        return mask_bits(ci->getZExtValue(), rn.bits);
+      }
+      return std::nullopt;
     };
     if (order.size() >= 16) {
       passes::simplify_mba(lmod);
-      if (!ret_is_const()) {
+      if (!get_const_ret()) {
         run_probe_instcombine(lmod);
-        if (!ret_is_const()) {
+        if (!get_const_ret()) {
           passes::simplify_mba(lmod);
-          if (!ret_is_const()) {
+          if (!get_const_ret()) {
             run_probe_instcombine(lmod);
           }
         }
+      }
+      if (auto cv = get_const_ret(); cv && *cv == candidate) {
+        return candidate;
       }
     }
 

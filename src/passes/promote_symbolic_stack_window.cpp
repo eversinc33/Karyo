@@ -171,9 +171,12 @@ bool is_other_arg_const_ptr(llvm::Value* ptr_op, const llvm::Argument* other_arg
 // `other_arg != win_base`, and every residual offset term's SSA cone is strictly isolated:
 //   - zero direct `Argument` references (preventing `mul`/`xor`/`shl`/`select` cancellation/scaling),
 //   - only `ConstantInt` constants (rejecting `UndefValue`/`PoisonValue`, `GlobalValue`, `ConstantExpr`),
-//   - any `LoadInst` is a non-volatile, non-atomic `addrspace(1)` load rooted at `other_arg`.
-bool is_disjoint_dynamic_arg_ptr(llvm::Value* ptr_op, const llvm::Argument* win_base, const llvm::DataLayout& dl,
-                                 unsigned ptr_bits, unsigned rec_depth = 0,
+//   - only pure speculatable `memory(none)` LLVM intrinsics (e.g. `bswap`/`fshl`/`fshr`/`ctpop`),
+//   - any `LoadInst` is a non-volatile, non-atomic `addrspace(1)` load rooted at `other_arg` or
+//     inside `matched_set` (reads data from the promoted window; `win_arg` itself never escapes).
+bool is_disjoint_dynamic_arg_ptr(llvm::Value* ptr_op, const llvm::Argument* win_base,
+                                 const llvm::DenseSet<const llvm::Instruction*>& matched_set,
+                                 const llvm::DataLayout& dl, unsigned ptr_bits, unsigned rec_depth = 0,
                                  const llvm::Argument* required_other_arg = nullptr) {
   if (rec_depth > 2 || !ptr_op || !win_base || !ptr_op->getType()->isPointerTy() ||
       ptr_op->getType()->getPointerAddressSpace() != kTargetAS) {
@@ -221,13 +224,13 @@ bool is_disjoint_dynamic_arg_ptr(llvm::Value* ptr_op, const llvm::Argument* win_
   if (!other_arg || pos_arg_count != 1 || neg_arg_count != 0) return false;
 
   // 2. Verify every residual offset term is strictly free of direct `Argument`s, `Undef`/`Poison`,
-  //    globals, allocas, casts-to/from-ptr, calls, and non-`other_arg`-rooted memory loads.
+  //    globals, allocas, casts-to/from-ptr, general calls, and non-`other_arg`/non-window loads.
   llvm::SmallVector<llvm::Value*, 32> cone_wl(residual_terms.begin(), residual_terms.end());
   llvm::DenseSet<llvm::Value*> cone_seen;
   while (!cone_wl.empty()) {
     llvm::Value* cur = cone_wl.pop_back_val();
     if (!cur || !cone_seen.insert(cur).second) continue;
-    if (cone_seen.size() > 128) return false;
+    if (cone_seen.size() > 512) return false;
     if (llvm::isa<llvm::Argument>(cur)) return false;
     if (llvm::isa<llvm::Constant>(cur)) {
       if (llvm::isa<llvm::ConstantInt>(cur)) continue;
@@ -235,11 +238,18 @@ bool is_disjoint_dynamic_arg_ptr(llvm::Value* ptr_op, const llvm::Argument* win_
     }
     if (auto* li = llvm::dyn_cast<llvm::LoadInst>(cur)) {
       if (li->isVolatile() || li->isAtomic() || li->getPointerAddressSpace() != kTargetAS) return false;
-      if (is_other_arg_const_ptr(li->getPointerOperand(), other_arg, dl, ptr_bits) ||
-          is_disjoint_dynamic_arg_ptr(li->getPointerOperand(), win_base, dl, ptr_bits, rec_depth + 1, other_arg)) {
+      if (matched_set.contains(li) || is_other_arg_const_ptr(li->getPointerOperand(), other_arg, dl, ptr_bits) ||
+          is_disjoint_dynamic_arg_ptr(li->getPointerOperand(), win_base, matched_set, dl, ptr_bits, rec_depth + 1,
+                                      other_arg)) {
         continue;
       }
       return false;
+    }
+    if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cur)) {
+      if (!ii->doesNotAccessMemory() || !llvm::isSafeToSpeculativelyExecute(ii)) return false;
+      for (llvm::Value* op : ii->args())
+        cone_wl.push_back(op);
+      continue;
     }
     if (llvm::isa<llvm::AllocaInst>(cur) || llvm::isa<llvm::PtrToIntInst>(cur) || llvm::isa<llvm::IntToPtrInst>(cur) ||
         llvm::isa<llvm::CallBase>(cur) || llvm::isa<llvm::AddrSpaceCastInst>(cur) ||
@@ -256,10 +266,80 @@ bool is_disjoint_dynamic_arg_ptr(llvm::Value* ptr_op, const llvm::Argument* win_
   return true;
 }
 
-// Verifies that `win_arg` (the window base integer value) never escapes into memory, control-flow
-// predicates, or calls anywhere in its function: every forward use must stay in pure address/return
-// arithmetic or load/store pointer operands (never a stored value, compare, branch, or call).
-bool win_arg_never_escapes(const llvm::Argument* win_arg) {
+// Verifies that a 1-bit constant-comparison flag derived from `win_arg` (e.g. x86 stack-pointer
+// overflow/wrap checks) only drives branches or constant-select flag stores inside `matched_set`.
+bool flag_i1_stays_confined(const llvm::ICmpInst* ic, const llvm::DenseSet<const llvm::Instruction*>& matched_set) {
+  llvm::SmallVector<const llvm::Value*, 16> wl{ic};
+  llvm::DenseSet<const llvm::Value*> seen;
+  while (!wl.empty()) {
+    const llvm::Value* cur = wl.pop_back_val();
+    if (!cur || !seen.insert(cur).second) continue;
+    if (seen.size() > 32) return false;
+    for (const llvm::User* U : cur->users()) {
+      if (llvm::isa<llvm::BranchInst>(U)) continue;
+      if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(U);
+          bo && bo->getType()->isIntegerTy(1) &&
+          (bo->getOpcode() == llvm::Instruction::And || bo->getOpcode() == llvm::Instruction::Or ||
+           bo->getOpcode() == llvm::Instruction::Xor)) {
+        wl.push_back(bo);
+        continue;
+      }
+      if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(U)) {
+        if (sel->getType()->isIntegerTy(1)) {
+          wl.push_back(sel);
+          continue;
+        }
+        if (sel->getCondition() == cur && llvm::isa<llvm::ConstantInt>(sel->getTrueValue()) &&
+            llvm::isa<llvm::ConstantInt>(sel->getFalseValue())) {
+          bool all_matched_stores = !sel->use_empty();
+          for (const llvm::User* SU : sel->users()) {
+            const auto* si = llvm::dyn_cast<llvm::StoreInst>(SU);
+            if (!si || !matched_set.contains(si) || si->getValueOperand() != sel) {
+              all_matched_stores = false;
+              break;
+            }
+          }
+          if (all_matched_stores) continue;
+        }
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns true iff `v`'s backward SSA cone depends strictly on `win_arg` and `ConstantInt`s via
+// pure integer arithmetic/casts/freeze (no other `Argument`, load, call, alloca, global, or undef/poison).
+bool is_pure_win_arg_const_expr(const llvm::Value* v, const llvm::Argument* win_arg) {
+  if (!v || !win_arg) return false;
+  llvm::SmallVector<const llvm::Value*, 16> wl{v};
+  llvm::DenseSet<const llvm::Value*> seen;
+  while (!wl.empty()) {
+    const llvm::Value* cur = wl.pop_back_val();
+    if (!cur || !seen.insert(cur).second) continue;
+    if (seen.size() > 32) return false;
+    if (cur == win_arg) continue;
+    if (llvm::isa<llvm::ConstantInt>(cur)) continue;
+    if (llvm::isa<llvm::BinaryOperator>(cur) || llvm::isa<llvm::CastInst>(cur) || llvm::isa<llvm::FreezeInst>(cur)) {
+      const auto* inst = llvm::cast<llvm::Instruction>(cur);
+      if (llvm::isa<llvm::PtrToIntInst>(inst) || llvm::isa<llvm::IntToPtrInst>(inst) ||
+          llvm::isa<llvm::AddrSpaceCastInst>(inst)) {
+        return false;
+      }
+      for (const llvm::Value* op : inst->operands())
+        wl.push_back(op);
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+// Verifies that `win_arg` (the window base integer value) never escapes into memory or calls
+// anywhere in its function: every forward use must stay in pure address/return arithmetic,
+// load/store pointer operands, or constant-operand `ICmpInst` wrap checks whose 1-bit flag stays
+// confined to branches or constant flag stores inside `matched_set`.
+bool win_arg_never_escapes(const llvm::Argument* win_arg, const llvm::DenseSet<const llvm::Instruction*>& matched_set) {
   if (!win_arg) return false;
   llvm::SmallVector<const llvm::Value*, 32> wl{win_arg};
   llvm::DenseSet<const llvm::Value*> seen;
@@ -278,6 +358,14 @@ bool win_arg_never_escapes(const llvm::Argument* win_arg) {
         continue;
       }
       if (llvm::isa<llvm::ReturnInst>(U)) continue;
+      if (const auto* ic = llvm::dyn_cast<llvm::ICmpInst>(U)) {
+        const llvm::Value* other = (ic->getOperand(0) == cur) ? ic->getOperand(1) : ic->getOperand(0);
+        if (ic->getType()->isIntegerTy(1) && other != cur && llvm::isa<llvm::ConstantInt>(other) &&
+            is_pure_win_arg_const_expr(cur, win_arg) && flag_i1_stays_confined(ic, matched_set)) {
+          continue;
+        }
+        return false;
+      }
       if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(U)) {
         if (sel->getCondition() == cur) return false;
         wl.push_back(sel);
@@ -449,295 +537,354 @@ uint32_t promote_symbolic_stack_window(llvm::Module& mod, Arch arch, uint64_t ma
     }
 
     for (llvm::Value* base : base_order) {
-      const auto& accesses = by_base[base];
-      if (accesses.size() < min_accesses) continue;
-
-      bool has_store = false;
-      int64_t win_lo = std::numeric_limits<int64_t>::max();
-      int64_t win_hi = std::numeric_limits<int64_t>::min();
-      bool bounds_ok = true;
-      llvm::DenseSet<const llvm::Instruction*> matched_set;
-
-      for (const AccessInfo& acc : accesses) {
-        if (acc.is_store) has_store = true;
-        if (acc.size > max_half_space) {
-          bounds_ok = false;
-          break;
+      std::vector<AccessInfo> accesses = by_base[base];
+      // Exclude purely read-only loads whose byte range overlaps zero stores (they gain zero
+      // forwarding and can otherwise force speculative entry loads past disjoint-base reads).
+      {
+        std::vector<std::pair<int64_t, int64_t>> store_ranges;
+        for (const AccessInfo& acc : accesses) {
+          if (!acc.is_store || acc.size > max_half_space) continue;
+          int64_t end_off = 0;
+          if (checked_add_i64_mod(acc.off, static_cast<int64_t>(acc.size), ptr_bits, end_off) && end_off > acc.off) {
+            store_ranges.emplace_back(acc.off, end_off);
+          }
         }
-        int64_t end_off = 0;
-        if (!checked_add_i64_mod(acc.off, static_cast<int64_t>(acc.size), ptr_bits, end_off) || end_off <= acc.off) {
-          bounds_ok = false;
-          break;
+        std::vector<AccessInfo> filtered;
+        filtered.reserve(accesses.size());
+        for (const AccessInfo& acc : accesses) {
+          if (acc.is_store) {
+            filtered.push_back(acc);
+            continue;
+          }
+          int64_t end_off = 0;
+          if (acc.size <= max_half_space &&
+              checked_add_i64_mod(acc.off, static_cast<int64_t>(acc.size), ptr_bits, end_off) && end_off > acc.off) {
+            const bool touches_store = std::any_of(store_ranges.begin(), store_ranges.end(), [&](const auto& r) {
+              return acc.off < r.second && end_off > r.first;
+            });
+            if (touches_store) filtered.push_back(acc);
+          }
         }
-        win_lo = std::min(win_lo, acc.off);
-        win_hi = std::max(win_hi, end_off);
-        matched_set.insert(acc.inst);
+        accesses = std::move(filtered);
       }
-      if (!bounds_ok || !has_store || win_hi <= win_lo) continue;
-      const uint64_t win_size = static_cast<uint64_t>(win_hi) - static_cast<uint64_t>(win_lo);
-      if (win_size == 0 || win_size > max_window_bytes) continue;
 
-      // Fail-closed alias check against EVERY other reachable `addrspace(1)` memory operation.
-      bool alias_unsafe = false;
-      std::optional<bool> win_arg_no_escape;
-      auto check_other_as1 = [&](llvm::Value* ptr_op, uint64_t sz, bool is_write, bool is_volatile_or_atomic) {
-        if (alias_unsafe) return;
-        // Volatile/atomic accesses impose cross-address ordering barriers: never reorder window
-        // entry init or exit writeback across them, even on disjoint bases.
-        if (is_volatile_or_atomic) {
-          alias_unsafe = true;
-          return;
+      bool promoted_this_base = false;
+      for (unsigned shrink_iter = 0; shrink_iter < 4; ++shrink_iter) {
+        if (accesses.size() < min_accesses) break;
+
+        bool has_store = false;
+        int64_t win_lo = std::numeric_limits<int64_t>::max();
+        int64_t win_hi = std::numeric_limits<int64_t>::min();
+        bool bounds_ok = true;
+        llvm::DenseSet<const llvm::Instruction*> matched_set;
+
+        for (const AccessInfo& acc : accesses) {
+          if (acc.is_store) has_store = true;
+          if (acc.size > max_half_space) {
+            bounds_ok = false;
+            break;
+          }
+          int64_t end_off = 0;
+          if (!checked_add_i64_mod(acc.off, static_cast<int64_t>(acc.size), ptr_bits, end_off) || end_off <= acc.off) {
+            bounds_ok = false;
+            break;
+          }
+          win_lo = std::min(win_lo, acc.off);
+          win_hi = std::max(win_hi, end_off);
+          matched_set.insert(acc.inst);
         }
-        auto bo = resolve_target_ptr_base(ptr_op, F, dl, ptr_bits, has_p2i_alloca);
-        if (bo) {
-          if (sz > 0 && sz <= max_half_space) {
-            int64_t ohi = 0;
-            if (checked_add_i64_mod(bo->off, static_cast<int64_t>(sz), ptr_bits, ohi) && ohi > bo->off) {
-              if (bo->base == base) {
-                // Same base with non-overlapping signed constant intervals: disjoint iff `ohi <= win_lo || bo->off >=
-                // win_hi`.
-                if (ohi <= win_lo || bo->off >= win_hi) return;
-              } else if (assume_disjoint_bases && llvm::isa<llvm::Argument>(base) &&
-                         llvm::isa<llvm::Argument>(bo->base)) {
+        if (!bounds_ok || !has_store || win_hi <= win_lo) break;
+        const uint64_t win_size = static_cast<uint64_t>(win_hi) - static_cast<uint64_t>(win_lo);
+        if (win_size == 0 || win_size > max_window_bytes) break;
+
+        // Fail-closed alias check against EVERY other reachable `addrspace(1)` memory operation.
+        bool alias_unsafe = false;
+        std::optional<bool> win_arg_no_escape;
+        auto check_other_as1 = [&](llvm::Value* ptr_op, uint64_t sz, bool is_write, bool is_volatile_or_atomic) {
+          if (alias_unsafe) return;
+          // Volatile/atomic accesses impose cross-address ordering barriers: never reorder window
+          // entry init or exit writeback across them, even on disjoint bases.
+          if (is_volatile_or_atomic) {
+            alias_unsafe = true;
+            return;
+          }
+          auto bo = resolve_target_ptr_base(ptr_op, F, dl, ptr_bits, has_p2i_alloca);
+          if (bo) {
+            if (sz > 0 && sz <= max_half_space) {
+              int64_t ohi = 0;
+              if (checked_add_i64_mod(bo->off, static_cast<int64_t>(sz), ptr_bits, ohi) && ohi > bo->off) {
+                if (bo->base == base) {
+                  // Same base with non-overlapping signed constant intervals: disjoint iff `ohi <= win_lo || bo->off >=
+                  // win_hi`, OR (for an excluded read-only load in an unwritten gap) disjoint from all stores in
+                  // `accesses`.
+                  if (ohi <= win_lo || bo->off >= win_hi) return;
+                  if (!is_write) {
+                    const bool overlaps_store = std::any_of(accesses.begin(), accesses.end(), [&](const AccessInfo& a) {
+                      if (!a.is_store) return false;
+                      int64_t a_end = 0;
+                      return !checked_add_i64_mod(a.off, static_cast<int64_t>(a.size), ptr_bits, a_end) ||
+                             (bo->off < a_end && ohi > a.off);
+                    });
+                    if (!overlaps_store) return;
+                  }
+                } else if (assume_disjoint_bases && llvm::isa<llvm::Argument>(base) &&
+                           llvm::isa<llvm::Argument>(bo->base)) {
+                  return;
+                }
+              }
+            }
+          }
+          if (assume_disjoint_bases && (!bo || bo->base != base)) {
+            if (const auto* win_arg = llvm::dyn_cast<llvm::Argument>(base)) {
+              if (!win_arg_no_escape.has_value()) win_arg_no_escape = win_arg_never_escapes(win_arg, matched_set);
+              if (*win_arg_no_escape && is_disjoint_dynamic_arg_ptr(ptr_op, win_arg, matched_set, dl, ptr_bits)) {
                 return;
               }
             }
           }
-        }
-        if (assume_disjoint_bases && (!bo || bo->base != base)) {
-          if (const auto* win_arg = llvm::dyn_cast<llvm::Argument>(base)) {
-            if (!win_arg_no_escape.has_value()) win_arg_no_escape = win_arg_never_escapes(win_arg);
-            if (*win_arg_no_escape && is_disjoint_dynamic_arg_ptr(ptr_op, win_arg, dl, ptr_bits)) {
-              return;
+          // Any other `addrspace(1)` access (different/unknown base or overlapping) may alias.
+          if (is_write || has_store) alias_unsafe = true;
+        };
+
+        for (llvm::BasicBlock* BB : reach_bbs) {
+          if (alias_unsafe) break;
+          for (llvm::Instruction& I : *BB) {
+            if (matched_set.contains(&I)) continue;
+            if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I); li && li->getPointerAddressSpace() == kTargetAS) {
+              llvm::TypeSize tsz = dl.getTypeStoreSize(li->getType());
+              check_other_as1(li->getPointerOperand(), tsz.isScalable() ? 0 : tsz.getFixedValue(), /*is_write=*/false,
+                              li->isVolatile() || li->isAtomic());
+            } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I);
+                       si && si->getPointerAddressSpace() == kTargetAS) {
+              llvm::TypeSize tsz = dl.getTypeStoreSize(si->getValueOperand()->getType());
+              check_other_as1(si->getPointerOperand(), tsz.isScalable() ? 0 : tsz.getFixedValue(), /*is_write=*/true,
+                              si->isVolatile() || si->isAtomic());
+            } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I);
+                       rmw && rmw->getPointerAddressSpace() == kTargetAS) {
+              alias_unsafe = true;
+            } else if (auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I);
+                       cx && cx->getPointerAddressSpace() == kTargetAS) {
+              alias_unsafe = true;
             }
           }
         }
-        // Any other `addrspace(1)` access (different/unknown base or overlapping) may alias.
-        if (is_write || has_store) alias_unsafe = true;
-      };
-
-      for (llvm::BasicBlock* BB : reach_bbs) {
         if (alias_unsafe) break;
-        for (llvm::Instruction& I : *BB) {
-          if (matched_set.contains(&I)) continue;
-          if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I); li && li->getPointerAddressSpace() == kTargetAS) {
-            llvm::TypeSize tsz = dl.getTypeStoreSize(li->getType());
-            check_other_as1(li->getPointerOperand(), tsz.isScalable() ? 0 : tsz.getFixedValue(), /*is_write=*/false,
-                            li->isVolatile() || li->isAtomic());
-          } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I); si && si->getPointerAddressSpace() == kTargetAS) {
-            llvm::TypeSize tsz = dl.getTypeStoreSize(si->getValueOperand()->getType());
-            check_other_as1(si->getPointerOperand(), tsz.isScalable() ? 0 : tsz.getFixedValue(), /*is_write=*/true,
-                            si->isVolatile() || si->isAtomic());
-          } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I);
-                     rmw && rmw->getPointerAddressSpace() == kTargetAS) {
-            alias_unsafe = true;
-          } else if (auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I);
-                     cx && cx->getPointerAddressSpace() == kTargetAS) {
-            alias_unsafe = true;
+
+        // Collect per-block written/read/uncond-accessed byte masks.
+        const size_t W = static_cast<size_t>(win_size);
+        llvm::DenseMap<const llvm::BasicBlock*, llvm::BitVector> bb_gen_write;
+        llvm::DenseMap<const llvm::BasicBlock*, llvm::BitVector> bb_uncond_access;
+        llvm::BitVector any_read(W, false);
+        llvm::BitVector entry_killed_before_read(W, false);
+
+        for (llvm::BasicBlock* BB : reach_bbs) {
+          bb_gen_write.try_emplace(BB, W, false);
+          bb_uncond_access.try_emplace(BB, W, false);
+        }
+
+        llvm::DenseMap<const llvm::Instruction*, std::pair<size_t, size_t>> inst_range;
+        for (const AccessInfo& acc : accesses) {
+          const size_t lo = static_cast<size_t>(static_cast<uint64_t>(acc.off) - static_cast<uint64_t>(win_lo));
+          const size_t hi = lo + static_cast<size_t>(acc.size);
+          inst_range[acc.inst] = {lo, hi};
+          if (acc.is_store) {
+            bb_gen_write[acc.inst->getParent()].set(lo, hi);
+          } else {
+            any_read.set(lo, hi);
           }
         }
-      }
-      if (alias_unsafe) continue;
 
-      // Collect per-block written/read/uncond-accessed byte masks.
-      const size_t W = static_cast<size_t>(win_size);
-      llvm::DenseMap<const llvm::BasicBlock*, llvm::BitVector> bb_gen_write;
-      llvm::DenseMap<const llvm::BasicBlock*, llvm::BitVector> bb_uncond_access;
-      llvm::BitVector any_read(W, false);
-      llvm::BitVector entry_killed_before_read(W, false);
-
-      for (llvm::BasicBlock* BB : reach_bbs) {
-        bb_gen_write.try_emplace(BB, W, false);
-        bb_uncond_access.try_emplace(BB, W, false);
-      }
-
-      llvm::DenseMap<const llvm::Instruction*, std::pair<size_t, size_t>> inst_range;
-      for (const AccessInfo& acc : accesses) {
-        const size_t lo = static_cast<size_t>(static_cast<uint64_t>(acc.off) - static_cast<uint64_t>(win_lo));
-        const size_t hi = lo + static_cast<size_t>(acc.size);
-        inst_range[acc.inst] = {lo, hi};
-        if (acc.is_store) {
-          bb_gen_write[acc.inst->getParent()].set(lo, hi);
-        } else {
-          any_read.set(lo, hi);
-        }
-      }
-
-      // Compute `bb_uncond_access` (bytes accessed in `BB` before any trapping/diverging instruction)
-      // and `entry_killed_before_read` (bytes unconditionally written in entry before any read/trap).
-      for (llvm::BasicBlock* BB : reach_bbs) {
-        llvm::BitVector& uncond = bb_uncond_access[BB];
-        const bool is_entry = (BB == &F.getEntryBlock());
-        llvm::BitVector entry_seen_read(W, false);
-        for (llvm::Instruction& I : *BB) {
-          if (inst_may_trap_or_diverge(I, matched_set)) break;
-          if (auto it = inst_range.find(&I); it != inst_range.end()) {
-            const auto [lo, hi] = it->second;
-            uncond.set(lo, hi);
-            if (is_entry) {
-              if (llvm::isa<llvm::StoreInst>(&I)) {
-                for (size_t b = lo; b < hi; ++b) {
-                  if (!entry_seen_read.test(b)) entry_killed_before_read.set(b);
+        // Compute `bb_uncond_access` (bytes accessed in `BB` before any trapping/diverging instruction)
+        // and `entry_killed_before_read` (bytes unconditionally written in entry before any read/trap).
+        for (llvm::BasicBlock* BB : reach_bbs) {
+          llvm::BitVector& uncond = bb_uncond_access[BB];
+          const bool is_entry = (BB == &F.getEntryBlock());
+          llvm::BitVector entry_seen_read(W, false);
+          for (llvm::Instruction& I : *BB) {
+            if (inst_may_trap_or_diverge(I, matched_set)) break;
+            if (auto it = inst_range.find(&I); it != inst_range.end()) {
+              const auto [lo, hi] = it->second;
+              uncond.set(lo, hi);
+              if (is_entry) {
+                if (llvm::isa<llvm::StoreInst>(&I)) {
+                  for (size_t b = lo; b < hi; ++b) {
+                    if (!entry_seen_read.test(b)) entry_killed_before_read.set(b);
+                  }
+                } else {
+                  entry_seen_read.set(lo, hi);
                 }
-              } else {
-                entry_seen_read.set(lo, hi);
               }
             }
           }
         }
-      }
 
-      // Forward dataflow for `may_written` and `must_written` across reachable blocks.
-      llvm::DenseMap<const llvm::BasicBlock*, llvm::BitVector> may_in, may_out, must_in, must_out;
-      for (llvm::BasicBlock* BB : reach_bbs) {
-        may_in.try_emplace(BB, W, false);
-        may_out.try_emplace(BB, W, false);
-        must_in.try_emplace(BB, W, BB != &F.getEntryBlock());
-        must_out.try_emplace(BB, W, BB != &F.getEntryBlock());
-      }
-      bool changed = true;
-      while (changed) {
-        changed = false;
+        // Forward dataflow for `may_written` and `must_written` across reachable blocks.
+        llvm::DenseMap<const llvm::BasicBlock*, llvm::BitVector> may_in, may_out, must_in, must_out;
         for (llvm::BasicBlock* BB : reach_bbs) {
-          llvm::BitVector n_may_in(W, false);
-          llvm::BitVector n_must_in(W, BB != &F.getEntryBlock());
-          bool saw_pred = false;
-          for (llvm::BasicBlock* P : llvm::predecessors(BB)) {
-            if (!DT.isReachableFromEntry(P)) continue;
-            saw_pred = true;
-            n_may_in |= may_out[P];
-            n_must_in &= must_out[P];
-          }
-          if (!saw_pred) n_must_in.reset();
+          may_in.try_emplace(BB, W, false);
+          may_out.try_emplace(BB, W, false);
+          must_in.try_emplace(BB, W, BB != &F.getEntryBlock());
+          must_out.try_emplace(BB, W, BB != &F.getEntryBlock());
+        }
+        bool changed = true;
+        while (changed) {
+          changed = false;
+          for (llvm::BasicBlock* BB : reach_bbs) {
+            llvm::BitVector n_may_in(W, false);
+            llvm::BitVector n_must_in(W, BB != &F.getEntryBlock());
+            bool saw_pred = false;
+            for (llvm::BasicBlock* P : llvm::predecessors(BB)) {
+              if (!DT.isReachableFromEntry(P)) continue;
+              saw_pred = true;
+              n_may_in |= may_out[P];
+              n_must_in &= must_out[P];
+            }
+            if (!saw_pred) n_must_in.reset();
 
-          llvm::BitVector n_may_out = n_may_in;
-          n_may_out |= bb_gen_write[BB];
-          llvm::BitVector n_must_out = n_must_in;
-          n_must_out |= bb_gen_write[BB];
+            llvm::BitVector n_may_out = n_may_in;
+            n_may_out |= bb_gen_write[BB];
+            llvm::BitVector n_must_out = n_must_in;
+            n_must_out |= bb_gen_write[BB];
 
-          if (n_may_out != may_out[BB] || n_must_out != must_out[BB]) {
-            may_in[BB] = std::move(n_may_in);
-            may_out[BB] = std::move(n_may_out);
-            must_in[BB] = std::move(n_must_in);
-            must_out[BB] = std::move(n_must_out);
-            changed = true;
+            if (n_may_out != may_out[BB] || n_must_out != must_out[BB]) {
+              may_in[BB] = std::move(n_may_in);
+              may_out[BB] = std::move(n_may_out);
+              must_in[BB] = std::move(n_must_in);
+              must_out[BB] = std::move(n_must_out);
+              changed = true;
+            }
           }
         }
-      }
 
-      // Check exit writeback soundness: at every reachable `ReturnInst`, `may_out == must_out`
-      // (zero speculative writebacks!). Also reject non-`ReturnInst` terminating exits (e.g. `unreachable`)
-      // when any bytes might have been written, or simply check all `ReturnInst`s.
-      std::vector<llvm::ReturnInst*> rets;
-      bool exits_ok = true;
-      for (llvm::BasicBlock* BB : reach_bbs) {
-        llvm::Instruction* term = BB->getTerminator();
-        if (auto* ri = llvm::dyn_cast<llvm::ReturnInst>(term)) {
-          if (may_out[BB] != must_out[BB]) {
-            exits_ok = false;
-            break;
-          }
-          rets.push_back(ri);
-        } else if (llvm::isa<llvm::UnreachableInst>(term) || llvm::isa<llvm::ResumeInst>(term)) {
-          // If a reachable path ends in `unreachable` after trapping or UB, skip promoting if any write may reach it.
-          if (may_out[BB].any()) {
-            exits_ok = false;
-            break;
+        // Check exit writeback soundness: at every reachable `ReturnInst`, `may_out == must_out`
+        // (zero speculative writebacks!).
+        std::vector<llvm::ReturnInst*> rets;
+        bool exits_ok = true;
+        for (llvm::BasicBlock* BB : reach_bbs) {
+          llvm::Instruction* term = BB->getTerminator();
+          if (auto* ri = llvm::dyn_cast<llvm::ReturnInst>(term)) {
+            if (may_out[BB] != must_out[BB]) {
+              exits_ok = false;
+              break;
+            }
+            rets.push_back(ri);
+          } else if (llvm::isa<llvm::UnreachableInst>(term) || llvm::isa<llvm::ResumeInst>(term)) {
+            if (may_out[BB].any()) {
+              exits_ok = false;
+              break;
+            }
           }
         }
-      }
-      if (!exits_ok) continue;
+        if (!exits_ok) break;
 
-      // Determine `init_bytes = any_read \ entry_killed_before_read` and verify ZERO speculative entry loads:
-      // every byte `b` in `init_bytes` must be unconditionally dereferenced on EVERY path from `entry`
-      // before any exit, backedge, or trapping instruction.
-      llvm::BitVector init_bytes = any_read;
-      init_bytes.reset(entry_killed_before_read);
+        // Determine `init_bytes = any_read \ entry_killed_before_read` and verify ZERO speculative entry loads:
+        // every byte `b` in `init_bytes` must be unconditionally dereferenced on EVERY path from `entry`
+        // before any exit, backedge, or trapping instruction. If a subset of bytes fails (e.g. a disjoint
+        // post-load slot), drop accesses touching those bytes and re-verify the shrunken sub-window.
+        llvm::BitVector init_bytes = any_read;
+        init_bytes.reset(entry_killed_before_read);
 
-      auto is_guaranteed_deref_from_entry = [&](size_t b) -> bool {
-        llvm::DenseMap<const llvm::BasicBlock*, uint8_t> color;  // 0=unvisited, 1=visiting, 2=safe
-        std::function<bool(const llvm::BasicBlock*)> dfs = [&](const llvm::BasicBlock* BB) -> bool {
-          if (bb_uncond_access[BB].test(b)) return true;
-          const uint8_t c = color[BB];
-          if (c == 2) return true;
-          if (c == 1) return false;  // Cycle without accessing `b`: might diverge without dereferencing `b`.
-          color[BB] = 1;
-          for (const llvm::Instruction& I : *BB) {
-            if (inst_may_trap_or_diverge(I, matched_set)) return false;
-          }
-          const llvm::Instruction* term = BB->getTerminator();
-          if (term->getNumSuccessors() == 0) return false;  // Reached exit without accessing `b`.
-          for (unsigned s = 0; s < term->getNumSuccessors(); ++s) {
-            if (!dfs(term->getSuccessor(s))) return false;
-          }
-          color[BB] = 2;
-          return true;
+        auto is_guaranteed_deref_from_entry = [&](size_t b) -> bool {
+          llvm::DenseMap<const llvm::BasicBlock*, uint8_t> color;  // 0=unvisited, 1=visiting, 2=safe
+          std::function<bool(const llvm::BasicBlock*)> dfs = [&](const llvm::BasicBlock* BB) -> bool {
+            if (bb_uncond_access[BB].test(b)) return true;
+            const uint8_t c = color[BB];
+            if (c == 2) return true;
+            if (c == 1) return false;
+            color[BB] = 1;
+            for (const llvm::Instruction& I : *BB) {
+              if (inst_may_trap_or_diverge(I, matched_set)) return false;
+            }
+            const llvm::Instruction* term = BB->getTerminator();
+            if (term->getNumSuccessors() == 0) return false;
+            for (unsigned s = 0; s < term->getNumSuccessors(); ++s) {
+              if (!dfs(term->getSuccessor(s))) return false;
+            }
+            color[BB] = 2;
+            return true;
+          };
+          return dfs(&F.getEntryBlock());
         };
-        return dfs(&F.getEntryBlock());
-      };
 
-      bool init_ok = true;
-      for (int b = init_bytes.find_first(); b >= 0; b = init_bytes.find_next(b)) {
-        if (!is_guaranteed_deref_from_entry(static_cast<size_t>(b))) {
-          init_ok = false;
-          break;
-        }
-      }
-      if (!init_ok) continue;
-
-      // All soundness checks passed! Materialize local alloca, entry init loads, rewrite accesses,
-      // and emit exact coalesced writebacks before every reachable `ReturnInst`.
-      llvm::LLVMContext& ctx = F.getContext();
-      llvm::Type* i8_ty = llvm::Type::getInt8Ty(ctx);
-      llvm::Type* iptr_ty = llvm::Type::getIntNTy(ctx, ptr_bits);
-
-      llvm::IRBuilder<> alloc_b(&F.getEntryBlock(), F.getEntryBlock().begin());
-      auto* win_alloca = alloc_b.CreateAlloca(llvm::ArrayType::get(i8_ty, win_size), nullptr, "karyo_symwin");
-      win_alloca->setAlignment(llvm::Align(16));
-
-      if (init_bytes.any()) {
-        llvm::BasicBlock::iterator init_pt = F.getEntryBlock().getFirstInsertionPt();
-        while (init_pt != F.getEntryBlock().end() && llvm::isa<llvm::AllocaInst>(&*init_pt)) {
-          ++init_pt;
-        }
-        if (auto* base_inst = llvm::dyn_cast<llvm::Instruction>(base);
-            base_inst && base_inst->getParent() == &F.getEntryBlock()) {
-          if (init_pt == F.getEntryBlock().end() || !base_inst->comesBefore(&*init_pt)) {
-            init_pt = std::next(base_inst->getIterator());
+        llvm::BitVector bad_init(W, false);
+        for (int b = init_bytes.find_first(); b >= 0; b = init_bytes.find_next(b)) {
+          if (!is_guaranteed_deref_from_entry(static_cast<size_t>(b))) {
+            bad_init.set(static_cast<size_t>(b));
           }
         }
-        llvm::IRBuilder<> init_b(&F.getEntryBlock(), init_pt);
-        emit_coalesced_window_copy(init_b, win_alloca, base, win_lo, init_bytes, /*to_alloca=*/true, ptr_bits);
-      }
-
-      for (const AccessInfo& acc : accesses) {
-        const uint64_t rel = static_cast<uint64_t>(acc.off) - static_cast<uint64_t>(win_lo);
-        llvm::IRBuilder<> B(acc.inst);
-        llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, win_alloca, llvm::ConstantInt::get(iptr_ty, rel));
-        const llvm::Align eff_align = llvm::commonAlignment(win_alloca->getAlign(), rel);
-        if (auto* li = llvm::dyn_cast<llvm::LoadInst>(acc.inst)) {
-          auto* nli = B.CreateAlignedLoad(li->getType(), gep, eff_align, /*isVolatile=*/false);
-          nli->copyMetadata(*li);
-          li->replaceAllUsesWith(nli);
-          li->eraseFromParent();
-        } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(acc.inst)) {
-          auto* nsi = B.CreateAlignedStore(si->getValueOperand(), gep, eff_align, /*isVolatile=*/false);
-          nsi->copyMetadata(*si);
-          si->eraseFromParent();
+        if (bad_init.any()) {
+          std::vector<AccessInfo> shrunken;
+          shrunken.reserve(accesses.size());
+          for (const AccessInfo& acc : accesses) {
+            const auto [lo, hi] = inst_range[acc.inst];
+            bool hits_bad = false;
+            for (size_t b = lo; b < hi; ++b) {
+              if (bad_init.test(b)) {
+                hits_bad = true;
+                break;
+              }
+            }
+            if (!hits_bad) shrunken.push_back(acc);
+          }
+          if (shrunken.size() == accesses.size()) break;
+          accesses = std::move(shrunken);
+          continue;
         }
-        ++total_promoted;
-      }
 
-      for (llvm::ReturnInst* ri : rets) {
-        const llvm::BitVector& wb_mask = must_out[ri->getParent()];
-        if (wb_mask.any()) {
-          llvm::IRBuilder<> wb_b(ri);
-          emit_coalesced_window_copy(wb_b, win_alloca, base, win_lo, wb_mask, /*to_alloca=*/false, ptr_bits);
+        // All soundness checks passed! Materialize local alloca, entry init loads, rewrite accesses,
+        // and emit exact coalesced writebacks before every reachable `ReturnInst`.
+        llvm::LLVMContext& ctx = F.getContext();
+        llvm::Type* i8_ty = llvm::Type::getInt8Ty(ctx);
+        llvm::Type* iptr_ty = llvm::Type::getIntNTy(ctx, ptr_bits);
+
+        llvm::IRBuilder<> alloc_b(&F.getEntryBlock(), F.getEntryBlock().begin());
+        auto* win_alloca = alloc_b.CreateAlloca(llvm::ArrayType::get(i8_ty, win_size), nullptr, "karyo_symwin");
+        win_alloca->setAlignment(llvm::Align(16));
+
+        if (init_bytes.any()) {
+          llvm::BasicBlock::iterator init_pt = F.getEntryBlock().getFirstInsertionPt();
+          while (init_pt != F.getEntryBlock().end() && llvm::isa<llvm::AllocaInst>(&*init_pt)) {
+            ++init_pt;
+          }
+          if (auto* base_inst = llvm::dyn_cast<llvm::Instruction>(base);
+              base_inst && base_inst->getParent() == &F.getEntryBlock()) {
+            if (init_pt == F.getEntryBlock().end() || !base_inst->comesBefore(&*init_pt)) {
+              init_pt = std::next(base_inst->getIterator());
+            }
+          }
+          llvm::IRBuilder<> init_b(&F.getEntryBlock(), init_pt);
+          emit_coalesced_window_copy(init_b, win_alloca, base, win_lo, init_bytes, /*to_alloca=*/true, ptr_bits);
         }
+
+        for (const AccessInfo& acc : accesses) {
+          const uint64_t rel = static_cast<uint64_t>(acc.off) - static_cast<uint64_t>(win_lo);
+          llvm::IRBuilder<> B(acc.inst);
+          llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, win_alloca, llvm::ConstantInt::get(iptr_ty, rel));
+          const llvm::Align eff_align = llvm::commonAlignment(win_alloca->getAlign(), rel);
+          if (auto* li = llvm::dyn_cast<llvm::LoadInst>(acc.inst)) {
+            auto* nli = B.CreateAlignedLoad(li->getType(), gep, eff_align, /*isVolatile=*/false);
+            nli->copyMetadata(*li);
+            li->replaceAllUsesWith(nli);
+            li->eraseFromParent();
+          } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(acc.inst)) {
+            auto* nsi = B.CreateAlignedStore(si->getValueOperand(), gep, eff_align, /*isVolatile=*/false);
+            nsi->copyMetadata(*si);
+            si->eraseFromParent();
+          }
+          ++total_promoted;
+        }
+
+        for (llvm::ReturnInst* ri : rets) {
+          const llvm::BitVector& wb_mask = must_out[ri->getParent()];
+          if (wb_mask.any()) {
+            llvm::IRBuilder<> wb_b(ri);
+            emit_coalesced_window_copy(wb_b, win_alloca, base, win_lo, wb_mask, /*to_alloca=*/false, ptr_bits);
+          }
+        }
+        promoted_this_base = true;
+        break;
       }
-      // Re-scanning another base in `F` could interact with the newly inserted init/writeback `as(1)` ops;
-      // break out of `F` cleanly after promoting a candidate base (pass can re-run if multiple bases exist).
-      break;
+      if (promoted_this_base) break;
     }
   }
 

@@ -3643,4 +3643,75 @@ TEST(ConcolicSoundnessTest, PieceAndSubConstHoistAndStackShiftZeroFold) {
     EXPECT_NE(ir.find("ret i64 30583"), std::string::npos) << ir;
     EXPECT_EQ(ir.find("llvm.fshr"), std::string::npos) << ir;
   }
+
+  // 3. Local-stack store bound slack (`stk_hi_bound = stk_guard_hi + kMaxStackBoundSpan`):
+  //    a bounded `[rsp + 0x70 + (cl & 0xff)]` store whose upper end extends past `stk_end`
+  //    MUST NOT fall back to full-stack invalidation (preserving `[rsp + 0x10] = 0x6655`).
+  {
+    std::vector<uint8_t> c;
+    auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+    emit({0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00});                    // sub rsp, 0x80
+    emit({0x48, 0xC7, 0x44, 0x24, 0x10, 0x55, 0x66, 0x00, 0x00});        // mov qword [rsp+0x10], 0x6655
+    emit({0x0F, 0xB6, 0xC1});                                            // movzx eax, cl
+    emit({0xC6, 0x44, 0x04, 0x70, 0x2A});                                // mov byte [rsp+rax+0x70], 0x2a
+    emit({0x48, 0x8B, 0x44, 0x24, 0x10});                                // mov rax, [rsp+0x10]
+    emit({0x48, 0xBB, 0x00, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00});  // movabs rbx, 0x140002000
+    emit({0x48, 0x89, 0x03});                                            // mov [rbx], rax
+    emit({0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00, 0xC3});              // add rsp, 0x80; ret
+
+    auto pe = build_vm_pe64(c, std::vector<uint8_t>(0x1000, 0));
+    auto img = karyo::PEImage::load_bytes(pe, "stack_slack_preserve.exe");
+    ASSERT_NE(img, nullptr);
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "stack_slack_preserve_fn";
+    opts.num_args = 1;
+    opts.fresh_stack = true;
+    opts.memory.symbolic_store_invalidates_stack = true;
+    opts.memory.arenas.push_back(karyo::MemoryArenaSpec{"out", 0x140002000ULL, 0x1000, false, true});
+    opts.post_opt.level = karyo::ConcolicOptLevel::None;
+    auto res = ex.explore(ov, opts);
+    ASSERT_NE(res.module, nullptr);
+    const std::string ir = res.module->to_ir_string();
+    // `[rsp+0x10]` forwards directly to `store i64 26197` into `%out` (no reload from `%karyo_cstack + 65424`).
+    EXPECT_NE(ir.find("store i64 26197, ptr %"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("load i64, ptr %18"), std::string::npos) << ir;
+  }
+
+  // 4. Masking-key cancellation across `WayPhi` (`(rsp + select(c, 0x20 - K, 0x30 - K)) + K`)
+  //    bounds the stack store so an isolated `vmctx` arena read stays forwarded.
+  {
+    std::vector<uint8_t> c;
+    auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+    emit({0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00});                    // sub rsp, 0x80
+    emit({0x48, 0xBB, 0x00, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00});  // movabs rbx, 0x140002000
+    emit({0x48, 0xC7, 0x43, 0x10, 0x33, 0x44, 0x00, 0x00});              // mov qword [rbx+0x10], 0x4433
+    emit({0x48, 0x85, 0xC9});                                            // test rcx, rcx
+    emit({0x74, 0x09});                                                  // jz +9
+    emit({0x48, 0xC7, 0xC0, 0x20, 0x00, 0x00, 0xE0});                    // mov rax, -0x1fffffe0 (0x20 - 0x20000000)
+    emit({0xEB, 0x07});                                                  // jmp +7
+    emit({0x48, 0xC7, 0xC0, 0x30, 0x00, 0x00, 0xE0});                    // mov rax, -0x1fffffd0 (0x30 - 0x20000000)
+    emit({0x48, 0x01, 0xE0});                                            // add rax, rsp
+    emit({0xC6, 0x80, 0x00, 0x00, 0x00, 0x20, 0x2A});                    // mov byte [rax+0x20000000], 0x2a
+    emit({0x48, 0x8B, 0x43, 0x10});                                      // mov rax, [rbx+0x10]
+    emit({0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00, 0xC3});              // add rsp, 0x80; ret
+
+    auto pe = build_vm_pe64(c, std::vector<uint8_t>(0x1000, 0));
+    auto img = karyo::PEImage::load_bytes(pe, "biased_wayphi_bound.exe");
+    ASSERT_NE(img, nullptr);
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "biased_wayphi_bound_fn";
+    opts.num_args = 1;
+    opts.fresh_stack = true;
+    opts.memory.arenas.push_back(karyo::MemoryArenaSpec{"vmctx", 0x140002000ULL, 0x1000, false, true});
+    opts.post_opt.level = karyo::ConcolicOptLevel::None;
+    auto res = ex.explore(ov, opts);
+    ASSERT_NE(res.module, nullptr);
+    EXPECT_NE(res.module->to_ir_string().find("ret i64 17459"), std::string::npos) << res.module->to_ir_string();
+  }
 }

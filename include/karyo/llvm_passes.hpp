@@ -68,11 +68,12 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
                               bool localize_arena_ints = false);
 
 /// Promotes a constant-offset `addrspace(1)` window rooted at an entry-dominating symbolic integer base
-/// into a local `addrspace(0)` alloca with exact non-speculative byte-level entry init and exit writeback.
+/// into a local `addrspace(0)` alloca with exact non-speculative byte-level entry init and exit writeback
+/// (excluding read-only slots and shrinking away disjoint non-hoistable init slots cleanly).
 /// When `assume_disjoint_bases` is true, distinct entry `Argument` bases are treated as non-aliasing for
-/// constant-offset accesses and (when the window base `Argument` never escapes in the function) for
+/// constant-offset accesses and (when the window base `Argument` never escapes to memory/calls) for
 /// dynamic offsets rooted linearly (`+1` multiplicity) at another single `Argument` whose residual offset
-/// cone contains only `ConstantInt` arithmetic and `other_arg`-rooted loads.
+/// cone contains only `ConstantInt` arithmetic, pure speculatable intrinsics, and window/`other_arg` loads.
 uint32_t promote_symbolic_stack_window(llvm::Module& mod, Arch arch, uint64_t max_window_bytes = 4096,
                                        uint32_t min_accesses = 2, bool assume_disjoint_bases = false);
 

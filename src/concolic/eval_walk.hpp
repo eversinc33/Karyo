@@ -1032,12 +1032,17 @@ class EvalWalk {
   void concretize_state_under_known(EvalState& st, WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
                                     const ValueFacts::Constraints& constraints);
   void prune_unreachable_nodes();
+  void set_merge_def(ValueId phi, ValueId def);
+  void erase_merge_def(ValueId phi);
   EvalWalkEnv& env_;
   ValueGraph graph_;
   ValueFacts facts_;
   std::unordered_map<ValueId, UnknownOrigin> unknown_origins_;
   std::unordered_set<ValueId> stack_derived_values_;
   std::unordered_map<ValueId, ValueId> merge_defs_;
+  std::vector<ValueId> expand_cache_;
+  std::vector<uint32_t> expand_cache_epoch_vec_;
+  uint32_t expand_cache_epoch_ = 1;
   std::unordered_map<ValueId, std::vector<bool>> merge_arm_is_stack_ptr_;
   std::unordered_map<ValueId, ValueId> merge_way_phi_;
   uint32_t entry_node_id_ = 0;

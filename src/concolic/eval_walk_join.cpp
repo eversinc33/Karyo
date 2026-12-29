@@ -17,10 +17,70 @@ bool EvalWalk::is_stack_derived_val(ValueId id, bool is_stk_flag) const {
   return is_stack_derived_value(graph_, stack_derived_values_, id);
 }
 
+void EvalWalk::set_merge_def(ValueId phi, ValueId def) {
+  auto [it, inserted] = merge_defs_.emplace(phi, def);
+  const bool changed = inserted || it->second != def;
+  it->second = def;
+  // Every entry cached at `expand_cache_epoch_` also stamps every `Unknown` reachable from it;
+  // if `phi` is not stamped at the current epoch, no cached result can depend on `phi`.
+  if (changed && phi < expand_cache_epoch_vec_.size() && expand_cache_epoch_vec_[phi] == expand_cache_epoch_) {
+    if (++expand_cache_epoch_ == 0) {
+      std::fill(expand_cache_epoch_vec_.begin(), expand_cache_epoch_vec_.end(), 0);
+      expand_cache_epoch_ = 1;
+    }
+  }
+}
+
+void EvalWalk::erase_merge_def(ValueId phi) {
+  if (merge_defs_.erase(phi) > 0 && phi < expand_cache_epoch_vec_.size() &&
+      expand_cache_epoch_vec_[phi] == expand_cache_epoch_) {
+    if (++expand_cache_epoch_ == 0) {
+      std::fill(expand_cache_epoch_vec_.begin(), expand_cache_epoch_vec_.end(), 0);
+      expand_cache_epoch_ = 1;
+    }
+  }
+}
+
 ValueId EvalWalk::expand_for_facts(ValueId id) {
   if (id == 0 || id >= graph_.size() || merge_defs_.empty()) return id;
-  std::unordered_map<ValueId, ValueId> memo;
+  const uint32_t ep = expand_cache_epoch_;
+  if (id < expand_cache_epoch_vec_.size() && expand_cache_epoch_vec_[id] == ep) {
+    return expand_cache_[id];
+  }
+
+  auto ensure_cache = [&](ValueId v) {
+    if (v >= expand_cache_.size()) {
+      const size_t nsz = std::max<size_t>(graph_.size(), static_cast<size_t>(v) + 1u);
+      expand_cache_.resize(nsz, 0);
+      expand_cache_epoch_vec_.resize(nsz, 0);
+    }
+  };
+  std::unordered_map<ValueId, ValueId> local_memo;
   std::unordered_set<ValueId> visiting;
+  auto lookup = [&](ValueId v, ValueId& out, bool& from_local) -> bool {
+    if (v < expand_cache_epoch_vec_.size() && expand_cache_epoch_vec_[v] == ep) {
+      out = expand_cache_[v];
+      from_local = false;
+      return true;
+    }
+    if (!local_memo.empty()) {
+      if (auto it = local_memo.find(v); it != local_memo.end()) {
+        out = it->second;
+        from_local = true;
+        return true;
+      }
+    }
+    return false;
+  };
+  auto store = [&](ValueId k, ValueId val, bool cyclic) {
+    if (cyclic) {
+      local_memo[k] = val;
+    } else {
+      ensure_cache(k);
+      expand_cache_[k] = val;
+      expand_cache_epoch_vec_[k] = ep;
+    }
+  };
 
   struct Frame {
     ValueId id = 0;
@@ -31,26 +91,28 @@ ValueId EvalWalk::expand_for_facts(ValueId id) {
 
   while (!stack.empty()) {
     const Frame f = stack.back();
-    if (memo.contains(f.id)) {
+    ValueId cached = 0;
+    bool from_local = false;
+    if (lookup(f.id, cached, from_local)) {
       stack.pop_back();
       continue;
     }
     const ValueGraph::Node n = graph_.node(f.id);
     if (n.kind == ValueGraph::Kind::Constant) {
-      memo.emplace(f.id, f.id);
+      store(f.id, f.id, /*cyclic=*/false);
       stack.pop_back();
       continue;
     }
     if (n.kind == ValueGraph::Kind::Unknown) {
       auto dit = merge_defs_.find(f.id);
       if (dit == merge_defs_.end()) {
-        memo.emplace(f.id, f.id);
+        store(f.id, f.id, /*cyclic=*/false);
         stack.pop_back();
         continue;
       }
       if (!f.expanded_children) {
         if (visiting.contains(f.id)) {
-          memo.emplace(f.id, f.id);
+          local_memo[f.id] = f.id;
           stack.pop_back();
           continue;
         }
@@ -60,50 +122,71 @@ ValueId EvalWalk::expand_for_facts(ValueId id) {
         continue;
       }
       visiting.erase(f.id);
-      const ValueId mapped = memo.at(dit->second);
-      memo.emplace(f.id, mapped);
+      ValueId mapped = dit->second;
+      bool dep_local = false;
+      lookup(dit->second, mapped, dep_local);
+      store(f.id, mapped, dep_local);
       stack.pop_back();
       continue;
     }
     // Kind::Op
     if (!f.expanded_children) {
       stack.back().expanded_children = true;
+      auto push_child = [&](ValueId c) {
+        if (c == 0) return;
+        ValueId tmp = 0;
+        bool loc = false;
+        if (!lookup(c, tmp, loc)) {
+          stack.push_back({c, false});
+        }
+      };
       if (n.opcode == ValueGraph::kSelect) {
-        const ValueId cond = static_cast<ValueId>(n.imm);
-        if (cond != 0 && !memo.contains(cond)) stack.push_back({cond, false});
-        if (n.a != 0 && !memo.contains(n.a)) stack.push_back({n.a, false});
-        if (n.b != 0 && !memo.contains(n.b)) stack.push_back({n.b, false});
+        push_child(static_cast<ValueId>(n.imm));
+        push_child(n.a);
+        push_child(n.b);
       } else {
-        if (n.a != 0 && !memo.contains(n.a)) stack.push_back({n.a, false});
-        if (n.b != 0 && !memo.contains(n.b)) stack.push_back({n.b, false});
+        push_child(n.a);
+        push_child(n.b);
       }
       continue;
     }
+    bool cyc = false;
+    auto resolve_child = [&](ValueId c) -> ValueId {
+      if (c == 0) return 0;
+      ValueId res = c;
+      bool loc = false;
+      lookup(c, res, loc);
+      if (loc) cyc = true;
+      return res;
+    };
     ValueId rebuilt = f.id;
     if (n.opcode == ValueGraph::kSelect) {
       const ValueId cond = static_cast<ValueId>(n.imm);
-      const ValueId nc = cond ? memo.at(cond) : 0;
-      const ValueId na = n.a ? memo.at(n.a) : 0;
-      const ValueId nb = n.b ? memo.at(n.b) : 0;
+      const ValueId nc = resolve_child(cond);
+      const ValueId na = resolve_child(n.a);
+      const ValueId nb = resolve_child(n.b);
       if (nc != cond || na != n.a || nb != n.b) {
         rebuilt = graph_.select(nc, na, nb);
       }
     } else if (n.opcode == ValueGraph::kImageLoad) {
-      const ValueId na = n.a ? memo.at(n.a) : 0;
+      const ValueId na = resolve_child(n.a);
       if (na != n.a) {
         rebuilt = graph_.image_load(na, static_cast<unsigned>(n.imm));
       }
     } else {
-      const ValueId na = n.a ? memo.at(n.a) : 0;
-      const ValueId nb = n.b ? memo.at(n.b) : 0;
+      const ValueId na = resolve_child(n.a);
+      const ValueId nb = resolve_child(n.b);
       if (na != n.a || nb != n.b) {
         rebuilt = graph_.op(n.opcode, na, nb, n.bits, n.imm);
       }
     }
-    memo.emplace(f.id, rebuilt);
+    store(f.id, rebuilt, cyc);
     stack.pop_back();
   }
-  return memo.at(id);
+  ValueId out = id;
+  bool dummy_loc = false;
+  lookup(id, out, dummy_loc);
+  return out;
 }
 
 std::optional<uint64_t> EvalWalk::resolve_const_under(ValueId id, const std::map<ValueId, uint64_t>& known,
@@ -285,7 +368,7 @@ void EvalWalk::mark_node_as_loop_header(WalkNode& node) {
   if (node.is_loop_header) return;
   node.is_loop_header = true;
   for (const auto& m : node.merges) {
-    merge_defs_.erase(m.phi_value);
+    erase_merge_def(m.phi_value);
     merge_way_phi_.erase(m.phi_value);
     merge_arm_is_stack_ptr_.erase(m.phi_value);
   }
@@ -512,7 +595,7 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
   // (including diamond merges newly promoted to loop headers on a back-edge).
   std::map<std::tuple<bool, uint64_t, uint32_t>, std::pair<ValueId, uint64_t>> prev_carried_phis;
   for (const auto& m : node.merges) {
-    merge_defs_.erase(m.phi_value);
+    erase_merge_def(m.phi_value);
     merge_way_phi_.erase(m.phi_value);
     merge_arm_is_stack_ptr_.erase(m.phi_value);
     if (k <= 1) {
@@ -1038,7 +1121,7 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
         const ValueId eq = graph_.op(static_cast<uint32_t>(ghidra::CPUI_INT_EQUAL), wp, graph_.constant(i, 8), 8);
         sel = graph_.select(eq, mat_vals[i], sel);
       }
-      merge_defs_[phi_val] = sel;
+      set_merge_def(phi_val, sel);
       merge_way_phi_[phi_val] = wp;
       merge_arm_is_stack_ptr_[phi_val] = std::move(arm_stk);
     }

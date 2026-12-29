@@ -1965,7 +1965,7 @@ void EvalWalk::prune_unreachable_nodes() {
         site_id_to_node_.erase(n.call->tail_site_id);
       }
       for (const auto& m : n.merges) {
-        merge_defs_.erase(m.phi_value);
+        erase_merge_def(m.phi_value);
         merge_way_phi_.erase(m.phi_value);
         merge_arm_is_stack_ptr_.erase(m.phi_value);
       }

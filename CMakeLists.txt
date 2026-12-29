@@ -237,6 +237,7 @@ add_library(karyo_concolic STATIC
   src/concolic/value_facts_const.cpp
   src/concolic/eval_walk_env.cpp
   src/concolic/block_eval.cpp
+  src/concolic/block_eval_bounds.cpp
   src/concolic/block_eval_mem.cpp
   src/concolic/eval_walk.cpp
   src/concolic/eval_walk_join.cpp

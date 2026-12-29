@@ -1700,6 +1700,86 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
       }
     }
 
+    // Fold unsigned comparisons (`ult`/`ule`/`ugt`/`uge`) between two strictly in-bounds
+    // `(ptrtoint %static_alloca) + C` (`0 <= C < alloc_sz`) values: a contiguous live stack
+    // allocation `[base, base + alloc_sz)` cannot unsigned-wrap for offsets `< alloc_sz`.
+    if (dl.getPointerSizeInBits(ir::kLocalAS) == ptr_bits) {
+      llvm::DenseMap<const llvm::Value*, std::pair<const llvm::AllocaInst*, uint64_t>> pti_alloca_sz;
+      for (llvm::Instruction& I : fn->getEntryBlock()) {
+        auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I);
+        if (!ai || !ai->isStaticAlloca() || ai->getAddressSpace() != ir::kLocalAS) continue;
+        const uint64_t alloc_sz = get_alloca_byte_size(ai, dl);
+        if (alloc_sz == 0 || (ptr_bits < 64 && alloc_sz >= (uint64_t{1} << ptr_bits))) continue;
+        for (llvm::User* U : ai->users()) {
+          if (auto* pti = llvm::dyn_cast<llvm::PtrToIntInst>(U); pti && pti->getType() == iptr_ty) {
+            pti_alloca_sz[pti] = {ai, alloc_sz};
+          }
+        }
+      }
+      if (!pti_alloca_sz.empty()) {
+        auto extract_inbounds_off = [&](const llvm::Value* v, const llvm::AllocaInst*& out_ai,
+                                        uint64_t& out_off) -> bool {
+          if (auto it = pti_alloca_sz.find(v); it != pti_alloca_sz.end()) {
+            out_ai = it->second.first;
+            out_off = 0;
+            return true;
+          }
+          if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v); bo && bo->getOpcode() == llvm::Instruction::Add) {
+            const llvm::Value* lhs = bo->getOperand(0);
+            const llvm::Value* rhs = bo->getOperand(1);
+            auto try_pair = [&](const llvm::Value* p, const llvm::Value* c) -> bool {
+              auto it = pti_alloca_sz.find(p);
+              auto* ci = llvm::dyn_cast<llvm::ConstantInt>(c);
+              if (it == pti_alloca_sz.end() || !ci || ci->getBitWidth() != ptr_bits) return false;
+              const uint64_t off = ci->getZExtValue();
+              if (off >= it->second.second) return false;
+              out_ai = it->second.first;
+              out_off = off;
+              return true;
+            };
+            return try_pair(lhs, rhs) || try_pair(rhs, lhs);
+          }
+          return false;
+        };
+        llvm::SmallVector<llvm::ICmpInst*, 8> dead_icmps;
+        for (llvm::BasicBlock& BB : *fn) {
+          for (llvm::Instruction& I : BB) {
+            auto* ic = llvm::dyn_cast<llvm::ICmpInst>(&I);
+            if (!ic || !ic->isUnsigned()) continue;
+            const llvm::AllocaInst* ai0 = nullptr;
+            const llvm::AllocaInst* ai1 = nullptr;
+            uint64_t off0 = 0, off1 = 0;
+            if (!extract_inbounds_off(ic->getOperand(0), ai0, off0) ||
+                !extract_inbounds_off(ic->getOperand(1), ai1, off1) || ai0 != ai1) {
+              continue;
+            }
+            bool res = false;
+            switch (ic->getPredicate()) {
+              case llvm::ICmpInst::ICMP_ULT:
+                res = off0 < off1;
+                break;
+              case llvm::ICmpInst::ICMP_ULE:
+                res = off0 <= off1;
+                break;
+              case llvm::ICmpInst::ICMP_UGT:
+                res = off0 > off1;
+                break;
+              case llvm::ICmpInst::ICMP_UGE:
+                res = off0 >= off1;
+                break;
+              default:
+                continue;
+            }
+            ic->replaceAllUsesWith(llvm::ConstantInt::getBool(fn->getContext(), res));
+            dead_icmps.push_back(ic);
+            ++changes;
+          }
+        }
+        for (llvm::ICmpInst* ic : dead_icmps)
+          ic->eraseFromParent();
+      }
+    }
+
     // Lower private `atomicrmw` ops on any provably unescaped static `addrspace(0)` entry alloca
     // (including metadata-free or `promote_stack`-created allocas without `ptrtoint` provenance).
     for (llvm::Instruction& I : fn->getEntryBlock()) {

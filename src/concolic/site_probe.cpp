@@ -48,107 +48,6 @@ struct EvalArmVal {
   bool is_stack_ptr = false;
 };
 
-const llvm::Value* strip_not_i1(const llvm::Value* v, bool& out_inv) {
-  out_inv = false;
-  while (v) {
-    if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v); bo && bo->getOpcode() == llvm::Instruction::Xor) {
-      const llvm::Value* op0 = bo->getOperand(0);
-      const llvm::Value* op1 = bo->getOperand(1);
-      if (const auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(op1); c1 && c1->isOne()) {
-        out_inv = !out_inv;
-        v = op0;
-        continue;
-      }
-      if (const auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(op0); c0 && c0->isOne()) {
-        out_inv = !out_inv;
-        v = op1;
-        continue;
-      }
-    }
-    if (const auto* ic = llvm::dyn_cast<llvm::ICmpInst>(v)) {
-      const auto pred = ic->getPredicate();
-      if (pred == llvm::ICmpInst::ICMP_EQ || pred == llvm::ICmpInst::ICMP_NE) {
-        const llvm::Value* op0 = ic->getOperand(0);
-        const llvm::Value* op1 = ic->getOperand(1);
-        const llvm::Value* inner = nullptr;
-        const llvm::ConstantInt* ci = nullptr;
-        if (const auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(op1); c1 && c1->getBitWidth() == 1) {
-          inner = op0;
-          ci = c1;
-        } else if (const auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(op0); c0 && c0->getBitWidth() == 1) {
-          inner = op1;
-          ci = c0;
-        }
-        if (inner && ci) {
-          const bool is_eq = (pred == llvm::ICmpInst::ICMP_EQ);
-          const bool is_true = ci->isOne();
-          if (is_eq != is_true) {
-            out_inv = !out_inv;
-          }
-          v = inner;
-          continue;
-        }
-      }
-    }
-    break;
-  }
-  return v;
-}
-
-bool cond_cone_has_undef_or_poison(const llvm::Value* root) {
-  if (!root) return true;
-  constexpr size_t kMaxNodes = 512;
-  llvm::SmallVector<const llvm::Value*, 32> wl;
-  llvm::DenseSet<const llvm::Value*> visited;
-  wl.push_back(root);
-  visited.insert(root);
-
-  while (!wl.empty()) {
-    const llvm::Value* v = wl.pop_back_val();
-    if (!v || llvm::isa<llvm::UndefValue>(v)) return true;
-    if (llvm::isa<llvm::FreezeInst>(v)) continue;
-
-    auto push_op = [&](const llvm::Value* op) -> bool {
-      if (!op || llvm::isa<llvm::UndefValue>(op)) return false;
-      if (visited.insert(op).second) {
-        if (visited.size() > kMaxNodes) return false;
-        wl.push_back(op);
-      }
-      return true;
-    };
-
-    if (const auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
-      for (const llvm::Value* op : ce->operands()) {
-        if (!push_op(op)) return true;
-      }
-      continue;
-    }
-    if (const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(v)) {
-      if (!ii->mayReadOrWriteMemory()) {
-        for (const llvm::Value* arg : ii->args()) {
-          if (!push_op(arg)) return true;
-        }
-      }
-      continue;
-    }
-    if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(v)) {
-      if (llvm::isa<llvm::BinaryOperator>(inst) || llvm::isa<llvm::UnaryOperator>(inst) ||
-          llvm::isa<llvm::CastInst>(inst) || llvm::isa<llvm::ICmpInst>(inst) || llvm::isa<llvm::SelectInst>(inst) ||
-          llvm::isa<llvm::ExtractValueInst>(inst) || llvm::isa<llvm::InsertValueInst>(inst) ||
-          llvm::isa<llvm::GetElementPtrInst>(inst)) {
-        for (const llvm::Value* op : inst->operands()) {
-          if (!push_op(op)) return true;
-        }
-      } else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
-        for (const llvm::Value* iv : phi->incoming_values()) {
-          if (!push_op(iv)) return true;
-        }
-      }
-    }
-  }
-  return false;
-}
-
 struct BoolAtom {
   enum class Kind : uint8_t { I1, Bit0, SignBit };
   Kind kind = Kind::I1;
@@ -1711,19 +1610,46 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
         base_key_vals.push_back(ke ? base_view.eval(*ke) : std::nullopt);
       }
     }
+    std::vector<std::pair<uint32_t, VA>> snap_range_keys;
+    if (!nk.hash_regs_in_ranges.empty()) {
+      for (const auto& cr : env.layout().compact_regs()) {
+        if (cr.size != pb || cr.compact_off == sp_off) continue;
+        if (auto kv = snap_state->read_known_reg(cr.compact_off, pb)) {
+          const VA mv = *kv & ptr_mask;
+          if (in_va_ranges(mv, nk.hash_regs_in_ranges)) snap_range_keys.emplace_back(cr.compact_off, mv);
+        }
+      }
+    }
     const auto& nodes = walk.nodes();
     for (uint32_t anc_id : ancestors) {
       if (anc_id >= nodes.size() || nodes[anc_id].dead) continue;
       const WalkNode& anc = nodes[anc_id];
       if (anc.addr != target_va) continue;
-      if (anc.key.base.vpc != 0 && target_vpc != 0 && anc.key.base.vpc != target_vpc) {
+      const bool anc_unwidened = (!anc.is_loop_header && anc.revisit_count == 0);
+      if (target_vpc != 0 && anc.key.base.vpc != target_vpc && (anc.key.base.vpc != 0 || anc_unwidened)) {
         continue;
       }
       bool conflict = false;
       for (const auto& [rcoff, rval] : anc.key.base.reg_range_vals) {
-        if (auto kv = snap_state->read_known_reg(rcoff, pb); kv && *kv != rval) {
+        if (auto kv = snap_state->read_known_reg(rcoff, pb); kv && (*kv & ptr_mask) != rval) {
           conflict = true;
           break;
+        }
+      }
+      if (!conflict) {
+        for (const auto& [rcoff, mv] : snap_range_keys) {
+          const bool in_anc_key = std::any_of(anc.key.base.reg_range_vals.begin(), anc.key.base.reg_range_vals.end(),
+                                              [&](const auto& p) { return p.first == rcoff && p.second == mv; });
+          if (!in_anc_key) {
+            if (anc_unwidened) {
+              conflict = true;
+              break;
+            }
+            if (auto av = anc.entry_state.read_known_reg(rcoff, pb); av && (*av & ptr_mask) != mv) {
+              conflict = true;
+              break;
+            }
+          }
         }
       }
       if (!conflict && !base_key_vals.empty()) {
@@ -1731,6 +1657,18 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
           if (kidx < base_key_vals.size() && base_key_vals[kidx].has_value() && *base_key_vals[kidx] != kval) {
             conflict = true;
             break;
+          }
+        }
+        if (!conflict && anc_unwidened) {
+          for (uint32_t kidx = 0; kidx < base_key_vals.size(); ++kidx) {
+            if (!base_key_vals[kidx].has_value()) continue;
+            const bool in_anc_key =
+                std::any_of(anc.key.base.key_expr_vals.begin(), anc.key.base.key_expr_vals.end(),
+                            [&](const auto& p) { return p.first == kidx && p.second == *base_key_vals[kidx]; });
+            if (!in_anc_key) {
+              conflict = true;
+              break;
+            }
           }
         }
       }
@@ -1804,27 +1742,40 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
     return is_distinct_node_key_reg(compat_ancs, coff, val);
   };
 
-  // Returns true iff `anc_id` carries a concrete `ConcolicNodeKey` slot for `coff` that strictly
-  // contradicts `masked_val` (failing closed whenever `anc_id` has a widened/absent key slot).
+  // Returns true iff `anc_id` cannot match a successor carrying `(coff, masked_val)` as a concrete
+  // `ConcolicNodeKey` slot: either `anc_id` holds a strictly contradicting concrete key value, or
+  // `anc_id` is a non-widened (`!is_loop_header && revisit_count == 0`) ancestor whose immutable
+  // `WalkNodeKey` lacks `(coff, masked_val)` (while keeping widened loop headers fail-closed).
   auto anc_has_conflicting_concrete_key = [&](uint32_t anc_id, uint32_t coff, VA masked_val) -> bool {
     const WalkNode& anc = walk.nodes()[anc_id];
     const auto& nk = env.opts().node_key;
-    if (vpc_reg_coff.has_value() && coff == *vpc_reg_coff && masked_val != 0 && anc.key.base.vpc != 0 &&
-        anc.key.base.vpc != masked_val) {
+    const bool anc_unwidened = (!anc.is_loop_header && anc.revisit_count == 0);
+    if (vpc_reg_coff.has_value() && coff == *vpc_reg_coff && masked_val != 0 && anc.key.base.vpc != masked_val &&
+        (anc.key.base.vpc != 0 || anc_unwidened)) {
       return true;
     }
     if (auto kit = key_expr_reg_indices.find(coff); kit != key_expr_reg_indices.end()) {
       const auto& akv = anc.key.base.key_expr_vals;
       for (uint32_t kidx : kit->second) {
+        bool found_same = false;
         for (const auto& [ak, av] : akv) {
-          if (ak == kidx && av != masked_val) return true;
+          if (ak == kidx) {
+            if (av != masked_val) return true;
+            found_same = true;
+          }
         }
+        if (anc_unwidened && !found_same) return true;
       }
     }
     if (!nk.hash_regs_in_ranges.empty() && coff != sp_off && in_va_ranges(masked_val, nk.hash_regs_in_ranges)) {
+      bool found_same = false;
       for (const auto& [rcoff, rval] : anc.key.base.reg_range_vals) {
-        if (rcoff == coff && rval != masked_val) return true;
+        if (rcoff == coff) {
+          if (rval != masked_val) return true;
+          found_same = true;
+        }
       }
+      if (anc_unwidened && !found_same) return true;
       if (auto known_v = anc.entry_state.read_known_reg(coff, pb); known_v && (*known_v & ptr_mask) != masked_val) {
         return true;
       }
