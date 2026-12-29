@@ -120,6 +120,13 @@ BlockEvaluator::EvalVal BlockEvaluator::eval_pure_op(uint32_t opcode, const Eval
         b_const_id = ctx_.graph.constant(*sva, pbits);
       }
     }
+    if (ca.has_value() && a_stk && b.id != 0 && !cb.has_value() && !b_stk &&
+        (opc == ghidra::CPUI_INT_LEFT || opc == ghidra::CPUI_INT_RIGHT || opc == ghidra::CPUI_INT_SRIGHT)) {
+      if (auto sc = resolve_const(b.id, /*allow_smt=*/true)) {
+        cb = *sc;
+        b_const_id = ctx_.graph.constant(*sc, ctx_.graph.bits(b.id));
+      }
+    }
   }
   const uint64_t ca_v = ca.value_or(0);
   const uint64_t cb_v = cb.value_or(0);
@@ -254,6 +261,19 @@ BlockEvaluator::EvalVal BlockEvaluator::eval_pure_op(uint32_t opcode, const Eval
           break;
 
         case ghidra::CPUI_INT_LEFT:
+        case ghidra::CPUI_INT_RIGHT:
+          if (out_bits == pbits && a_stk && !b_stk) {
+            if (cb_v == 0) {
+              allow_const_fold = true;
+              folded_is_stk = true;
+            } else if (cb_v >= out_bits) {
+              allow_const_fold = true;
+              folded_is_stk = false;
+            }
+          }
+          break;
+
+        case ghidra::CPUI_INT_SRIGHT:
           if (out_bits == pbits && a_stk && !b_stk && cb_v == 0) {
             allow_const_fold = true;
             folded_is_stk = true;

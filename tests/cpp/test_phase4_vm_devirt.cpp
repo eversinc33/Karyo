@@ -2166,16 +2166,16 @@ TEST(Phase4VMDevirtTest, CycleProbeGuardRejectsIter0KeyConflictAndProbeOptOut) {
   karyo::Disassembler dis64(karyo::Arch::X86_64);
   karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
 
-  // Part 1: End-to-end adversarial cycle-probe guard regression:
+  // Part 1: Two-pass `NodeKey` ancestor-filtering regression:
   // Ancestor `anc` at `0x140001080` has `vpc = rsi = 0x140002000`, `key_exprs[0] = r10 = 0`,
   // and `anc.entry_state[rbx] = 0`. On iteration 0, `0x140001080` sets `rbx = 777` and updates
-  // `rsi` (`vpc`) and `r10` (`key_exprs[0]`), then passes through an opaque predicate `(rcx*rcx) & 2`
-  // whose dead arm perturbs `rsi`, `r10`, and `rbx` so all three are UNKNOWN in `site.state_snapshot`
-  // at `jmp rdx`. After `smt_opaque_pred` folds away the dead arm, `resume_module` carries iteration-0
-  // constants `(rsi = 0x140002008, r10 = 1, rbx = 777)`. When resuming `site_targets = {0x140001080}`,
-  // pre-recovery `site.state_snapshot` cannot disqualify `anc`, so the tightened cycle guard MUST keep
-  // `anc` in `compat` and reject `rbx = 777` (keeping both `ret i64 777` and `ret i64 999` alive in
-  // `post_opt.level = None`, rather than poisoning `site.state_snapshot` with `rbx = 777`!).
+  // `rsi` (`vpc`) or `r10` (`key_exprs[0]`), then passes through a post-walk opaque predicate
+  // whose dead arm perturbs `rsi`/`r10`/`rbx` so all three are UNKNOWN in `site.state_snapshot`
+  // at `jmp rdx`. After `smt_opaque_pred` folds away the dead arm, `resume_module` carries concrete
+  // key constants (`rsi = 0x140002008` or `r10 = 1`) and `rbx = 777`. When resuming `0x140001080`,
+  // Pass 1 recovers the full-width `NodeKey` register, sees it strictly contradicts `anc`'s concrete
+  // key slot, prunes `anc` from `compat`, and Pass 2 cleanly recovers payload `rbx = 777` (collapsing
+  // the dead `ret i64 999` arm).
   for (bool use_vpc_conflict : {true, false}) {
     std::vector<uint8_t> text(0x180, 0xCC);
     {
@@ -2281,10 +2281,12 @@ TEST(Phase4VMDevirtTest, CycleProbeGuardRejectsIter0KeyConflictAndProbeOptOut) {
     auto r2 = ex.resume(ov, r1.session, ro);
     ASSERT_NE(r2.module, nullptr);
     const std::string ir2 = r2.module->to_ir_string();
-    // If tentatively-probed `rsi` or `r10` had vacated `compat`, `rbx = 777` would have been stamped
-    // onto `site.state_snapshot`, eliminating the `ret i64 999` arm in raw lifted IR!
+    // Because `rsi` / `r10` is a full-width `NodeKey` register actually recovered to a value
+    // strictly contradicting `anc`'s concrete key slot, `r2` routes to a non-cycle successor
+    // and cleanly recovers payload register `rbx = 777` (collapsing the dead `ret 999` arm).
+    EXPECT_TRUE(r2.jump_indirect_sites.empty());
     EXPECT_NE(ir2.find("ret i64 777"), std::string::npos) << ir2;
-    EXPECT_NE(ir2.find("ret i64 999"), std::string::npos) << ir2;
+    EXPECT_EQ(ir2.find("ret i64 999"), std::string::npos) << ir2;
   }
 
   // Part 2: `probe_resume_ir_state = false` skips IR state recovery while still harvesting folded
@@ -2878,14 +2880,90 @@ TEST(Phase4VMDevirtTest, CompatAncestorAllowsNodeKeyRegRecoveryAndBlocksOutOfRan
     return ex.resume(ov, r1.session, ro);
   };
 
-  // Positive: `rsi = 0x140002008` is inside `hash_regs_in_ranges` -> recovered to route to a
-  // distinct `NodeKey` (0 open sites left), while non-key `rbx = 777` remains blocked by `compat`.
+  // Positive: `rsi = 0x140002008` is inside `hash_regs_in_ranges` and contradicts `anc`'s concrete
+  // key `0x140002000` -> recovered to route to a strictly distinct `NodeKey`, pruning `anc` from
+  // `compat` so payload register `rbx = 777` is also recovered cleanly.
   auto r_in = run_case(0x140002008ULL);
   ASSERT_NE(r_in.module, nullptr);
   EXPECT_EQ(r_in.jump_indirect_sites.size(), 0u);
   const std::string ir_in = r_in.module->to_ir_string();
   EXPECT_NE(ir_in.find("ret i64 777"), std::string::npos) << ir_in;
-  EXPECT_NE(ir_in.find("ret i64 999"), std::string::npos) << ir_in;
+  EXPECT_EQ(ir_in.find("ret i64 999"), std::string::npos) << ir_in;
+
+  // Adversarial negative: when `rsi` stays equal to `anc`'s key (`0x140002000`, genuine same-key
+  // cycle back-edge), `anc` MUST remain in `compat` and block non-invariant payload `rbx = 777`.
+  {
+    std::vector<uint8_t> text(0x180, 0xCC);
+    {
+      std::vector<uint8_t> entry;
+      auto emit = [&](std::initializer_list<uint8_t> b) { entry.insert(entry.end(), b); };
+      auto emit_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i)
+          entry.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+      };
+      emit({0x31, 0xDB});  // xor ebx, ebx
+      emit({0x48, 0xBE});  // movabs rsi, 0x140002000
+      emit_u64(0x140002000ULL);
+      emit({0xE9, 0, 0, 0, 0});  // jmp 0x140001080
+      const int32_t rel = static_cast<int32_t>(0x80) - static_cast<int32_t>(entry.size());
+      std::memcpy(entry.data() + entry.size() - 4, &rel, 4);
+      std::copy(entry.begin(), entry.end(), text.begin());
+    }
+    {
+      std::vector<uint8_t> h;
+      auto emit = [&](std::initializer_list<uint8_t> b) { h.insert(h.end(), b); };
+      emit({0x48, 0x85, 0xDB});  // test rbx, rbx
+      emit({0x74, 0x00});        // jz iter0
+      const size_t jz_iter0 = h.size() - 1;
+      emit({0x48, 0x81, 0xFB, 0x09, 0x03, 0x00, 0x00});  // cmp rbx, 777
+      emit({0x74, 0x06});                                // je ret_777
+      emit({0xB8, 0xE7, 0x03, 0x00, 0x00, 0xC3});        // mov eax, 999; ret
+      emit({0xB8, 0x09, 0x03, 0x00, 0x00, 0xC3});        // mov eax, 777; ret
+      const size_t off_iter0 = h.size();
+      h[jz_iter0] = static_cast<uint8_t>(off_iter0 - (jz_iter0 + 1));
+      emit({0x45, 0x31, 0xC0});  // xor r8d, r8d
+      emit_postwalk_opaque_zf1(h);
+      emit({0x74, 0x00});  // jz join_bb
+      const size_t jz_join = h.size() - 1;
+      emit({0x41, 0xB8, 0x10, 0x00, 0x00, 0x00});  // mov r8d, 16
+      emit({0xEB, 0x00});                          // jmp join_bb
+      const size_t off_join = h.size();
+      h[jz_join] = static_cast<uint8_t>(off_join - (jz_join + 1));
+      emit({0xBB, 0x09, 0x03, 0x00, 0x00});  // mov ebx, 777
+      emit({0x4C, 0x01, 0xC3});              // add rbx, r8
+      emit({0xFF, 0xE2});                    // jmp rdx (rsi stays 0x140002000!)
+      std::copy(h.begin(), h.end(), text.begin() + 0x80);
+    }
+    auto pe = build_vm_pe64(text, {0});
+    auto img = karyo::PEImage::load_bytes(pe, "same_key_cycle_blocks.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "same_key_cycle_fn";
+    opts.num_args = 2;
+    opts.budgets.max_node_splits = 0;
+    opts.node_key.hash_regs_in_ranges = {{0x140002000ULL, 0x140003000ULL}};
+    opts.indirect.max_rounds = 0;
+    opts.indirect.recover_regs = true;
+    opts.indirect.recover_rsp_on_resume = true;
+    opts.post_opt.level = karyo::ConcolicOptLevel::None;
+    opts.post_opt.keep_site_bundles = true;
+    auto r1 = ex.explore(ov, opts);
+    ASSERT_NE(r1.module, nullptr);
+    ASSERT_EQ(r1.jump_indirect_sites.size(), 1u);
+    EXPECT_GT(karyo::passes::fold_opaque_predicates(r1.module->module(), karyo::Arch::X86_64, &ov), 0u);
+    r1.module->run_passes("function(simplifycfg,instcombine<max-iterations=4>,adce)");
+    karyo::ConcolicResumeOptions ro;
+    ro.resume_module = std::move(r1.module);
+    ro.updated_options = opts;
+    ro.site_targets[r1.jump_indirect_sites[0].site_id] = {0x140001080ULL};
+    auto r2 = ex.resume(ov, r1.session, ro);
+    ASSERT_NE(r2.module, nullptr);
+    const std::string ir_same = r2.module->to_ir_string();
+    EXPECT_NE(ir_same.find("ret i64 777"), std::string::npos) << ir_same;
+    EXPECT_NE(ir_same.find("ret i64 999"), std::string::npos) << ir_same;
+  }
 
   // Adversarial negative: `rsi = 0x140009008` is OUTSIDE `hash_regs_in_ranges` -> NOT a key
   // register value, so `compat` blocks its recovery and the `jmp rdx` arm stays open.
@@ -3484,5 +3562,85 @@ TEST(ConcolicSoundnessTest, CBranchFoldsOpaqueMbaAndCarryPredicatesInWalk) {
     };
     const std::string ir = run_setcc(code, "setcc_symbolic_still_forks");
     EXPECT_NE(ir.find("br i1"), std::string::npos) << ir;
+  }
+}
+
+TEST(ConcolicSoundnessTest, PieceAndSubConstHoistAndStackShiftZeroFold) {
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
+
+  auto emit_u64 = [](std::vector<uint8_t>& c, uint64_t v) {
+    for (int i = 0; i < 8; ++i)
+      c.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+  };
+
+  // 1. Subregister `CPUI_PIECE(0, i8)` (`xor eax, eax; mov al, cl; sub eax, 1; movsxd rax, eax`)
+  //    bounds stack store offset and preserves disjoint `vmctx` arena.
+  {
+    std::vector<uint8_t> c;
+    auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+    emit({0x48, 0x81, 0xEC, 0x00, 0x02, 0x00, 0x00});  // sub rsp, 0x200
+    emit({0x48, 0xBB});                                // movabs rbx, 0x140002000
+    emit_u64(c, 0x140002000ULL);
+    emit({0x48, 0xC7, 0x43, 0x10, 0x44, 0x44, 0x00, 0x00});  // mov qword [rbx+0x10], 0x4444
+    emit({0x31, 0xC0});                                      // xor eax, eax
+    emit({0x88, 0xC8});                                      // mov al, cl (CPUI_PIECE(0, cl))
+    emit({0x83, 0xE8, 0x01});                                // sub eax, 1
+    emit({0x48, 0x63, 0xC0});                                // movsxd rax, eax
+    emit({0xC6, 0x44, 0x04, 0x10, 0x2A});                    // mov byte [rsp+rax+0x10], 0x2a
+    emit({0x48, 0x8B, 0x43, 0x10});                          // mov rax, [rbx+0x10]
+    emit({0x48, 0x81, 0xC4, 0x00, 0x02, 0x00, 0x00, 0xC3});  // add rsp, 0x200; ret
+
+    auto pe = build_vm_pe64(c, std::vector<uint8_t>(0x1000, 0));
+    auto img = karyo::PEImage::load_bytes(pe, "piece_stack_bound.exe");
+    ASSERT_NE(img, nullptr);
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "piece_stack_bound_fn";
+    opts.num_args = 1;
+    opts.fresh_stack = true;
+    opts.memory.arenas.push_back(karyo::MemoryArenaSpec{"vmctx", 0x140002000ULL, 0x1000, false, true});
+    opts.post_opt.level = karyo::ConcolicOptLevel::None;
+    auto res = ex.explore(ov, opts);
+    ASSERT_NE(res.module, nullptr);
+    EXPECT_NE(res.module->to_ir_string().find("ret i64 17476"), std::string::npos) << res.module->to_ir_string();
+  }
+
+  // 2. `c1 - (x + c2)` cancellation + `ror r13, cl` with `cl == 0` on a concrete local stack
+  //    pointer keeps `r13` concrete so `[r13 + 0x10]` forwards directly in-walk.
+  {
+    std::vector<uint8_t> c;
+    auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+    emit({0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00});              // sub rsp, 0x80
+    emit({0x48, 0xC7, 0x44, 0x24, 0x10, 0x77, 0x77, 0x00, 0x00});  // mov qword [rsp+0x10], 0x7777
+    emit({0x49, 0x89, 0xE5});                                      // mov r13, rsp
+    // Compute rdx = 0x10000 - (rcx + 0xFF00), then rcx = (rcx + rdx) - 0x100 == 0 via c1-(x+c2).
+    emit({0x48, 0x8D, 0x81, 0x00, 0xFF, 0x00, 0x00});        // lea rax, [rcx + 0xFF00]
+    emit({0xBA, 0x00, 0x00, 0x01, 0x00});                    // mov edx, 0x10000
+    emit({0x48, 0x29, 0xC2});                                // sub rdx, rax
+    emit({0x48, 0x01, 0xD1});                                // add rcx, rdx (cancels to 0x100!)
+    emit({0x48, 0x81, 0xE9, 0x00, 0x01, 0x00, 0x00});        // sub rcx, 0x100 (== 0)
+    emit({0x49, 0xD3, 0xCD});                                // ror r13, cl
+    emit({0x49, 0x8B, 0x45, 0x10});                          // mov rax, [r13 + 0x10]
+    emit({0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00, 0xC3});  // add rsp, 0x80; ret
+
+    auto pe = build_vm_pe64(c, {0});
+    auto img = karyo::PEImage::load_bytes(pe, "ror_stk_zero.exe");
+    ASSERT_NE(img, nullptr);
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "ror_stk_zero_fn";
+    opts.num_args = 1;
+    opts.fresh_stack = true;
+    opts.post_opt.level = karyo::ConcolicOptLevel::None;
+    auto res = ex.explore(ov, opts);
+    ASSERT_NE(res.module, nullptr);
+    const std::string ir = res.module->to_ir_string();
+    EXPECT_NE(ir.find("ret i64 30583"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("llvm.fshr"), std::string::npos) << ir;
   }
 }

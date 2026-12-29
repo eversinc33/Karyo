@@ -131,6 +131,170 @@ std::optional<BaseOffset> resolve_target_ptr_base(llvm::Value* ptr_op, llvm::Fun
   return resolve_entry_base_offset(iv, extra, F, dl, ptr_bits, has_p2i_alloca);
 }
 
+// Returns true iff `ptr_op` is an `addrspace(1)` pointer of the form `other_arg + const`.
+bool is_other_arg_const_ptr(llvm::Value* ptr_op, const llvm::Argument* other_arg, const llvm::DataLayout& dl,
+                            unsigned ptr_bits) {
+  if (!ptr_op || !other_arg || !ptr_op->getType()->isPointerTy() ||
+      ptr_op->getType()->getPointerAddressSpace() != kTargetAS) {
+    return false;
+  }
+  int64_t extra = 0;
+  llvm::Value* iv = ir::unwrap_target_int_offset(ptr_op, dl, extra);
+  if (!iv || !iv->getType()->isIntegerTy(ptr_bits)) return false;
+  llvm::Value* cur = iv;
+  for (unsigned depth = 0; depth < 16; ++depth) {
+    if (cur == other_arg) return true;
+    auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur);
+    if (!bo) break;
+    const unsigned opc = bo->getOpcode();
+    if (opc == llvm::Instruction::Add ||
+        (opc == llvm::Instruction::Or && llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint())) {
+      if (llvm::isa<llvm::ConstantInt>(bo->getOperand(1))) {
+        cur = bo->getOperand(0);
+        continue;
+      }
+      if (llvm::isa<llvm::ConstantInt>(bo->getOperand(0))) {
+        cur = bo->getOperand(1);
+        continue;
+      }
+    } else if (opc == llvm::Instruction::Sub && llvm::isa<llvm::ConstantInt>(bo->getOperand(1))) {
+      cur = bo->getOperand(0);
+      continue;
+    }
+    break;
+  }
+  return cur == other_arg;
+}
+
+// Under `assume_disjoint_bases`, returns true iff `ptr_op` is an `addrspace(1)` pointer rooted
+// linearly with exact `+1` multiplicity (`pos == 1, neg == 0`) at a single entry `Argument*`
+// `other_arg != win_base`, and every residual offset term's SSA cone is strictly isolated:
+//   - zero direct `Argument` references (preventing `mul`/`xor`/`shl`/`select` cancellation/scaling),
+//   - only `ConstantInt` constants (rejecting `UndefValue`/`PoisonValue`, `GlobalValue`, `ConstantExpr`),
+//   - any `LoadInst` is a non-volatile, non-atomic `addrspace(1)` load rooted at `other_arg`.
+bool is_disjoint_dynamic_arg_ptr(llvm::Value* ptr_op, const llvm::Argument* win_base, const llvm::DataLayout& dl,
+                                 unsigned ptr_bits, unsigned rec_depth = 0,
+                                 const llvm::Argument* required_other_arg = nullptr) {
+  if (rec_depth > 2 || !ptr_op || !win_base || !ptr_op->getType()->isPointerTy() ||
+      ptr_op->getType()->getPointerAddressSpace() != kTargetAS) {
+    return false;
+  }
+  int64_t extra = 0;
+  llvm::Value* iv = ir::unwrap_target_int_offset(ptr_op, dl, extra);
+  if (!iv || !iv->getType()->isIntegerTy(ptr_bits)) return false;
+
+  // 1. Exact additive decomposition preserving DAG multiplicity (no deduplication across branches).
+  const llvm::Argument* other_arg = required_other_arg;
+  unsigned pos_arg_count = 0;
+  unsigned neg_arg_count = 0;
+  llvm::SmallVector<llvm::Value*, 16> residual_terms;
+  llvm::SmallVector<std::pair<llvm::Value*, int>, 16> lin_wl{{iv, 1}};
+  unsigned lin_steps = 0;
+  while (!lin_wl.empty()) {
+    if (++lin_steps > 64) return false;
+    auto [cur, sign] = lin_wl.pop_back_val();
+    if (!cur) return false;
+    if (auto* arg = llvm::dyn_cast<llvm::Argument>(cur)) {
+      if (arg == win_base) return false;
+      if (other_arg && other_arg != arg) return false;
+      other_arg = arg;
+      if (sign == 1) ++pos_arg_count;
+      else ++neg_arg_count;
+      continue;
+    }
+    if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
+      const unsigned opc = bo->getOpcode();
+      if (opc == llvm::Instruction::Add ||
+          (opc == llvm::Instruction::Or && llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint())) {
+        lin_wl.push_back({bo->getOperand(0), sign});
+        lin_wl.push_back({bo->getOperand(1), sign});
+        continue;
+      }
+      if (opc == llvm::Instruction::Sub) {
+        lin_wl.push_back({bo->getOperand(0), sign});
+        lin_wl.push_back({bo->getOperand(1), -sign});
+        continue;
+      }
+    }
+    residual_terms.push_back(cur);
+  }
+  if (!other_arg || pos_arg_count != 1 || neg_arg_count != 0) return false;
+
+  // 2. Verify every residual offset term is strictly free of direct `Argument`s, `Undef`/`Poison`,
+  //    globals, allocas, casts-to/from-ptr, calls, and non-`other_arg`-rooted memory loads.
+  llvm::SmallVector<llvm::Value*, 32> cone_wl(residual_terms.begin(), residual_terms.end());
+  llvm::DenseSet<llvm::Value*> cone_seen;
+  while (!cone_wl.empty()) {
+    llvm::Value* cur = cone_wl.pop_back_val();
+    if (!cur || !cone_seen.insert(cur).second) continue;
+    if (cone_seen.size() > 128) return false;
+    if (llvm::isa<llvm::Argument>(cur)) return false;
+    if (llvm::isa<llvm::Constant>(cur)) {
+      if (llvm::isa<llvm::ConstantInt>(cur)) continue;
+      return false;
+    }
+    if (auto* li = llvm::dyn_cast<llvm::LoadInst>(cur)) {
+      if (li->isVolatile() || li->isAtomic() || li->getPointerAddressSpace() != kTargetAS) return false;
+      if (is_other_arg_const_ptr(li->getPointerOperand(), other_arg, dl, ptr_bits) ||
+          is_disjoint_dynamic_arg_ptr(li->getPointerOperand(), win_base, dl, ptr_bits, rec_depth + 1, other_arg)) {
+        continue;
+      }
+      return false;
+    }
+    if (llvm::isa<llvm::AllocaInst>(cur) || llvm::isa<llvm::PtrToIntInst>(cur) || llvm::isa<llvm::IntToPtrInst>(cur) ||
+        llvm::isa<llvm::CallBase>(cur) || llvm::isa<llvm::AddrSpaceCastInst>(cur) ||
+        llvm::isa<llvm::AtomicRMWInst>(cur) || llvm::isa<llvm::AtomicCmpXchgInst>(cur)) {
+      return false;
+    }
+    if (auto* inst = llvm::dyn_cast<llvm::Instruction>(cur)) {
+      for (llvm::Value* op : inst->operands())
+        cone_wl.push_back(op);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Verifies that `win_arg` (the window base integer value) never escapes into memory, control-flow
+// predicates, or calls anywhere in its function: every forward use must stay in pure address/return
+// arithmetic or load/store pointer operands (never a stored value, compare, branch, or call).
+bool win_arg_never_escapes(const llvm::Argument* win_arg) {
+  if (!win_arg) return false;
+  llvm::SmallVector<const llvm::Value*, 32> wl{win_arg};
+  llvm::DenseSet<const llvm::Value*> seen;
+  while (!wl.empty()) {
+    const llvm::Value* cur = wl.pop_back_val();
+    if (!cur || !seen.insert(cur).second) continue;
+    if (seen.size() > 256) return false;
+    for (const llvm::User* U : cur->users()) {
+      if (const auto* li = llvm::dyn_cast<llvm::LoadInst>(U)) {
+        if (li->getPointerOperand() != cur) return false;
+        continue;
+      }
+      if (const auto* si = llvm::dyn_cast<llvm::StoreInst>(U)) {
+        if (si->getValueOperand() == cur) return false;
+        if (si->getPointerOperand() != cur) return false;
+        continue;
+      }
+      if (llvm::isa<llvm::ReturnInst>(U)) continue;
+      if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(U)) {
+        if (sel->getCondition() == cur) return false;
+        wl.push_back(sel);
+        continue;
+      }
+      if (llvm::isa<llvm::BinaryOperator>(U) || llvm::isa<llvm::CastInst>(U) || llvm::isa<llvm::PHINode>(U) ||
+          llvm::isa<llvm::GetElementPtrInst>(U) || llvm::isa<llvm::InsertValueInst>(U) ||
+          llvm::isa<llvm::FreezeInst>(U)) {
+        wl.push_back(U);
+        continue;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
 bool inst_may_trap_or_diverge(const llvm::Instruction& I, const llvm::DenseSet<const llvm::Instruction*>& matched) {
   if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
     return !cb->willReturn() || !cb->doesNotThrow();
@@ -315,6 +479,7 @@ uint32_t promote_symbolic_stack_window(llvm::Module& mod, Arch arch, uint64_t ma
 
       // Fail-closed alias check against EVERY other reachable `addrspace(1)` memory operation.
       bool alias_unsafe = false;
+      std::optional<bool> win_arg_no_escape;
       auto check_other_as1 = [&](llvm::Value* ptr_op, uint64_t sz, bool is_write, bool is_volatile_or_atomic) {
         if (alias_unsafe) return;
         // Volatile/atomic accesses impose cross-address ordering barriers: never reorder window
@@ -323,7 +488,8 @@ uint32_t promote_symbolic_stack_window(llvm::Module& mod, Arch arch, uint64_t ma
           alias_unsafe = true;
           return;
         }
-        if (auto bo = resolve_target_ptr_base(ptr_op, F, dl, ptr_bits, has_p2i_alloca)) {
+        auto bo = resolve_target_ptr_base(ptr_op, F, dl, ptr_bits, has_p2i_alloca);
+        if (bo) {
           if (sz > 0 && sz <= max_half_space) {
             int64_t ohi = 0;
             if (checked_add_i64_mod(bo->off, static_cast<int64_t>(sz), ptr_bits, ohi) && ohi > bo->off) {
@@ -335,6 +501,14 @@ uint32_t promote_symbolic_stack_window(llvm::Module& mod, Arch arch, uint64_t ma
                          llvm::isa<llvm::Argument>(bo->base)) {
                 return;
               }
+            }
+          }
+        }
+        if (assume_disjoint_bases && (!bo || bo->base != base)) {
+          if (const auto* win_arg = llvm::dyn_cast<llvm::Argument>(base)) {
+            if (!win_arg_no_escape.has_value()) win_arg_no_escape = win_arg_never_escapes(win_arg);
+            if (*win_arg_no_escape && is_disjoint_dynamic_arg_ptr(ptr_op, win_arg, dl, ptr_bits)) {
+              return;
             }
           }
         }

@@ -37,10 +37,11 @@ namespace passes {
 
 /// Replaces `addrspace(1)` loads from constant addresses (and 2-const or mixed 1-const/1-non-const
 /// `select` pointers) backed by `overlay` with `ConstantInt`/`ConstantFP`s, in-place static-alloca
-/// selects, or guarded 1-arm diamond loads. When `trust_const` is true, assumes dynamic target-memory
-/// writes and unmarked calls do not modify `Constant`-marked overlay regions while still failing
-/// closed on static-VA overlapping writes. If `out_cfg_changed` is non-null, sets `*out_cfg_changed`
-/// to true iff any CFG edge was created.
+/// selects, or guarded 1-arm diamond loads, and folds single-block constant-overlay NUL-scan
+/// (`strlen`) self-loops whose base VA (or 2-const `select`) terminates at a uniform constant offset.
+/// When `trust_const` is true, assumes dynamic target-memory writes and unmarked calls do not modify
+/// `Constant`-marked overlay regions while still failing closed on static-VA overlapping writes.
+/// If `out_cfg_changed` is non-null, sets `*out_cfg_changed` to true iff any CFG edge was modified.
 uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay, bool trust_const = false,
                                 bool* out_cfg_changed = nullptr);
 
@@ -68,8 +69,10 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
 
 /// Promotes a constant-offset `addrspace(1)` window rooted at an entry-dominating symbolic integer base
 /// into a local `addrspace(0)` alloca with exact non-speculative byte-level entry init and exit writeback.
-/// When `assume_disjoint_bases` is true, distinct entry `Argument` bases with constant-offset accesses are
-/// treated as non-aliasing.
+/// When `assume_disjoint_bases` is true, distinct entry `Argument` bases are treated as non-aliasing for
+/// constant-offset accesses and (when the window base `Argument` never escapes in the function) for
+/// dynamic offsets rooted linearly (`+1` multiplicity) at another single `Argument` whose residual offset
+/// cone contains only `ConstantInt` arithmetic and `other_arg`-rooted loads.
 uint32_t promote_symbolic_stack_window(llvm::Module& mod, Arch arch, uint64_t max_window_bytes = 4096,
                                        uint32_t min_accesses = 2, bool assume_disjoint_bases = false);
 

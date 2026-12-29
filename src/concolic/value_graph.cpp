@@ -362,8 +362,12 @@ ValueId ValueGraph::simplified(uint32_t opcode, ValueId a, ValueId b, unsigned o
             const ValueId diff_ub = op(opcode, an.a, b, out_bits);
             return op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), diff_ub, an.b, out_bits);
           }
-          if (b_add_c && !has_ca) {
+          if (b_add_c) {
             const Node bn = nodes_[b];
+            if (has_ca) {
+              const ValueId diff_c = constant(mask_bits(ca_v - *constant_of(bn.b), out_bits), out_bits);
+              return op(opcode, diff_c, bn.a, out_bits);
+            }
             const ValueId diff_av = op(opcode, a, bn.a, out_bits);
             const ValueId neg_c = constant(mask_bits(uint64_t{0} - *constant_of(bn.b), out_bits), out_bits);
             return op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), diff_av, neg_c, out_bits);
@@ -636,9 +640,13 @@ ValueId ValueGraph::simplified(uint32_t opcode, ValueId a, ValueId b, unsigned o
     }
 
     case ghidra::CPUI_PIECE: {
+      // Zero-high-part concatenation `PIECE(0, lo, aux=lo_bytes)` -> `ZEXT(lo, out_bits)`.
+      const uint64_t lo_bytes = aux_bytes;
+      if (has_ca && ca_v == 0 && lo_bytes > 0 && lo_bytes <= 8 && lo_bytes * 8 == b_bits && b_bits <= out_bits) {
+        return (b_bits == out_bits) ? b : op(static_cast<uint32_t>(ghidra::CPUI_INT_ZEXT), b, 0, out_bits);
+      }
       // Re-concatenating adjacent subpieces of the same value `x`:
       // `PIECE(SUBPIECE(x, o + lo_bytes), SUBPIECE(x, o), aux=lo_bytes)` -> `SUBPIECE(x, o, out_bits)`
-      const uint64_t lo_bytes = aux_bytes;
       if (lo_bytes > 0 && lo_bytes <= 64) {
         const unsigned lo_bits = static_cast<unsigned>(lo_bytes * 8);
         if (b_bits == lo_bits && a_bits + lo_bits == out_bits &&

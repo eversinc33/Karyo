@@ -72,6 +72,13 @@ bool merge_inclusive_ranges(std::vector<std::pair<VA, VA>>& ranges) {
   return ranges.size() <= kMaxStackBoundRanges;
 }
 
+bool finish_offset_range(__int128 lo, __int128 hi, unsigned bits, int64_t& out_lo, int64_t& out_hi) {
+  if (!fits_signed_bits(lo, bits) || !fits_signed_bits(hi, bits) || !in_stack_offset_span(lo, hi)) return false;
+  out_lo = static_cast<int64_t>(lo);
+  out_hi = static_cast<int64_t>(hi);
+  return true;
+}
+
 bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64_t& out_lo, int64_t& out_hi, int depth,
                         int& budget) {
   if (depth > kMaxStackBoundDepth || --budget <= 0 || v == 0 || v >= g.size()) return false;
@@ -110,16 +117,26 @@ bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64
       return bound_offset_range(g, vn.a, ptr_bits, out_lo, out_hi, depth + 1, budget);
 
     case ghidra::CPUI_SUBPIECE: {
-      const unsigned src_bits = g.bits(vn.a);
-      if (vn.imm != 0 || src_bits < vn.bits) return false;
+      if (vn.imm != 0 || g.bits(vn.a) < vn.bits) return false;
       int64_t a_lo = 0, a_hi = 0;
       if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1, budget)) return false;
-      if (!fits_signed_bits(a_lo, vn.bits) || !fits_signed_bits(a_hi, vn.bits) || !in_stack_offset_span(a_lo, a_hi)) {
+      return finish_offset_range(a_lo, a_hi, vn.bits, out_lo, out_hi);
+    }
+
+    case ghidra::CPUI_PIECE: {
+      if (vn.imm == 0 || vn.imm > 8 || vn.b == 0) return false;
+      const unsigned lo_bits = std::min<unsigned>(static_cast<unsigned>(vn.imm * 8u), vn.bits);
+      int64_t h_lo = 0, h_hi = 0, l_lo = 0, l_hi = 0;
+      if (lo_bits < vn.bits && (!bound_offset_range(g, vn.a, ptr_bits, h_lo, h_hi, depth + 1, budget) || h_lo < 0))
         return false;
-      }
-      out_lo = a_lo;
-      out_hi = a_hi;
-      return true;
+      if (lo_bits <= 12) l_hi = static_cast<int64_t>((uint64_t{1} << lo_bits) - 1u);
+      else if (g.bits(vn.b) != lo_bits || !bound_offset_range(g, vn.b, ptr_bits, l_lo, l_hi, depth + 1, budget) ||
+               l_lo < 0)
+        return false;
+      if (lo_bits >= 64 && h_hi > 0) return false;
+      const __int128 lo = (lo_bits < 64 ? (static_cast<__int128>(h_lo) << lo_bits) : 0) + l_lo;
+      const __int128 hi = (lo_bits < 64 ? (static_cast<__int128>(h_hi) << lo_bits) : 0) + l_hi;
+      return finish_offset_range(lo, hi, vn.bits, out_lo, out_hi);
     }
 
     case ghidra::CPUI_INT_OR:
@@ -132,12 +149,7 @@ bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64
       if (a_lo < 0 || b_lo < 0) return false;
       const __int128 lo = (vopc == ghidra::CPUI_INT_OR) ? static_cast<__int128>(std::max(a_lo, b_lo)) : __int128{0};
       const __int128 hi = static_cast<__int128>(a_hi) + static_cast<__int128>(b_hi);
-      if (!fits_signed_bits(lo, vn.bits) || !fits_signed_bits(hi, vn.bits) || !in_stack_offset_span(lo, hi)) {
-        return false;
-      }
-      out_lo = static_cast<int64_t>(lo);
-      out_hi = static_cast<int64_t>(hi);
-      return true;
+      return finish_offset_range(lo, hi, vn.bits, out_lo, out_hi);
     }
 
     case ghidra::CPUI_INT_ZEXT: {
@@ -208,11 +220,7 @@ bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64
           const int64_t smask = ~static_cast<int64_t>(low);
           const int64_t lo = a_lo & smask;
           const int64_t hi = a_hi & smask;
-          if (fits_signed_bits(lo, vn.bits) && fits_signed_bits(hi, vn.bits) && in_stack_offset_span(lo, hi)) {
-            out_lo = lo;
-            out_hi = hi;
-            return true;
-          }
+          return finish_offset_range(lo, hi, vn.bits, out_lo, out_hi);
         }
         return false;
       };
@@ -226,12 +234,7 @@ bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64
       if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1, budget)) return false;
       const __int128 lo = static_cast<__int128>(a_lo) * (__int128{1} << *sh);
       const __int128 hi = static_cast<__int128>(a_hi) * (__int128{1} << *sh);
-      if (!fits_signed_bits(lo, vn.bits) || !fits_signed_bits(hi, vn.bits) || !in_stack_offset_span(lo, hi)) {
-        return false;
-      }
-      out_lo = static_cast<int64_t>(lo);
-      out_hi = static_cast<int64_t>(hi);
-      return true;
+      return finish_offset_range(lo, hi, vn.bits, out_lo, out_hi);
     }
 
     case ghidra::CPUI_INT_MULT: {
@@ -249,14 +252,7 @@ bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64
         if (!bound_offset_range(g, x_id, ptr_bits, a_lo, a_hi, depth + 1, budget)) return false;
         const __int128 p1 = static_cast<__int128>(a_lo) * mul;
         const __int128 p2 = static_cast<__int128>(a_hi) * mul;
-        const __int128 lo = std::min(p1, p2);
-        const __int128 hi = std::max(p1, p2);
-        if (!fits_signed_bits(lo, vn.bits) || !fits_signed_bits(hi, vn.bits) || !in_stack_offset_span(lo, hi)) {
-          return false;
-        }
-        out_lo = static_cast<int64_t>(lo);
-        out_hi = static_cast<int64_t>(hi);
-        return true;
+        return finish_offset_range(std::min(p1, p2), std::max(p1, p2), vn.bits, out_lo, out_hi);
       };
       return try_mul(vn.b, vn.a) || try_mul(vn.a, vn.b);
     }
@@ -264,27 +260,14 @@ bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64
     case ghidra::CPUI_INT_2COMP: {
       int64_t a_lo = 0, a_hi = 0;
       if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1, budget)) return false;
-      const __int128 lo = -static_cast<__int128>(a_hi);
-      const __int128 hi = -static_cast<__int128>(a_lo);
-      if (!fits_signed_bits(lo, vn.bits) || !fits_signed_bits(hi, vn.bits) || !in_stack_offset_span(lo, hi)) {
-        return false;
-      }
-      out_lo = static_cast<int64_t>(lo);
-      out_hi = static_cast<int64_t>(hi);
-      return true;
+      return finish_offset_range(-static_cast<__int128>(a_hi), -static_cast<__int128>(a_lo), vn.bits, out_lo, out_hi);
     }
 
     case ghidra::CPUI_INT_NEGATE: {
       int64_t a_lo = 0, a_hi = 0;
       if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1, budget)) return false;
-      const __int128 lo = -static_cast<__int128>(a_hi) - 1;
-      const __int128 hi = -static_cast<__int128>(a_lo) - 1;
-      if (!fits_signed_bits(lo, vn.bits) || !fits_signed_bits(hi, vn.bits) || !in_stack_offset_span(lo, hi)) {
-        return false;
-      }
-      out_lo = static_cast<int64_t>(lo);
-      out_hi = static_cast<int64_t>(hi);
-      return true;
+      return finish_offset_range(-static_cast<__int128>(a_hi) - 1, -static_cast<__int128>(a_lo) - 1, vn.bits, out_lo,
+                                 out_hi);
     }
 
     case ghidra::CPUI_INT_ADD:
@@ -297,12 +280,7 @@ bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64
       const bool sub = (vopc == ghidra::CPUI_INT_SUB);
       const __int128 lo = sub ? (static_cast<__int128>(a_lo) - b_hi) : (static_cast<__int128>(a_lo) + b_lo);
       const __int128 hi = sub ? (static_cast<__int128>(a_hi) - b_lo) : (static_cast<__int128>(a_hi) + b_hi);
-      if (!fits_signed_bits(lo, vn.bits) || !fits_signed_bits(hi, vn.bits) || !in_stack_offset_span(lo, hi)) {
-        return false;
-      }
-      out_lo = static_cast<int64_t>(lo);
-      out_hi = static_cast<int64_t>(hi);
-      return true;
+      return finish_offset_range(lo, hi, vn.bits, out_lo, out_hi);
     }
 
     default:

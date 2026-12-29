@@ -1495,6 +1495,372 @@ entry:
   auto m_tb_atom = karyo::LiftedModule::from_ir(ir_two_base_atomic, karyo::Arch::X86_64, 0x140001000ULL);
   ASSERT_NE(m_tb_atom, nullptr);
   EXPECT_EQ(karyo::passes::promote_symbolic_stack_window(m_tb_atom->module(), karyo::Arch::X86_64, 4096, 2, true), 0u);
+
+  // Dynamic offset rooted uniquely at another Argument (`%rcx - load(%rcx + 8) + 87`) promotes
+  // under `assume_disjoint_bases=true` (while default `false` and adversarial polarity/cancel fail closed).
+  const std::string ir_two_base_dyn_unique = R"(
+define i64 @hdl_two_base_dyn_unique(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  %off_a = add i64 %rcx, 8
+  %off_p = inttoptr i64 %off_a to ptr addrspace(1)
+  %off_v = load i64, ptr addrspace(1) %off_p, align 1
+  %sub_a = sub i64 %rcx, %off_v
+  %dyn_a = add i64 %sub_a, 87
+  %dp = inttoptr i64 %dyn_a to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %dp, align 1
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+}
+)";
+  auto m_du_def = karyo::LiftedModule::from_ir(ir_two_base_dyn_unique, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(m_du_def, nullptr);
+  EXPECT_EQ(karyo::passes::promote_symbolic_stack_window(m_du_def->module(), karyo::Arch::X86_64), 0u);
+
+  auto m_du_opt = karyo::LiftedModule::from_ir(ir_two_base_dyn_unique, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(m_du_opt, nullptr);
+  EXPECT_EQ(karyo::passes::promote_symbolic_stack_window(m_du_opt->module(), karyo::Arch::X86_64, 4096, 2, true), 2u);
+  ASSERT_TRUE(m_du_opt->verify(&err)) << err << "\n" << m_du_opt->to_ir_string();
+
+  const char* neg_disjoint_dyn[] = {
+      // Cancels `%rcx` via `%rdx - %rcx` -> aliases `%rdx`!
+      R"(
+define i64 @neg_cancel_base(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  br label %bb1
+bb1:
+  %d = sub i64 %rdx, %rcx
+  %a = add i64 %rcx, %d
+  %dp = inttoptr i64 %a to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %dp, align 1
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+})",
+      // Negative polarity `sub 100, %rcx`!
+      R"(
+define i64 @neg_polarity(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  br label %bb1
+bb1:
+  %a = sub i64 100, %rcx
+  %dp = inttoptr i64 %a to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %dp, align 1
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+})",
+      // Multiplicity 2 (`add %rcx, %rcx`) in non-entry block!
+      R"(
+define i64 @neg_mult2(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  br label %bb1
+bb1:
+  %a = add i64 %rcx, %rcx
+  %dp = inttoptr i64 %a to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %dp, align 1
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+})",
+      // Shared DAG multiplicity 2 (`%t = add %rcx, 0; add %t, %t`)!
+      R"(
+define i64 @neg_dag_mult2(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  br label %bb1
+bb1:
+  %t = add i64 %rcx, 0
+  %a = add i64 %t, %t
+  %dp = inttoptr i64 %a to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %dp, align 1
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+})",
+      // Non-additive cancellation (`mul %rcx, -1`)!
+      R"(
+define i64 @neg_mul_cancel(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  br label %bb1
+bb1:
+  %neg = mul i64 %rcx, -1
+  %z = add i64 %rcx, %neg
+  %a = add i64 %z, 536870912
+  %dp = inttoptr i64 %a to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %dp, align 1
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+})",
+      // Non-additive cancellation (`xor %rcx, -1`)!
+      R"(
+define i64 @neg_xor_cancel(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  br label %bb1
+bb1:
+  %n = xor i64 %rcx, -1
+  %z = add i64 %rcx, %n
+  %a = add i64 %z, 536870913
+  %dp = inttoptr i64 %a to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %dp, align 1
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+})",
+      // Non-additive scaling (`shl %rcx, 1`)!
+      R"(
+define i64 @neg_shl_scale(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  br label %bb1
+bb1:
+  %s = shl i64 %rcx, 1
+  %a = add i64 %rcx, %s
+  %dp = inttoptr i64 %a to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %dp, align 1
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+})",
+      // Non-additive scaling (`select %c, %rcx, 0`)!
+      R"(
+define i64 @neg_select_scale(i64 %rcx, i64 %rdx, i1 %c) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  br label %bb1
+bb1:
+  %s = select i1 %c, i64 %rcx, i64 0
+  %a = add i64 %rcx, %s
+  %dp = inttoptr i64 %a to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %dp, align 1
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+})",
+      // Poison/undef in residual offset!
+      R"(
+define i64 @neg_poison_off(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  %a = add i64 %rcx, poison
+  %dp = inttoptr i64 %a to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %dp, align 1
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+})",
+      // Escaped `win_base` stored to `*other_arg` and loaded back as dynamic offset!
+      R"(
+define i64 @neg_escaped_win_base(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  %diff = sub i64 %rcx, %rdx
+  %slot_a = add i64 %rcx, 8
+  %slot_p = inttoptr i64 %slot_a to ptr addrspace(1)
+  store i64 %diff, ptr addrspace(1) %slot_p, align 1
+  br label %bb1
+bb1:
+  %off_v = load i64, ptr addrspace(1) %slot_p, align 1
+  %dyn_a = sub i64 %rcx, %off_v
+  %dp = inttoptr i64 %dyn_a to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %dp, align 1
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+})",
+      // Arbitrary constant-VA global load in residual offset cone!
+      R"(
+define i64 @neg_global_load_off(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  %gp = inttoptr i64 5368717312 to ptr addrspace(1)
+  %gv = load i64, ptr addrspace(1) %gp, align 1
+  %a = add i64 %rcx, %gv
+  %dp = inttoptr i64 %a to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %dp, align 1
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+})",
+  };
+  for (const char* nir : neg_disjoint_dyn) {
+    auto mn = karyo::LiftedModule::from_ir(nir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mn, nullptr);
+    EXPECT_EQ(karyo::passes::promote_symbolic_stack_window(mn->module(), karyo::Arch::X86_64, 4096, 2, true), 0u)
+        << mn->to_ir_string();
+  }
+}
+
+TEST(GeneralPassUpgradesTest, OverlayFoldNulScanLoopsPositiveAndNegative) {
+  karyo::OverlayMap ov;
+  // 0x140002028: "FizzBuzz\0" (len 8)
+  // 0x140002040: "Fizz\0" (len 4)
+  // 0x14000205c: " \0" (len 1), 0x140002060: "\n\0" (len 1)
+  const std::string fb = std::string("FizzBuzz\0", 9);
+  const std::string fz = std::string("Fizz\0", 5);
+  const std::string sp = std::string(" \0", 2);
+  const std::string nl = std::string("\n\0", 2);
+  ov.add_region(0x140002028ULL, std::vector<uint8_t>(fb.begin(), fb.end()), karyo::MemoryMutability::Constant);
+  ov.add_region(0x140002040ULL, std::vector<uint8_t>(fz.begin(), fz.end()), karyo::MemoryMutability::Constant);
+  ov.add_region(0x14000205CULL, std::vector<uint8_t>(sp.begin(), sp.end()), karyo::MemoryMutability::Constant);
+  ov.add_region(0x140002060ULL, std::vector<uint8_t>(nl.begin(), nl.end()), karyo::MemoryMutability::Constant);
+
+  // 1. Positive: O3-reordered `%nxt = add %phi, 1` BEFORE `%addr = add %phi, BASE_VA`, plus
+  //    2-const `select` + `or disjoint 1` (both NUL at offset 0) and `zext i1` init on "Fizz\0".
+  {
+    const std::string ir = R"(
+define i64 @strlen_pos(i1 %c, i1 %b) {
+entry:
+  br label %l1
+l1:
+  %p1 = phi i64 [ 0, %entry ], [ %n1, %l1 ]
+  %n1 = add i64 %p1, 1
+  %a1 = add i64 %p1, 5368717352
+  %ptr1 = inttoptr i64 %a1 to ptr addrspace(1)
+  %ch1 = load i8, ptr addrspace(1) %ptr1, align 1
+  %z1 = icmp eq i8 %ch1, 0
+  br i1 %z1, label %mid1, label %l1
+mid1:
+  %sel = select i1 %c, i64 5368717404, i64 5368717408
+  %sel1 = or disjoint i64 %sel, 1
+  br label %l2
+l2:
+  %p2 = phi i64 [ 0, %mid1 ], [ %n2, %l2 ]
+  %n2 = add i64 %p2, 1
+  %a2 = add i64 %sel1, %p2
+  %ptr2 = inttoptr i64 %a2 to ptr addrspace(1)
+  %ch2 = load i8, ptr addrspace(1) %ptr2, align 1
+  %z2 = icmp eq i8 %ch2, 0
+  br i1 %z2, label %mid2, label %l2
+mid2:
+  %zinit = zext i1 %b to i64
+  br label %l3
+l3:
+  %p3 = phi i64 [ %zinit, %mid2 ], [ %n3, %l3 ]
+  %a3 = add i64 %p3, 5368717376
+  %ptr3 = inttoptr i64 %a3 to ptr addrspace(1)
+  %ch3 = load i8, ptr addrspace(1) %ptr3, align 1
+  %z3 = icmp ne i8 %ch3, 0
+  %n3 = add i64 %p3, 1
+  br i1 %z3, label %l3, label %done
+done:
+  %s1 = add i64 %p1, %n2
+  %s2 = add i64 %s1, %n3
+  ret i64 %s2
+}
+)";
+    auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(m, nullptr);
+    bool cfg_changed = false;
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(m->module(), karyo::Arch::X86_64, ov, false, &cfg_changed), 3u);
+    EXPECT_TRUE(cfg_changed);
+    m->run_passes("function(simplifycfg,instcombine<max-iterations=4;no-verify-fixpoint>)");
+    std::string err;
+    ASSERT_TRUE(m->verify(&err)) << err << "\n" << m->to_ir_string();
+    // p1=8 + n2=1 + n3=5 == 14
+    EXPECT_NE(m->to_ir_string().find("ret i64 14"), std::string::npos) << m->to_ir_string();
+  }
+
+  // 2. Adversarial negatives: `zext i1` init (max_init=1) with nul_off=0, unequal 2-const select
+  //    lengths ("Fizz\0" vs "FizzBuzz\0"), and aliasing store must ALL fail closed.
+  const char* neg_cases[] = {
+      // zext i1 init (max_init=1) > nul_off=0
+      R"(
+define i64 @neg_init_past_nul(i1 %b) {
+entry:
+  %zi = zext i1 %b to i64
+  br label %l1
+l1:
+  %p1 = phi i64 [ %zi, %entry ], [ %n1, %l1 ]
+  %n1 = add i64 %p1, 1
+  %a1 = add i64 %p1, 5368717405
+  %ptr1 = inttoptr i64 %a1 to ptr addrspace(1)
+  %ch1 = load i8, ptr addrspace(1) %ptr1, align 1
+  %z1 = icmp eq i8 %ch1, 0
+  br i1 %z1, label %done, label %l1
+done:
+  ret i64 %p1
+})",
+      // 2-const select arms with different NUL offsets (4 vs 8)
+      R"(
+define i64 @neg_diff_lens(i1 %c) {
+entry:
+  %sel = select i1 %c, i64 5368717352, i64 5368717376
+  br label %l1
+l1:
+  %p1 = phi i64 [ 0, %entry ], [ %n1, %l1 ]
+  %n1 = add i64 %p1, 1
+  %a1 = add i64 %sel, %p1
+  %ptr1 = inttoptr i64 %a1 to ptr addrspace(1)
+  %ch1 = load i8, ptr addrspace(1) %ptr1, align 1
+  %z1 = icmp eq i8 %ch1, 0
+  br i1 %z1, label %done, label %l1
+done:
+  ret i64 %p1
+})",
+      // Aliasing static store to "Fizz\0" + 2 must block even with `trust_const=true`
+      R"(
+define i64 @neg_alias_store() {
+entry:
+  %wp = inttoptr i64 5368717378 to ptr addrspace(1)
+  store i8 0, ptr addrspace(1) %wp, align 1
+  br label %l1
+l1:
+  %p1 = phi i64 [ 0, %entry ], [ %n1, %l1 ]
+  %n1 = add i64 %p1, 1
+  %a1 = add i64 %p1, 5368717376
+  %ptr1 = inttoptr i64 %a1 to ptr addrspace(1)
+  %ch1 = load i8, ptr addrspace(1) %ptr1, align 1
+  %z1 = icmp eq i8 %ch1, 0
+  br i1 %z1, label %done, label %l1
+done:
+  ret i64 %p1
+})",
+  };
+  for (const char* nir : neg_cases) {
+    auto mn = karyo::LiftedModule::from_ir(nir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mn, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mn->module(), karyo::Arch::X86_64, ov, /*trust_const=*/true), 0u)
+        << mn->to_ir_string();
+  }
+  // 3. Adversarial negative: narrow `i32` `inttoptr` wrapping base in `gep` form must NOT
+  //    evaluate arithmetic at 64-bit width (`0x1000` vs `0x100001000`).
+  {
+    karyo::OverlayMap ov_narrow;
+    const std::string s1 = std::string("A\0", 2);
+    const std::string s4 = std::string("ABCD\0", 5);
+    ov_narrow.add_region(0x1000ULL, std::vector<uint8_t>(s1.begin(), s1.end()), karyo::MemoryMutability::Constant);
+    ov_narrow.add_region(0x100001000ULL, std::vector<uint8_t>(s4.begin(), s4.end()), karyo::MemoryMutability::Constant);
+    const std::string ir_narrow = R"(
+define i64 @neg_narrow_inttoptr(i1 %c) {
+entry:
+  %sel32 = select i1 %c, i32 -16, i32 -16
+  %b32 = add i32 %sel32, 4112
+  %bp = inttoptr i32 %b32 to ptr addrspace(1)
+  br label %l1
+l1:
+  %p1 = phi i64 [ 0, %entry ], [ %n1, %l1 ]
+  %n1 = add i64 %p1, 1
+  %gp = getelementptr i8, ptr addrspace(1) %bp, i64 %p1
+  %ch1 = load i8, ptr addrspace(1) %gp, align 1
+  %z1 = icmp eq i8 %ch1, 0
+  br i1 %z1, label %done, label %l1
+done:
+  ret i64 %p1
+}
+)";
+    auto mn = karyo::LiftedModule::from_ir(ir_narrow, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mn, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mn->module(), karyo::Arch::X86_64, ov_narrow, true), 0u)
+        << mn->to_ir_string();
+  }
 }
 
 }  // namespace
