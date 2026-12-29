@@ -2174,10 +2174,10 @@ NB_MODULE(_karyo_native, m) {
            })
       .def(
           "emit_coff",
-          [](const karyo::LiftedModule& mod, bool allow_preview) {
-            return to_py_bytes(mod.emit_coff_object(allow_preview));
+          [](const karyo::LiftedModule& mod, bool allow_preview, const karyo::OverlayMap* embed_const_overlay) {
+            return to_py_bytes(mod.emit_coff_object(allow_preview, embed_const_overlay));
           },
-          nb::arg("allow_preview") = false)
+          nb::arg("allow_preview") = false, nb::arg("embed_const_overlay").none() = nullptr)
       .def_prop_ro("is_trace_slice", &karyo::LiftedModule::is_trace_slice)
       .def(
           "inspect_blocks",
@@ -2353,12 +2353,19 @@ NB_MODULE(_karyo_native, m) {
       .def(
           "promote_memory_arena",
           [](karyo::LiftedModule& mod, karyo::VA base_va, uint32_t size, const std::string& name, bool zero_init,
-             bool assume_isolated, bool thread_private) {
+             bool assume_isolated, bool thread_private, bool localize_arena_ints) {
             return karyo::passes::promote_memory_arena(mod.module(), mod.arch(), base_va, size, name, zero_init,
-                                                       assume_isolated, thread_private);
+                                                       assume_isolated, thread_private, localize_arena_ints);
           },
           nb::arg("base_va"), nb::arg("size"), nb::arg("name") = "karyo_arena", nb::arg("zero_init") = false,
-          nb::arg("assume_isolated") = false, nb::arg("thread_private") = false)
+          nb::arg("assume_isolated") = false, nb::arg("thread_private") = false, nb::arg("localize_arena_ints") = false)
+      .def(
+          "promote_symbolic_stack_window",
+          [](karyo::LiftedModule& mod, uint64_t max_window_bytes, uint32_t min_accesses) {
+            return karyo::passes::promote_symbolic_stack_window(mod.module(), mod.arch(), max_window_bytes,
+                                                                min_accesses);
+          },
+          nb::arg("max_window_bytes") = 4096, nb::arg("min_accesses") = 2)
       .def("cleanup_split_phis",
            [](karyo::LiftedModule& mod) { return karyo::passes::cleanup_split_phis(mod.module()); })
       .def("strip_dead_timing", [](karyo::LiftedModule& mod) { return karyo::passes::strip_dead_timing(mod.module()); })

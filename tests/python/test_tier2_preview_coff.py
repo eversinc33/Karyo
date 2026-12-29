@@ -427,3 +427,167 @@ define i64 @sub_140001000() {
     with pytest.raises(RuntimeError, match="karyo.intrinsic.entry_reg"):
         ce_ir.emit_coff(allow_preview=True)
 
+
+def test_emit_coff_embed_const_overlay_positive_and_negative(tmp_path: Path) -> None:
+    """`emit_coff(..., embed_const_overlay=ov)` materializes referenced read-only `Constant`
+    overlay slices as private constant globals while failing closed on `Mutable`/`Volatile`
+    regions, direct writes, negative GEP offsets, and call targets."""
+    ov = karyo.OverlayMap()
+    table_bytes = bytes([0x10 + i for i in range(16)])
+    str_bytes = b"KARYO_CONST_STR\x00"
+    ov.add_const(0x140002000, table_bytes, label="const_tbl")
+    ov.add_const(0x140002040, str_bytes, label="const_str")
+    ov.add_mutable(0x140003000, b"\xAA\xBB\xCC\xDD" * 4, label="mut_data")
+    ov.add_volatile(0x140003040, b"\x11\x22\x33\x44" * 4, label="vol_data")
+    # Adjacent Constant [0x140003080, +16) followed immediately by Mutable [+16, +32)
+    ov.add_const(0x140003080, b"\x55" * 16, label="short_const")
+    ov.add_mutable(0x140003090, b"\x66" * 16, label="adj_mut")
+
+    # 1. Positive: bounded dynamic table load + string pointer passed to external call.
+    pos_ir = karyo.module_from_ir(
+        """
+declare i64 @puts_ext(i64)
+
+define i64 @sub_140001000(i8 %idx) {
+entry:
+  %z = zext i8 %idx to i64
+  %m = and i64 %z, 15
+  %taddr = add i64 5368717312, %m
+  %tptr = inttoptr i64 %taddr to ptr addrspace(1)
+  %b = load i8, ptr addrspace(1) %tptr, align 1
+  %zb = zext i8 %b to i64
+  %c = call i64 @puts_ext(i64 5368717376)
+  %r = add i64 %zb, %c
+  ret i64 %r
+}
+
+!karyo.image_bounds = !{!0}
+!karyo.reloc_vas = !{!1}
+!0 = !{i64 5368709120, i64 5368725504}
+!1 = !{i64 5368717376}
+""",
+        arch="x86_64",
+        entry_va=0x140001000,
+    )
+
+    # Without `embed_const_overlay`: both VAs remain external symbols.
+    _, syms_default = _parse_coff_symbols(pos_ir.emit_coff())
+    assert "__karyo_va_140002000" in syms_default
+    assert "__karyo_va_140002040" in syms_default
+
+    # With `embed_const_overlay=ov`: both Constant VAs are embedded as private data (zero external VA syms).
+    coff_embed = pos_ir.emit_coff(embed_const_overlay=ov)
+    _, syms_embed = _parse_coff_symbols(coff_embed)
+    assert "__karyo_va_140002000" not in syms_embed, syms_embed
+    assert "__karyo_va_140002040" not in syms_embed, syms_embed
+    assert table_bytes in coff_embed
+    assert str_bytes in coff_embed
+
+    # Function.compile_coff(..., embed_const_overlay=ov) forwards identically.
+    exe = tmp_path / "embed_pe64.exe"
+    exe.write_bytes(build_pe64_three_sections(b"\xC3" + b"\xCC" * 0x1FF, b"\x00" * 0x200))
+    proj = karyo.create(exe, tmp_path / "embed_ws", discover_functions=False)
+    proj.add_function(0x140001000, name="sub_140001000")
+    fn = proj.func(0x140001000)
+    fn.replace_ir(pos_ir)
+    out_obj = tmp_path / "embedded.obj"
+    fn_coff = fn.compile_coff(out_obj, embed_const_overlay=ov)
+    assert out_obj.read_bytes() == fn_coff
+    assert str_bytes in fn_coff
+
+    # 2. Negative: Mutable, Volatile, directly written Constant, and negative-offset VAs stay external.
+    neg_ir = karyo.module_from_ir(
+        """
+define i64 @sub_140001000(i64 %x) {
+entry:
+  %pmut = inttoptr i64 5368721408 to ptr addrspace(1)
+  %vmut = load i64, ptr addrspace(1) %pmut, align 1
+  %pvol = inttoptr i64 5368721472 to ptr addrspace(1)
+  %vvol = load i64, ptr addrspace(1) %pvol, align 1
+  %pw = inttoptr i64 5368717312 to ptr addrspace(1)
+  store i64 %x, ptr addrspace(1) %pw, align 1
+  %pneg_a = sub i64 5368717376, %x
+  %pneg = inttoptr i64 %pneg_a to ptr addrspace(1)
+  %vneg = load i8, ptr addrspace(1) %pneg, align 1
+  %zn = zext i8 %vneg to i64
+  %s1 = add i64 %vmut, %vvol
+  %s2 = add i64 %s1, %zn
+  ret i64 %s2
+}
+
+!karyo.image_bounds = !{!0}
+!0 = !{i64 5368709120, i64 5368725504}
+""",
+        arch="x86_64",
+        entry_va=0x140001000,
+    )
+    coff_neg = neg_ir.emit_coff(embed_const_overlay=ov)
+    _, syms_neg = _parse_coff_symbols(coff_neg)
+    assert "__karyo_va_140003000" in syms_neg, syms_neg
+    assert "__karyo_va_140003040" in syms_neg, syms_neg
+    assert "__karyo_va_140002000" in syms_neg, syms_neg
+    assert "__karyo_va_140002040" in syms_neg, syms_neg
+
+    # 3. Adversarial negatives: pointer-bump loop, wide dynamic load spilling past Constant into Mutable,
+    #    and `icmp` address identity check MUST all fail closed (stay external `@__karyo_va_*`).
+    adv_ir = karyo.module_from_ir(
+        """
+define i64 @sub_140001000(i64 %idx, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inc, %loop ]
+  %p = phi ptr addrspace(1) [ inttoptr (i64 5368717312 to ptr addrspace(1)), %entry ], [ %pn, %loop ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %loop ]
+  %b = load i8, ptr addrspace(1) %p, align 1
+  %zb = zext i8 %b to i64
+  %acc2 = add i64 %acc, %zb
+  %pn = getelementptr i8, ptr addrspace(1) %p, i64 1
+  %inc = add i64 %i, 1
+  %c = icmp ult i64 %inc, %n
+  br i1 %c, label %loop, label %done
+done:
+  %m = and i64 %idx, 24
+  %spill_a = add i64 5368721536, %m
+  %spill_p = inttoptr i64 %spill_a to ptr addrspace(1)
+  %spill_v = load i64, ptr addrspace(1) %spill_p, align 1
+  %res = add i64 %acc2, %spill_v
+  ret i64 %res
+}
+
+!karyo.image_bounds = !{!0}
+!0 = !{i64 5368709120, i64 5368725504}
+""",
+        arch="x86_64",
+        entry_va=0x140001000,
+    )
+    _, syms_adv = _parse_coff_symbols(adv_ir.emit_coff(embed_const_overlay=ov))
+    assert "__karyo_va_140002000" in syms_adv, syms_adv
+    assert "__karyo_va_140003080" in syms_adv, syms_adv
+
+    # 4. Call argument escaping past end of Constant slice (offset 20 on 16-byte Constant region) must fail closed.
+    adv_oob_call = karyo.module_from_ir(
+        """
+declare i64 @puts_ptr(ptr)
+define i64 @sub_140001000() {
+entry:
+  %p = inttoptr i64 5368721536 to ptr
+  %g = getelementptr i8, ptr %p, i64 20
+  %r = call i64 @puts_ptr(ptr %g)
+  ret i64 %r
+}
+
+!karyo.image_bounds = !{!0}
+!karyo.reloc_vas = !{!1}
+!0 = !{i64 5368709120, i64 5368725504}
+!1 = !{i64 5368721536}
+""",
+        arch="x86_64",
+        entry_va=0x140001000,
+    )
+    _, syms_oob = _parse_coff_symbols(adv_oob_call.emit_coff(embed_const_overlay=ov))
+    assert "__karyo_va_140003080" in syms_oob, syms_oob
+
+
+
+

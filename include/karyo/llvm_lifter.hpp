@@ -220,8 +220,12 @@ class LiftedModule {
   /// When `allow_preview` is false (default), refuses modules tainted with `!karyo.preview_stubbed`
   /// or `!karyo.trace_slice`, or containing forbidden intrinsics. When `allow_preview` is true,
   /// clones the module and stubs open sites + `clobber_reg` on the clone for decompiler preview
-  /// without mutating `*this`.
-  std::vector<uint8_t> emit_coff_object(bool allow_preview = false) const;
+  /// without mutating `*this`. When `embed_const_overlay` is non-null, materializes referenced
+  /// read-only `MemoryMutability::Constant` overlay slices as private constant globals instead of
+  /// external `@__karyo_va_*` symbols (failing closed on call targets, direct writes, negative
+  /// offsets, or non-Constant bytes).
+  std::vector<uint8_t> emit_coff_object(bool allow_preview = false,
+                                        const OverlayMap* embed_const_overlay = nullptr) const;
 
   /// True iff the module carries `!karyo.trace_slice` metadata (single-trace symbolic slice).
   bool is_trace_slice() const;

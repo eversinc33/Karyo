@@ -556,3 +556,55 @@ entry:
     assert neg.simplify_mba() == 0
     ok, err = neg.verify()
     assert ok, err
+
+
+def test_wave2_arena_ints_and_symbolic_stack_window_python_api() -> None:
+    # 1. `promote_memory_arena(..., localize_arena_ints=True)`
+    ir_arena = LiftedIR.from_ir(
+        _WIN64_HEADER
+        + """
+define i64 @arena_ints(i64 %idx) {
+entry:
+  %m = and i64 %idx, 63
+  %addr = add i64 %m, 87960930222080
+  %p = inttoptr i64 %addr to ptr addrspace(1)
+  store i64 42, ptr addrspace(1) %p, align 8
+  %v = load i64, ptr addrspace(1) %p, align 8
+  ret i64 %v
+}
+""",
+        arch="x86_64",
+    )
+    assert ir_arena.promote_memory_arena(
+        0x500000000000, 4096, assume_isolated=True, localize_arena_ints=True
+    ) > 0
+    assert ir_arena.verify()[0]
+    assert "store i64 42, ptr addrspace(1)" not in ir_arena.text
+    assert "load i64, ptr addrspace(1)" not in ir_arena.text
+
+    # 2. `ir.promote_symbolic_stack_window()` + `passes.PromoteSymbolicStackWindow` in `run_passes`
+    sym_ir_txt = (
+        _WIN64_HEADER
+        + """
+define i64 @sym_win(i64 %sp, i64 %x) {
+entry:
+  %p0 = add i64 %sp, -8
+  %ptr0 = inttoptr i64 %p0 to ptr addrspace(1)
+  store i64 %x, ptr addrspace(1) %ptr0, align 1
+  %v = load i64, ptr addrspace(1) %ptr0, align 1
+  %r = add i64 %v, 1
+  ret i64 %r
+}
+"""
+    )
+    ir1 = LiftedIR.from_ir(sym_ir_txt, arch="x86_64")
+    assert ir1.promote_symbolic_stack_window(max_window_bytes=256, min_accesses=2) == 2
+    assert ir1.verify()[0]
+    assert "%karyo_symwin = alloca [8 x i8]" in ir1.text
+
+    ir2 = LiftedIR.from_ir(sym_ir_txt, arch="x86_64")
+    ir2.run_passes([passes.PromoteSymbolicStackWindow(max_window_bytes=256, min_accesses=2), passes.SROA, passes.DCE])
+    assert ir2.verify()[0]
+    assert "alloca" not in ir2.text
+    assert smt.verify_equiv(LiftedIR.from_ir(sym_ir_txt, arch="x86_64"), ir2).equivalent
+

@@ -67,6 +67,7 @@ StripDeadTiming = PassSpec("strip_dead_timing")
 StripSiteBundles = PassSpec("strip_site_bundles")
 StubOpenSitesForPreview = PassSpec("stub_open_sites_for_preview")
 ProveLoopInvariants = PassSpec("prove_loop_invariants")
+PromoteSymbolicStackWindow = PassSpec("promote_symbolic_stack_window")
 
 # Common LLVM passes
 Mem2Reg = PassSpec("mem2reg")

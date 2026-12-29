@@ -112,9 +112,12 @@ class Function:
         out_path: Optional[Union[str, Path]] = None,
         *,
         allow_preview: bool = False,
+        embed_const_overlay: Optional[OverlayMap] = None,
     ) -> bytes:
         ir = self.load_ir() or self.lift()
-        return ir.emit_coff(out_path, allow_preview=allow_preview)
+        return ir.emit_coff(
+            out_path, allow_preview=allow_preview, embed_const_overlay=embed_const_overlay
+        )
 
     def resolve_indirect_jumps(
         self,

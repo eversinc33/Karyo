@@ -1013,7 +1013,7 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
 }
 
 uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t size, const std::string& alloca_name,
-                              bool zero_init, bool assume_isolated, bool thread_private) {
+                              bool zero_init, bool assume_isolated, bool thread_private, bool localize_arena_ints) {
   if (size == 0) return 0;
   uint32_t promoted = 0;
   llvm::LLVMContext& ctx = mod.getContext();
@@ -1022,6 +1022,13 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
   auto* i8_ty = llvm::Type::getInt8Ty(ctx);
   auto* i64_ty = llvm::Type::getInt64Ty(ctx);
   auto* iptr_ty = llvm::Type::getIntNTy(ctx, ptr_bits);
+
+  auto mask_va_g = [&](uint64_t v) -> uint64_t {
+    return (arch == Arch::X86) ? (v & static_cast<uint64_t>(~uint32_t{0})) : v;
+  };
+  const uint64_t addr_max = (ptr_bits == 32) ? static_cast<uint64_t>(~uint32_t{0}) : ~uint64_t{0};
+  const uint64_t base_masked_g = mask_va_g(base_va);
+  const bool arena_no_wrap = (static_cast<uint64_t>(size) - 1ULL) <= (addr_max - base_masked_g);
 
   for (auto& F : mod) {
     if (F.isDeclaration()) continue;
@@ -1234,8 +1241,152 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
       }
     }
 
+    auto is_arena_int_const = [&](llvm::Value* v, uint64_t& out_off) -> bool {
+      if (!localize_arena_ints || !arena_no_wrap) return false;
+      auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(v);
+      if (!ci || ci->getBitWidth() != ptr_bits) return false;
+      const uint64_t va = mask_va(ci->getZExtValue());
+      if (va < base_masked || (va - base_masked) >= size) return false;
+      out_off = va - base_masked;
+      return true;
+    };
+    // Whitelist strictly address-propagating instructions (plus isolated local-alloca spills)
+    // and verify downstream dataflow never feeds bit-level/ordering/escaping consumers.
+    auto is_rewritable_arena_int_op = [&](const llvm::Instruction& I, unsigned oi) -> bool {
+      if (llvm::isa<llvm::PHINode>(&I)) return true;
+      if (llvm::isa<llvm::SelectInst>(&I)) return oi == 1 || oi == 2;
+      if (llvm::isa<llvm::IntToPtrInst>(&I)) return oi == 0;
+      if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+        const unsigned opc = bo->getOpcode();
+        if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub) return true;
+        if (opc == llvm::Instruction::Or) {
+          const auto* pdi = llvm::dyn_cast<llvm::PossiblyDisjointInst>(bo);
+          return pdi && pdi->isDisjoint();
+        }
+        return false;
+      }
+      if (assume_isolated) {
+        if (const auto* si = llvm::dyn_cast<llvm::StoreInst>(&I); si && oi == 0 && si->getPointerAddressSpace() == 0) {
+          const llvm::Value* root_p = si->getPointerOperand()->stripPointerCasts();
+          while (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(root_p)) {
+            root_p = gep->getPointerOperand()->stripPointerCasts();
+          }
+          return llvm::isa<llvm::AllocaInst>(root_p);
+        }
+      }
+      return false;
+    };
+    auto ptr_cone_is_safe = [&](const llvm::Instruction* ptr_root) -> bool {
+      llvm::SmallVector<const llvm::Value*, 16> pwork{ptr_root};
+      llvm::SmallPtrSet<const llvm::Value*, 32> pseen{ptr_root};
+      while (!pwork.empty()) {
+        const llvm::Value* pv = pwork.pop_back_val();
+        for (const llvm::Use& pu : pv->uses()) {
+          const llvm::User* pU = pu.getUser();
+          if (const auto* li = llvm::dyn_cast<llvm::LoadInst>(pU)) {
+            if (pu.getOperandNo() != li->getPointerOperandIndex()) return false;
+          } else if (const auto* si = llvm::dyn_cast<llvm::StoreInst>(pU)) {
+            if (pu.getOperandNo() != si->getPointerOperandIndex()) return false;
+          } else if (const auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(pU)) {
+            if (pu.getOperandNo() != rmw->getPointerOperandIndex()) return false;
+          } else if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(pU)) {
+            if (pu.getOperandNo() != 0) return false;
+            if (pseen.insert(gep).second) pwork.push_back(gep);
+          } else if (llvm::isa<llvm::BitCastOperator>(pU)) {
+            if (pseen.insert(pU).second) pwork.push_back(pU);
+          } else if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(pU)) {
+            if (pu.getOperandNo() == 0) return false;
+            if (pseen.insert(sel).second) pwork.push_back(sel);
+          } else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(pU)) {
+            if (pseen.insert(phi).second) pwork.push_back(phi);
+          } else {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+    auto arena_int_cone_is_safe = [&](const llvm::Instruction* root) -> bool {
+      llvm::SmallVector<const llvm::Instruction*, 16> work{root};
+      llvm::SmallPtrSet<const llvm::Instruction*, 32> seen{root};
+      while (!work.empty()) {
+        const llvm::Instruction* cur = work.pop_back_val();
+        if (llvm::isa<llvm::IntToPtrInst>(cur)) {
+          if (!ptr_cone_is_safe(cur)) return false;
+          continue;
+        }
+        if (llvm::isa<llvm::StoreInst>(cur)) continue;
+        for (const llvm::User* u : cur->users()) {
+          const auto* ui = llvm::dyn_cast<llvm::Instruction>(u);
+          if (!ui) return false;
+          if (llvm::isa<llvm::IntToPtrInst>(ui)) {
+            if (!ptr_cone_is_safe(ui)) return false;
+            continue;
+          }
+          if (llvm::isa<llvm::PHINode>(ui)) {
+            if (seen.insert(ui).second) work.push_back(ui);
+            continue;
+          }
+          if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(ui)) {
+            if (sel->getCondition() == cur) return false;
+            if (seen.insert(ui).second) work.push_back(ui);
+            continue;
+          }
+          if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(ui)) {
+            const unsigned opc = bo->getOpcode();
+            if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub) {
+              if (seen.insert(ui).second) work.push_back(ui);
+              continue;
+            }
+            if (opc == llvm::Instruction::Or) {
+              const auto* pdi = llvm::dyn_cast<llvm::PossiblyDisjointInst>(bo);
+              if (pdi && pdi->isDisjoint()) {
+                if (seen.insert(ui).second) work.push_back(ui);
+                continue;
+              }
+            }
+            return false;
+          }
+          if (assume_isolated) {
+            if (const auto* si = llvm::dyn_cast<llvm::StoreInst>(ui);
+                si && si->getValueOperand() == cur && si->getPointerAddressSpace() == 0) {
+              const llvm::Value* root_p = si->getPointerOperand()->stripPointerCasts();
+              while (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(root_p)) {
+                root_p = gep->getPointerOperand()->stripPointerCasts();
+              }
+              if (llvm::isa<llvm::AllocaInst>(root_p)) continue;
+            }
+          }
+          return false;
+        }
+      }
+      return true;
+    };
+    std::vector<std::pair<llvm::Instruction*, unsigned>> arena_int_uses;
+    if (localize_arena_ints && arena_no_wrap) {
+      for (auto& BB : F) {
+        for (auto& I : BB) {
+          if (handled_mem.contains(&I)) continue;
+          const unsigned nops = I.getNumOperands();
+          bool checked_cone = false;
+          bool cone_ok = false;
+          for (unsigned oi = 0; oi < nops; ++oi) {
+            if (!is_rewritable_arena_int_op(I, oi)) continue;
+            uint64_t off = 0;
+            if (!is_arena_int_const(I.getOperand(oi), off)) continue;
+            if (!checked_cone) {
+              cone_ok = arena_int_cone_is_safe(&I);
+              checked_cone = true;
+            }
+            if (cone_ok) arena_int_uses.emplace_back(&I, oi);
+          }
+        }
+      }
+    }
+    const bool has_arena_int_consts = !arena_int_uses.empty();
+
     if (loads_to_promote.empty() && stores_to_promote.empty() && rmws_to_promote.empty() &&
-        select_loads_to_split.empty() && select_stores_to_split.empty()) {
+        select_loads_to_split.empty() && select_stores_to_split.empty() && !has_arena_int_consts) {
       if (thread_private && arena_alloca) {
         promoted += lower_private_alloca_atomic_rmws(F, arena_alloca, /*force_thread_private=*/true);
       }
@@ -1489,6 +1640,70 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
       emit_store_arm(f_bb, f_int, sp.f_extra);
       si->eraseFromParent();
       ++promoted;
+    }
+
+    if (localize_arena_ints && arena_no_wrap && has_arena_int_consts) {
+      llvm::AllocaInst* aa = get_or_create_arena_alloca();
+      auto ins_pt = F.getEntryBlock().getFirstInsertionPt();
+      while (ins_pt != F.getEntryBlock().end() && llvm::isa<llvm::AllocaInst>(&*ins_pt)) {
+        ++ins_pt;
+      }
+      llvm::IRBuilder<> eb(&F.getEntryBlock(), ins_pt);
+      llvm::Value* arena_base_int = eb.CreatePtrToInt(aa, iptr_ty, aa->getName() + ".base");
+      std::unordered_map<uint64_t, llvm::Value*> off_vals;
+      off_vals.emplace(0ULL, arena_base_int);
+      auto get_arena_int = [&](uint64_t off) -> llvm::Value* {
+        auto it = off_vals.find(off);
+        if (it != off_vals.end()) return it->second;
+        llvm::IRBuilder<> ob(llvm::cast<llvm::Instruction>(arena_base_int)->getNextNode());
+        llvm::Value* v = ob.CreateAdd(arena_base_int, llvm::ConstantInt::get(iptr_ty, off));
+        off_vals.emplace(off, v);
+        return v;
+      };
+
+      llvm::SmallVector<llvm::Instruction*, 16> sanitize_work;
+      llvm::SmallPtrSet<llvm::Instruction*, 32> sanitize_seen;
+      for (auto [inst, oi] : arena_int_uses) {
+        uint64_t off = 0;
+        if (!is_arena_int_const(inst->getOperand(oi), off)) continue;
+        inst->setOperand(oi, get_arena_int(off));
+        ++promoted;
+        if (sanitize_seen.insert(inst).second) sanitize_work.push_back(inst);
+      }
+
+      // Transitively strip `nuw`/`nsw` on `add`/`sub` and convert `or disjoint` to `add` across
+      // all instructions derived from rewritten arena address values.
+      std::vector<llvm::BinaryOperator*> disj_ors;
+      while (!sanitize_work.empty()) {
+        llvm::Instruction* cur = sanitize_work.pop_back_val();
+        if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
+          const unsigned opc = bo->getOpcode();
+          if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub) {
+            bo->setHasNoUnsignedWrap(false);
+            bo->setHasNoSignedWrap(false);
+          } else if (opc == llvm::Instruction::Or) {
+            disj_ors.push_back(bo);
+          }
+        }
+        for (llvm::User* u : cur->users()) {
+          if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u)) {
+            if (llvm::isa<llvm::PHINode>(ui) || llvm::isa<llvm::SelectInst>(ui) ||
+                llvm::isa<llvm::BinaryOperator>(ui)) {
+              if (sanitize_seen.insert(ui).second) sanitize_work.push_back(ui);
+            }
+          }
+        }
+      }
+      for (llvm::BinaryOperator* bo : disj_ors) {
+        llvm::IRBuilder<> B(bo);
+        llvm::Value* new_add = B.CreateAdd(bo->getOperand(0), bo->getOperand(1));
+        bo->replaceAllUsesWith(new_add);
+        bo->eraseFromParent();
+      }
+
+      ir::AllocaProvenanceOptions prov_opts;
+      prov_opts.max_bounded_offset = size;
+      promoted += attach_provenance_alloca_accesses(F, aa, arch, prov_opts);
     }
 
     if (thread_private && arena_alloca) {

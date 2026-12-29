@@ -390,123 +390,128 @@ uint32_t cleanup_split_phis(llvm::Module& mod, llvm::FunctionAnalysisManager* fa
       if (!DT.isReachableFromEntry(&bb)) continue;
       for (auto& I : bb) {
         auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(&I);
-        if (!bo || bo->getOpcode() != llvm::Instruction::Or || !bo->getType()->isIntegerTy(64)) {
+        if (!bo || bo->getOpcode() != llvm::Instruction::Or || !bo->getType()->isIntegerTy()) {
           continue;
         }
-        llvm::Value* lo_base = nullptr;
-        uint64_t lo_mask = 0;
-        llvm::Value* hi_val = nullptr;
-        if (match_masked(bo->getOperand(0), lo_base, lo_mask) && lo_mask == kLow32Mask) {
-          hi_val = bo->getOperand(1);
-        } else if (match_masked(bo->getOperand(1), lo_base, lo_mask) && lo_mask == kLow32Mask) {
-          hi_val = bo->getOperand(0);
-        } else {
-          continue;
-        }
+        const unsigned bw = bo->getType()->getIntegerBitWidth();
+        if (bw < 2 || bw > 64) continue;
+        const uint64_t full_mask = (bw == 64) ? ~uint64_t{0} : ((uint64_t{1} << bw) - 1ULL);
 
-        if (auto* p_lo = llvm::dyn_cast<llvm::PHINode>(lo_base)) {
-          if (auto* p_hi = llvm::dyn_cast<llvm::PHINode>(hi_val)) {
-            if (p_lo->getParent() == p_hi->getParent() &&
-                p_lo->getNumIncomingValues() == p_hi->getNumIncomingValues()) {
-              bool all_match = true;
-              for (unsigned i = 0; i < p_lo->getNumIncomingValues(); ++i) {
-                llvm::BasicBlock* inc_bb = p_lo->getIncomingBlock(i);
-                llvm::Value* v_lo = p_lo->getIncomingValue(i);
-                llvm::Value* v_hi = p_hi->getIncomingValueForBlock(inc_bb);
-                if (!v_hi) {
+        for (int side = 0; side < 2; ++side) {
+          llvm::Value* lo_base = nullptr;
+          uint64_t lo_mask = 0;
+          if (!match_masked(bo->getOperand(side), lo_base, lo_mask)) continue;
+          lo_mask &= full_mask;
+          if (lo_mask == 0 || lo_mask == full_mask) continue;
+          const uint64_t hi_mask = full_mask ^ lo_mask;
+          llvm::Value* hi_val = bo->getOperand(1 - side);
+
+          if (auto* p_lo = llvm::dyn_cast<llvm::PHINode>(lo_base)) {
+            if (auto* p_hi = llvm::dyn_cast<llvm::PHINode>(hi_val)) {
+              if (p_lo->getParent() == p_hi->getParent() &&
+                  p_lo->getNumIncomingValues() == p_hi->getNumIncomingValues()) {
+                bool all_match = true;
+                for (unsigned i = 0; i < p_lo->getNumIncomingValues(); ++i) {
+                  llvm::BasicBlock* inc_bb = p_lo->getIncomingBlock(i);
+                  llvm::Value* v_lo = p_lo->getIncomingValue(i);
+                  llvm::Value* v_hi = p_hi->getIncomingValueForBlock(inc_bb);
+                  if (!v_hi) {
+                    all_match = false;
+                    break;
+                  }
+                  auto* c_lo = llvm::dyn_cast<llvm::ConstantInt>(v_lo);
+                  auto* c_hi = llvm::dyn_cast<llvm::ConstantInt>(v_hi);
+                  if (c_lo && c_hi &&
+                      (c_hi->getZExtValue() & full_mask) == ((c_lo->getZExtValue() & full_mask) & hi_mask)) {
+                    continue;
+                  }
+                  llvm::Value* h_base = nullptr;
+                  uint64_t h_mask = 0;
+                  if (match_masked(v_hi, h_base, h_mask) && (h_mask & full_mask) == hi_mask && h_base == v_lo) {
+                    continue;
+                  }
                   all_match = false;
                   break;
                 }
-                auto* c_lo = llvm::dyn_cast<llvm::ConstantInt>(v_lo);
-                auto* c_hi = llvm::dyn_cast<llvm::ConstantInt>(v_hi);
-                if (c_lo && c_hi && c_hi->getZExtValue() == (c_lo->getZExtValue() & kHigh32Mask)) {
-                  continue;
+                if (all_match) {
+                  bo->replaceAllUsesWith(p_lo);
+                  bo->eraseFromParent();
+                  return true;
                 }
-                llvm::Value* h_base = nullptr;
-                uint64_t h_mask = 0;
-                if (match_masked(v_hi, h_base, h_mask) && h_mask == kHigh32Mask && h_base == v_lo) {
-                  continue;
-                }
-                all_match = false;
-                break;
-              }
-              if (all_match) {
-                bo->replaceAllUsesWith(p_lo);
-                bo->eraseFromParent();
-                return true;
               }
             }
           }
-        }
 
-        if (auto* s_hi = llvm::dyn_cast<llvm::SelectInst>(hi_val)) {
-          if (auto* p_lo = llvm::dyn_cast<llvm::PHINode>(lo_base)) {
-            if (p_lo->getNumIncomingValues() == 2 && DT.isReachableFromEntry(p_lo->getParent())) {
-              llvm::SelectInst* s_lo = nullptr;
-              llvm::BasicBlock* init_bb = nullptr;
-              llvm::BasicBlock* back_bb = nullptr;
-              for (unsigned i = 0; i < 2; ++i) {
-                llvm::Value* inc = p_lo->getIncomingValue(i);
-                llvm::BasicBlock* inc_bb = p_lo->getIncomingBlock(i);
-                if (inc == bo) {
-                  back_bb = inc_bb;
-                } else if (auto* sl = llvm::dyn_cast<llvm::SelectInst>(inc)) {
-                  s_lo = sl;
-                  init_bb = inc_bb;
+          if (auto* s_hi = llvm::dyn_cast<llvm::SelectInst>(hi_val)) {
+            if (auto* p_lo = llvm::dyn_cast<llvm::PHINode>(lo_base)) {
+              if (p_lo->getNumIncomingValues() == 2 && DT.isReachableFromEntry(p_lo->getParent())) {
+                llvm::SelectInst* s_lo = nullptr;
+                llvm::BasicBlock* init_bb = nullptr;
+                llvm::BasicBlock* back_bb = nullptr;
+                for (unsigned i = 0; i < 2; ++i) {
+                  llvm::Value* inc = p_lo->getIncomingValue(i);
+                  llvm::BasicBlock* inc_bb = p_lo->getIncomingBlock(i);
+                  if (inc == bo) {
+                    back_bb = inc_bb;
+                  } else if (auto* sl = llvm::dyn_cast<llvm::SelectInst>(inc)) {
+                    s_lo = sl;
+                    init_bb = inc_bb;
+                  }
                 }
-              }
-              llvm::BasicBlock* header = p_lo->getParent();
-              bool valid_loop_merge = false;
-              if (back_bb != nullptr && init_bb != nullptr && s_lo != nullptr &&
-                  s_lo->getCondition() == s_hi->getCondition() && DT.dominates(header, back_bb) &&
-                  !DT.dominates(header, init_bb) && s_lo->getParent() != header && DT.dominates(s_lo, p_lo) &&
-                  DT.dominates(s_lo, bo)) {
-                // Compute the natural loop for backedge back_bb -> header:
-                // {header} U {B : B can reach back_bb without passing through header}.
-                std::unordered_set<llvm::BasicBlock*> loop_blocks;
-                loop_blocks.insert(header);
-                if (back_bb != header) {
-                  std::queue<llvm::BasicBlock*> work;
-                  loop_blocks.insert(back_bb);
-                  work.push(back_bb);
-                  while (!work.empty()) {
-                    llvm::BasicBlock* cur = work.front();
-                    work.pop();
-                    for (llvm::BasicBlock* pred : llvm::predecessors(cur)) {
-                      if (loop_blocks.insert(pred).second) {
-                        work.push(pred);
+                llvm::BasicBlock* header = p_lo->getParent();
+                bool valid_loop_merge = false;
+                if (back_bb != nullptr && init_bb != nullptr && s_lo != nullptr &&
+                    s_lo->getCondition() == s_hi->getCondition() && DT.dominates(header, back_bb) &&
+                    !DT.dominates(header, init_bb) && s_lo->getParent() != header && DT.dominates(s_lo, p_lo) &&
+                    DT.dominates(s_lo, bo)) {
+                  // Compute the natural loop for backedge back_bb -> header:
+                  // {header} U {B : B can reach back_bb without passing through header}.
+                  std::unordered_set<llvm::BasicBlock*> loop_blocks;
+                  loop_blocks.insert(header);
+                  if (back_bb != header) {
+                    std::queue<llvm::BasicBlock*> work;
+                    loop_blocks.insert(back_bb);
+                    work.push(back_bb);
+                    while (!work.empty()) {
+                      llvm::BasicBlock* cur = work.front();
+                      work.pop();
+                      for (llvm::BasicBlock* pred : llvm::predecessors(cur)) {
+                        if (loop_blocks.insert(pred).second) {
+                          work.push(pred);
+                        }
                       }
                     }
                   }
+                  auto is_loop_invariant = [&](llvm::Value* v) -> bool {
+                    auto* inst = llvm::dyn_cast<llvm::Instruction>(v);
+                    if (!inst) return true;
+                    return !loop_blocks.contains(inst->getParent()) && DT.dominates(inst, header);
+                  };
+                  valid_loop_merge = loop_blocks.contains(back_bb) && !loop_blocks.contains(init_bb) &&
+                                     is_loop_invariant(s_lo) && is_loop_invariant(s_lo->getCondition()) &&
+                                     is_loop_invariant(s_lo->getTrueValue());
                 }
-                auto is_loop_invariant = [&](llvm::Value* v) -> bool {
-                  auto* inst = llvm::dyn_cast<llvm::Instruction>(v);
-                  if (!inst) return true;
-                  return !loop_blocks.contains(inst->getParent()) && DT.dominates(inst, header);
-                };
-                valid_loop_merge = loop_blocks.contains(back_bb) && !loop_blocks.contains(init_bb) &&
-                                   is_loop_invariant(s_lo) && is_loop_invariant(s_lo->getCondition()) &&
-                                   is_loop_invariant(s_lo->getTrueValue());
-              }
-              if (valid_loop_merge) {
-                llvm::Value* ht_base = nullptr;
-                uint64_t ht_mask = 0;
-                auto* c_lof = llvm::dyn_cast<llvm::ConstantInt>(s_lo->getFalseValue());
-                auto* c_hif = llvm::dyn_cast<llvm::ConstantInt>(s_hi->getFalseValue());
-                if (match_masked(s_hi->getTrueValue(), ht_base, ht_mask) && ht_mask == kHigh32Mask &&
-                    ht_base == s_lo->getTrueValue() && c_lof && c_hif && (c_lof->getZExtValue() & kHigh32Mask) == 0 &&
-                    (c_hif->getZExtValue() & kLow32Mask) == 0) {
-                  uint64_t full_c = c_hif->getZExtValue() | c_lof->getZExtValue();
-                  llvm::IRBuilder<> ib(s_lo);
-                  llvm::Value* merged =
-                      ib.CreateSelect(s_lo->getCondition(), s_lo->getTrueValue(), ib.getInt64(full_c));
-                  bo->replaceAllUsesWith(merged);
-                  bo->eraseFromParent();
-                  if (p_lo->hasOneUse()) {
-                    p_lo->replaceAllUsesWith(merged);
-                    p_lo->eraseFromParent();
+                if (valid_loop_merge) {
+                  llvm::Value* ht_base = nullptr;
+                  uint64_t ht_mask = 0;
+                  auto* c_lof = llvm::dyn_cast<llvm::ConstantInt>(s_lo->getFalseValue());
+                  auto* c_hif = llvm::dyn_cast<llvm::ConstantInt>(s_hi->getFalseValue());
+                  if (match_masked(s_hi->getTrueValue(), ht_base, ht_mask) && (ht_mask & full_mask) == hi_mask &&
+                      ht_base == s_lo->getTrueValue() && c_lof && c_hif &&
+                      ((c_lof->getZExtValue() & full_mask) & hi_mask) == 0 &&
+                      ((c_hif->getZExtValue() & full_mask) & lo_mask) == 0) {
+                    uint64_t full_c = ((c_hif->getZExtValue() | c_lof->getZExtValue()) & full_mask);
+                    llvm::IRBuilder<> ib(s_lo);
+                    llvm::Value* merged = ib.CreateSelect(s_lo->getCondition(), s_lo->getTrueValue(),
+                                                          llvm::ConstantInt::get(bo->getType(), full_c));
+                    bo->replaceAllUsesWith(merged);
+                    bo->eraseFromParent();
+                    if (p_lo->hasOneUse()) {
+                      p_lo->replaceAllUsesWith(merged);
+                      p_lo->eraseFromParent();
+                    }
+                    return true;
                   }
-                  return true;
                 }
               }
             }

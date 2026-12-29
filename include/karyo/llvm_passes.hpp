@@ -58,9 +58,18 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nul
 uint32_t promote_stack(llvm::Module& mod, Arch arch);
 
 /// Promotes target-memory (`addrspace(1)`) loads/stores/RMWs within `[base_va, base_va + size)` into a local alloca.
+/// When `localize_arena_ints` is true, also rewrites in-range `ConstantInt` operands (skipping switch cases,
+/// `@karyo.*` intrinsics, operand bundles, and `ImmArg`s) to `(ptrtoint %arena) + off` and attaches provenance
+/// accesses.
 uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t size,
                               const std::string& alloca_name = "karyo_arena", bool zero_init = false,
-                              bool assume_isolated = false, bool thread_private = false);
+                              bool assume_isolated = false, bool thread_private = false,
+                              bool localize_arena_ints = false);
+
+/// Promotes a constant-offset `addrspace(1)` window rooted at an entry-dominating symbolic integer base
+/// into a local `addrspace(0)` alloca with exact non-speculative byte-level entry init and exit writeback.
+uint32_t promote_symbolic_stack_window(llvm::Module& mod, Arch arch, uint64_t max_window_bytes = 4096,
+                                       uint32_t min_accesses = 2);
 
 /// Sound escape-aware intra-block byte-granular store-to-load forwarding for non-escaping allocas.
 uint32_t forward_alloca_loads(llvm::Module& mod);
@@ -544,318 +553,27 @@ struct ProveLoopInvariantsPass : llvm::PassInfoMixin<ProveLoopInvariantsPass> {
   }
 };
 
-namespace detail {
-
-inline bool parse_pass_params(llvm::StringRef name, llvm::StringRef& base_out,
-                              llvm::SmallVectorImpl<std::pair<llvm::StringRef, llvm::StringRef>>& kv_out) {
-  kv_out.clear();
-  size_t lt = name.find('<');
-  if (lt == llvm::StringRef::npos) {
-    if (name.contains('>')) return false;
-    base_out = name;
-    return true;
+struct PromoteSymbolicStackWindowPass : llvm::PassInfoMixin<PromoteSymbolicStackWindowPass> {
+  Arch arch = Arch::X86_64;
+  uint64_t max_window_bytes = 4096;
+  uint32_t min_accesses = 2;
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::promote_symbolic_stack_window(mod, arch, max_window_bytes, min_accesses) == 0) {
+      return llvm::PreservedAnalyses::all();
+    }
+    llvm::PreservedAnalyses pa;
+    pa.preserveSet<llvm::CFGAnalyses>();
+    return pa;
   }
-  if (!name.ends_with(">")) return false;
-  base_out = name.slice(0, lt);
-  llvm::StringRef body = name.slice(lt + 1, name.size() - 1);
-  if (body.empty() || body.ends_with(";") || body.contains('<') || body.contains('>')) return false;
-  while (!body.empty()) {
-    auto [item, rest] = body.split(';');
-    body = rest;
-    size_t eq = item.find('=');
-    if (eq == llvm::StringRef::npos) return false;
-    llvm::StringRef k = item.slice(0, eq);
-    llvm::StringRef v = item.slice(eq + 1, item.size());
-    if (k.empty() || v.empty() || v.contains('=')) return false;
-    kv_out.emplace_back(k, v);
-  }
-  return true;
-}
-
-}  // namespace detail
+};
 
 /// Returns true if `name` is a registered Karyo module-level `PassInfoMixin` pass name.
-inline bool is_karyo_pass_name(llvm::StringRef name) {
-  llvm::StringRef base = name.split('<').first;
-  return base == "overlay_fold" || base == "fold_luts" || base == "stack_promote" || base == "partial_reg_cleanup" ||
-         base == "path_specialize" || base == "mba_simplify" || base == "branch_cond_prop" ||
-         base == "finite_set_prop" || base == "flag_compare_fold" || base == "cobra_mba" || base == "smt_opaque_pred" ||
-         base == "smt_branch_cmp" || base == "smt_indirect_br" || base == "cleanup_split_phis" ||
-         base == "forward_alloca_loads" || base == "dead_alloca_stores" || base == "dead_alloca" ||
-         base == "localize_stack_frame" || base == "compact_stack_frame" || base == "scalarize_allocas" ||
-         base == "prune_dead_clobber_ranges" || base == "prune_covered_switches" ||
-         base == "canonicalize_constant_calls" || base == "strip_dead_timing" || base == "strip_site_bundles" ||
-         base == "stub_open_sites_for_preview" || base == "prove_loop_invariants";
-}
+bool is_karyo_pass_name(llvm::StringRef name);
 
 /// Register all Karyo `PassInfoMixin` passes on an LLVM `PassBuilder` so they compose natively
 /// with standard LLVM NewPM pipelines and share cached `ModuleAnalysisManager`/`FunctionAnalysisManager`
 /// analyses.
-inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const OverlayMap* overlay = nullptr) {
-  pb.registerPipelineParsingCallback([arch, overlay](llvm::StringRef name, llvm::ModulePassManager& mpm,
-                                                     llvm::ArrayRef<llvm::PassBuilder::PipelineElement>) {
-    llvm::StringRef base;
-    llvm::SmallVector<std::pair<llvm::StringRef, llvm::StringRef>, 8> params;
-    if (!detail::parse_pass_params(name, base, params)) {
-      return false;
-    }
-
-    if (base == "overlay_fold") {
-      OverlayFoldPass pass{{}, arch, overlay};
-      for (const auto& [k, v] : params) {
-        if (k == "trust_const") {
-          if (v == "1") {
-            pass.trust_const = true;
-          } else if (v == "0") {
-            pass.trust_const = false;
-          } else {
-            return false;
-          }
-        } else {
-          return false;
-        }
-      }
-      mpm.addPass(std::move(pass));
-      return true;
-    }
-    if (base == "fold_luts") {
-      FoldLutsPass pass{{}, arch, overlay};
-      for (const auto& [k, v] : params) {
-        if (k == "max_combos") {
-          if (v.getAsInteger(10, pass.max_combos) || pass.max_combos == 0) return false;
-        } else if (k == "trust_const") {
-          if (v == "1") {
-            pass.trust_const = true;
-          } else if (v == "0") {
-            pass.trust_const = false;
-          } else {
-            return false;
-          }
-        } else {
-          return false;
-        }
-      }
-      mpm.addPass(std::move(pass));
-      return true;
-    }
-    if (base == "stack_promote") {
-      if (!params.empty()) return false;
-      mpm.addPass(StackPromotePass{{}, arch});
-      return true;
-    }
-    if (base == "partial_reg_cleanup") {
-      if (!params.empty()) return false;
-      mpm.addPass(PartialRegCleanupPass{});
-      return true;
-    }
-    if (base == "path_specialize") {
-      PathSpecializePass pass{{}, arch, overlay};
-      for (const auto& [k, v] : params) {
-        if (k == "max_hops") {
-          if (v.getAsInteger(10, pass.max_hops)) return false;
-        } else if (k == "max_iters") {
-          if (v.getAsInteger(10, pass.max_iters)) return false;
-        } else {
-          return false;
-        }
-      }
-      mpm.addPass(std::move(pass));
-      return true;
-    }
-    if (base == "mba_simplify") {
-      if (!params.empty()) return false;
-      mpm.addPass(MBASimplifyPass{});
-      return true;
-    }
-    if (base == "branch_cond_prop") {
-      if (!params.empty()) return false;
-      mpm.addPass(BranchCondPropPass{});
-      return true;
-    }
-    if (base == "finite_set_prop") {
-      if (!params.empty()) return false;
-      mpm.addPass(FiniteSetPropPass{});
-      return true;
-    }
-    if (base == "flag_compare_fold") {
-      if (!params.empty()) return false;
-      mpm.addPass(FlagCompareFoldPass{});
-      return true;
-    }
-    if (base == "cobra_mba") {
-      CoBRAMBAPass pass{};
-      for (const auto& [k, v] : params) {
-        if (k == "verify_smt") {
-          if (v == "1") {
-            pass.verify_smt = true;
-          } else if (v == "0") {
-            pass.verify_smt = false;
-          } else {
-            return false;
-          }
-        } else if (k == "max_vars") {
-          if (v.getAsInteger(10, pass.max_vars)) return false;
-        } else if (k == "min_ast_size") {
-          if (v.getAsInteger(10, pass.min_ast_size)) return false;
-        } else if (k == "total_timeout_ms") {
-          if (v.getAsInteger(10, pass.total_timeout_ms)) return false;
-        } else if (k == "max_exprs") {
-          if (v.getAsInteger(10, pass.max_exprs)) return false;
-        } else {
-          return false;
-        }
-      }
-      mpm.addPass(std::move(pass));
-      return true;
-    }
-    if (base == "smt_opaque_pred") {
-      SmtOpaquePredPass pass{{}, arch, overlay};
-      for (const auto& [k, v] : params) {
-        if (k == "timeout_ms") {
-          if (v.getAsInteger(10, pass.timeout_ms)) return false;
-        } else {
-          return false;
-        }
-      }
-      mpm.addPass(std::move(pass));
-      return true;
-    }
-    if (base == "smt_branch_cmp") {
-      SmtBranchCmpPass pass{{}, arch, overlay};
-      for (const auto& [k, v] : params) {
-        if (k == "timeout_ms") {
-          if (v.getAsInteger(10, pass.timeout_ms)) return false;
-        } else {
-          return false;
-        }
-      }
-      mpm.addPass(std::move(pass));
-      return true;
-    }
-    if (base == "smt_indirect_br") {
-      SmtIndirectBrPass pass{{}, arch, overlay};
-      for (const auto& [k, v] : params) {
-        if (k == "max_targets") {
-          if (v.getAsInteger(10, pass.max_targets)) return false;
-        } else if (k == "timeout_ms") {
-          if (v.getAsInteger(10, pass.timeout_ms)) return false;
-        } else {
-          return false;
-        }
-      }
-      mpm.addPass(std::move(pass));
-      return true;
-    }
-    if (base == "cleanup_split_phis") {
-      if (!params.empty()) return false;
-      mpm.addPass(CleanupSplitPhisPass{});
-      return true;
-    }
-    if (base == "forward_alloca_loads") {
-      if (!params.empty()) return false;
-      mpm.addPass(ForwardAllocaLoadsPass{});
-      return true;
-    }
-    if (base == "dead_alloca_stores") {
-      if (!params.empty()) return false;
-      mpm.addPass(DeadAllocaStoresPass{});
-      return true;
-    }
-    if (base == "dead_alloca") {
-      if (!params.empty()) return false;
-      mpm.addPass(DeadAllocaPass{});
-      return true;
-    }
-    if (base == "localize_stack_frame") {
-      if (!params.empty()) return false;
-      mpm.addPass(LocalizeStackFramePass{{}, arch});
-      return true;
-    }
-    if (base == "compact_stack_frame") {
-      if (!params.empty()) return false;
-      mpm.addPass(CompactStackFramePass{{}, arch});
-      return true;
-    }
-    if (base == "scalarize_allocas") {
-      ScalarizeAllocasPass pass{};
-      for (const auto& [k, v] : params) {
-        if (k == "max_bytes") {
-          if (v.getAsInteger(10, pass.max_bytes)) return false;
-        } else if (k == "assume_isolated_slots") {
-          if (v == "1") {
-            pass.assume_isolated_slots = true;
-          } else if (v == "0") {
-            pass.assume_isolated_slots = false;
-          } else {
-            return false;
-          }
-        } else {
-          return false;
-        }
-      }
-      mpm.addPass(std::move(pass));
-      return true;
-    }
-    if (base == "prune_dead_clobber_ranges") {
-      if (!params.empty()) return false;
-      mpm.addPass(PruneDeadClobberRangesPass{});
-      return true;
-    }
-    if (base == "prune_covered_switches") {
-      if (!params.empty()) return false;
-      mpm.addPass(PruneCoveredSwitchesPass{});
-      return true;
-    }
-    if (base == "canonicalize_constant_calls") {
-      if (!params.empty()) return false;
-      mpm.addPass(CanonicalizeConstantCallsPass{});
-      return true;
-    }
-    if (base == "strip_dead_timing") {
-      if (!params.empty()) return false;
-      mpm.addPass(StripDeadTimingPass{});
-      return true;
-    }
-    if (base == "strip_site_bundles") {
-      if (!params.empty()) return false;
-      mpm.addPass(StripSiteBundlesPass{});
-      return true;
-    }
-    if (base == "stub_open_sites_for_preview") {
-      StubOpenSitesForPreviewPass pass{};
-      for (const auto& [k, v] : params) {
-        if (k == "zero_clobber_regs") {
-          if (v == "1") {
-            pass.zero_clobber_regs = true;
-          } else if (v == "0") {
-            pass.zero_clobber_regs = false;
-          } else {
-            return false;
-          }
-        } else {
-          return false;
-        }
-      }
-      mpm.addPass(std::move(pass));
-      return true;
-    }
-    if (base == "prove_loop_invariants") {
-      ProveLoopInvariantsPass pass{{}, arch, overlay};
-      for (const auto& [k, v] : params) {
-        if (k == "max_loop_blocks") {
-          if (v.getAsInteger(10, pass.max_loop_blocks) || pass.max_loop_blocks == 0) return false;
-        } else if (k == "max_iters") {
-          if (v.getAsInteger(10, pass.max_iters) || pass.max_iters == 0) return false;
-        } else {
-          return false;
-        }
-      }
-      mpm.addPass(std::move(pass));
-      return true;
-    }
-    return false;
-  });
-}
+void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const OverlayMap* overlay = nullptr);
 
 /// Metadata for a dynamically loaded LLVM New PassManager pass plugin (`.so`).
 struct PassPluginInfo {

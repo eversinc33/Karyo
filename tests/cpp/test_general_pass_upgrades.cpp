@@ -984,4 +984,364 @@ entry:
   expect_smt_equiv(ir_noundef_c1, *nu_mod);
 }
 
+TEST(GeneralPassUpgradesTest, CleanupSplitPhisArbitraryComplementaryMasks) {
+  // 1. i64 byte-lane (0xFF / ~0xFF), i32 word-lane (0xFFFF / 0xFFFF0000), and non-contiguous
+  //    complementary masks (0x00FF00FF / 0xFF00FF00) collapse cleanly; SMT-verified.
+  const std::string ir_pos = R"(
+define i64 @paired_byte_lane_i64(i1 %c, i64 %a, i64 %b) {
+entry:
+  br i1 %c, label %t, label %f
+t:
+  %ah = and i64 %a, -256
+  br label %m
+f:
+  %bh = and i64 %b, -256
+  br label %m
+m:
+  %plo = phi i64 [ %a, %t ], [ %b, %f ]
+  %phi = phi i64 [ %ah, %t ], [ %bh, %f ]
+  %lo = and i64 %plo, 255
+  %r = or i64 %lo, %phi
+  ret i64 %r
+}
+
+define i32 @paired_noncontig_i32(i1 %c, i32 %a, i32 %b) {
+entry:
+  br i1 %c, label %t, label %f
+t:
+  %ah = and i32 %a, -16711936
+  br label %m
+f:
+  %bh = and i32 %b, -16711936
+  br label %m
+m:
+  %plo = phi i32 [ %a, %t ], [ %b, %f ]
+  %phi = phi i32 [ %ah, %t ], [ %bh, %f ]
+  %lo = and i32 %plo, 16711935
+  %r = or i32 %phi, %lo
+  ret i32 %r
+}
+
+define i32 @loop_select_word_lane_i32(i1 %c, i32 %a, i32 %n) {
+entry:
+  %ah = and i32 %a, -65536
+  %slo = select i1 %c, i32 %a, i32 4660
+  %shi = select i1 %c, i32 %ah, i32 305397760
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inc, %loop ]
+  %p = phi i32 [ %slo, %entry ], [ %comb, %loop ]
+  %lo = and i32 %p, 65535
+  %comb = or i32 %lo, %shi
+  %inc = add i32 %i, 1
+  %done = icmp eq i32 %inc, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i32 %comb
+}
+)";
+  auto mod = karyo::LiftedModule::from_ir(ir_pos, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+  EXPECT_GE(karyo::passes::cleanup_split_phis(mod->module()), 3u);
+  std::string err;
+  ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+  EXPECT_EQ(mod->to_ir_string().find("or i64 %lo"), std::string::npos) << mod->to_ir_string();
+  EXPECT_EQ(mod->to_ir_string().find("or i32 %phi"), std::string::npos) << mod->to_ir_string();
+  EXPECT_EQ(mod->to_ir_string().find("or i32 %lo"), std::string::npos) << mod->to_ir_string();
+  EXPECT_NE(mod->to_ir_string().find("305402420"), std::string::npos) << mod->to_ir_string();
+
+  // Negative: non-complementary masks (0xFF and 0xFF00 on i32 — missing bits 16..31) MUST NOT collapse.
+  const std::string ir_neg = R"(
+define i32 @non_complementary(i1 %c, i32 %a, i32 %b) {
+entry:
+  br i1 %c, label %t, label %f
+t:
+  %ah = and i32 %a, 65280
+  br label %m
+f:
+  %bh = and i32 %b, 65280
+  br label %m
+m:
+  %plo = phi i32 [ %a, %t ], [ %b, %f ]
+  %phi = phi i32 [ %ah, %t ], [ %bh, %f ]
+  %lo = and i32 %plo, 255
+  %r = or i32 %lo, %phi
+  ret i32 %r
+}
+)";
+  auto neg = karyo::LiftedModule::from_ir(ir_neg, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(neg, nullptr);
+  EXPECT_EQ(karyo::passes::cleanup_split_phis(neg->module()), 0u);
+}
+
+TEST(GeneralPassUpgradesTest, PromoteMemoryArenaLocalizeArenaInts) {
+  // Base VA 0x500000000000 = 87960930222080, size = 4096 (0x1000).
+  const std::string ir = R"(
+declare void @karyo.jump_indirect(i64, i64, i64)
+
+define i64 @arena_int_const_fn(i1 %c, i64 %idx) {
+entry:
+  br i1 %c, label %t, label %f
+t:
+  br label %m
+f:
+  %off_disj = or disjoint i64 87960930222080, 16
+  br label %m
+m:
+  %p_int = phi i64 [ 87960930222088, %t ], [ %off_disj, %f ]
+  %idx_m = and i64 %idx, 63
+  %addr = add nuw nsw i64 %p_int, %idx_m
+  %ptr = inttoptr i64 %addr to ptr addrspace(1)
+  store i64 777, ptr addrspace(1) %ptr, align 8
+  %v = load i64, ptr addrspace(1) %ptr, align 8
+  switch i64 %idx, label %exit [ i64 87960930222080, label %sw_arm ]
+sw_arm:
+  call void @karyo.jump_indirect(i64 87960930222080, i64 5368713216, i64 1) [ "karyo.rsp"(i64 87960930222080) ]
+  unreachable
+exit:
+  ret i64 %v
+}
+)";
+  // Default (`localize_arena_ints=false`) leaves raw `phi`/`or disjoint` arena constants intact.
+  auto mod_def = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod_def, nullptr);
+  karyo::passes::promote_memory_arena(mod_def->module(), karyo::Arch::X86_64, 0x500000000000ULL, 4096, "vm_arena",
+                                      false, true, false, false);
+  EXPECT_NE(mod_def->to_ir_string().find("or disjoint i64 87960930222080"), std::string::npos);
+
+  // Opt-in (`localize_arena_ints=true`) rewrites `phi`/`or disjoint` constants, transitively strips
+  // `nuw`/`nsw` (including downstream `%addr`), converts `or disjoint` to `add`, promotes `inttoptr`
+  // load/store to `addrspace(0)`, and leaves `switch` cases, `@karyo.jump_indirect`, and `"karyo.rsp"` untouched!
+  auto mod_loc = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod_loc, nullptr);
+  EXPECT_GT(karyo::passes::promote_memory_arena(mod_loc->module(), karyo::Arch::X86_64, 0x500000000000ULL, 4096,
+                                                "vm_arena", false, true, false, true),
+            0u);
+  std::string err;
+  ASSERT_TRUE(mod_loc->verify(&err)) << err << "\n" << mod_loc->to_ir_string();
+  const std::string out = mod_loc->to_ir_string();
+  EXPECT_NE(out.find("%vm_arena = alloca [4096 x i8]"), std::string::npos) << out;
+  EXPECT_EQ(out.find("or disjoint"), std::string::npos) << out;
+  EXPECT_EQ(out.find("add nuw"), std::string::npos) << out;
+  EXPECT_EQ(out.find("nsw"), std::string::npos) << out;
+  EXPECT_EQ(out.find("store i64 777, ptr addrspace(1)"), std::string::npos) << out;
+  EXPECT_EQ(out.find("load i64, ptr addrspace(1)"), std::string::npos) << out;
+  EXPECT_NE(out.find("i64 87960930222080, label %sw_arm"), std::string::npos) << out;
+  EXPECT_NE(out.find("\"karyo.rsp\"(i64 87960930222080)"), std::string::npos) << out;
+
+  // Adversarial negative: escaping `ret`, `icmp`, non-disjoint `or`, and `readonly` call args must NOT rewrite
+  // and must NOT allocate a dead `%vm_arena` alloca!
+  const std::string ir_neg = R"(
+declare i64 @readonly_fn(i64) memory(read)
+define i64 @arena_int_neg(i64 %x) {
+entry:
+  %c = call i64 @readonly_fn(i64 87960930222080)
+  %o = or i64 %x, 87960930222080
+  %cmp = icmp ult i64 %x, 87960930222080
+  %z = zext i1 %cmp to i64
+  %s = add i64 %c, %o
+  %r = add i64 %s, %z
+  ret i64 87960930222080
+}
+
+define ptr addrspace(1) @ret_dangling_arena_ptr() {
+entry:
+  %p = add i64 87960930222080, 0
+  %ptr = inttoptr i64 %p to ptr addrspace(1)
+  ret ptr addrspace(1) %ptr
+}
+)";
+  auto mod_neg = karyo::LiftedModule::from_ir(ir_neg, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod_neg, nullptr);
+  EXPECT_EQ(karyo::passes::promote_memory_arena(mod_neg->module(), karyo::Arch::X86_64, 0x500000000000ULL, 4096,
+                                                "vm_arena", true, false, false, true),
+            0u);
+  EXPECT_EQ(mod_neg->to_ir_string().find("alloca"), std::string::npos) << mod_neg->to_ir_string();
+}
+
+TEST(GeneralPassUpgradesTest, PromoteSymbolicStackWindowPositiveAndAdversarialNegatives) {
+  EXPECT_TRUE(karyo::is_karyo_pass_name("promote_symbolic_stack_window"));
+  EXPECT_TRUE(karyo::is_karyo_pass_name("promote_symbolic_stack_window<max_window_bytes=512;min_accesses=2>"));
+
+  // 1. Positive: entry spill/reload + diamond both-arms write + live-in load with coalesced writeback.
+  const std::string ir_pos = R"(
+define i64 @sym_win_pos(i64 %sp, i64 %x, i1 %c) {
+entry:
+  %p0 = add i64 %sp, -16
+  %ptr0 = inttoptr i64 %p0 to ptr addrspace(1)
+  %init_v = load i64, ptr addrspace(1) %ptr0, align 1
+  %p1 = add i64 %sp, -8
+  %ptr1 = inttoptr i64 %p1 to ptr addrspace(1)
+  store i64 %x, ptr addrspace(1) %ptr1, align 1
+  br i1 %c, label %t, label %f
+t:
+  %s1 = add i64 %init_v, 1
+  store i64 %s1, ptr addrspace(1) %ptr0, align 1
+  br label %exit
+f:
+  %s2 = add i64 %init_v, 2
+  store i64 %s2, ptr addrspace(1) %ptr0, align 1
+  br label %exit
+exit:
+  %r0 = load i64, ptr addrspace(1) %ptr0, align 1
+  %r1 = load i64, ptr addrspace(1) %ptr1, align 1
+  %sum = add i64 %r0, %r1
+  ret i64 %sum
+}
+)";
+  auto mod_pos = karyo::LiftedModule::from_ir(ir_pos, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod_pos, nullptr);
+  EXPECT_EQ(karyo::passes::promote_symbolic_stack_window(mod_pos->module(), karyo::Arch::X86_64), 6u);
+  std::string err;
+  ASSERT_TRUE(mod_pos->verify(&err)) << err << "\n" << mod_pos->to_ir_string();
+  EXPECT_NE(mod_pos->to_ir_string().find("%karyo_symwin = alloca [16 x i8]"), std::string::npos)
+      << mod_pos->to_ir_string();
+  // Run `sroa` + `instcombine` + `dce` and verify the local alloca completely disappears into SSA!
+  mod_pos->run_passes("function(sroa,instcombine<max-iterations=8>,dce)");
+  ASSERT_TRUE(mod_pos->verify(&err)) << err;
+  EXPECT_EQ(mod_pos->to_ir_string().find("alloca"), std::string::npos) << mod_pos->to_ir_string();
+  expect_smt_equiv(ir_pos, *mod_pos);
+
+  // 2. Adversarial negatives: speculative load, conditional write (may != must), aliasing store,
+  //    external call, and x86-32 wraparound MUST all fail closed (`0` promoted).
+  const char* neg_x64[] = {
+      // Speculative load: `[sp + 8]` only read if `%c` is true (never dereferenced when `%c == false`).
+      R"(
+define i64 @neg_spec_load(i64 %sp, i1 %c) {
+entry:
+  %p0 = inttoptr i64 %sp to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  br i1 %c, label %t, label %exit
+t:
+  %p8 = add i64 %sp, 8
+  %ptr8 = inttoptr i64 %p8 to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %ptr8, align 1
+  br label %exit
+exit:
+  %r = phi i64 [ 0, %entry ], [ %v, %t ]
+  ret i64 %r
+})",
+      // Conditional write: `[sp + 8]` written on only one arm (`may_out != must_out` at `ret`).
+      R"(
+define i64 @neg_cond_write(i64 %sp, i1 %c) {
+entry:
+  %p0 = inttoptr i64 %sp to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  br i1 %c, label %t, label %exit
+t:
+  %p8 = add i64 %sp, 8
+  %ptr8 = inttoptr i64 %p8 to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %ptr8, align 1
+  br label %exit
+exit:
+  %r = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %r
+})",
+      // Aliasing store through distinct `%other` pointer.
+      R"(
+define i64 @neg_alias_store(i64 %sp, i64 %other) {
+entry:
+  %p0 = inttoptr i64 %sp to ptr addrspace(1)
+  %po = inttoptr i64 %other to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  store i64 9, ptr addrspace(1) %po, align 1
+  %r = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %r
+})",
+      // External memory-accessing call between store and load.
+      R"(
+declare void @ext_fn()
+define i64 @neg_ext_call(i64 %sp) {
+entry:
+  %p0 = inttoptr i64 %sp to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  call void @ext_fn()
+  %r = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %r
+})",
+      // `clobber_range` targeting `addrspace(1)` must NOT be bypassed.
+      R"(
+declare void @karyo.intrinsic.clobber_range(ptr addrspace(1), i64)
+define i64 @neg_clobber_as1(i64 %sp) {
+entry:
+  %p0 = inttoptr i64 %sp to ptr addrspace(1)
+  store i64 42, ptr addrspace(1) %p0, align 1
+  call void @karyo.intrinsic.clobber_range(ptr addrspace(1) %p0, i64 8)
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+})",
+      // Alloca-GEP `ptrtoint` base must fail closed (prevents `as(0)`/`as(1)` aliasing corruption).
+      R"(
+define i64 @neg_alloca_gep_alias() {
+entry:
+  %a = alloca [16 x i8], align 16
+  %gep = getelementptr inbounds i8, ptr %a, i64 8
+  %base = ptrtoint ptr %gep to i64
+  store i64 10, ptr %gep, align 8
+  %p1 = inttoptr i64 %base to ptr addrspace(1)
+  %v1 = load i64, ptr addrspace(1) %p1, align 1
+  store i64 99, ptr addrspace(1) %p1, align 1
+  %v2 = load i64, ptr %gep, align 8
+  %sum = add i64 %v1, %v2
+  ret i64 %sum
+})",
+      // Potentially-trapping `addrspace(0)` load before first access blocks hoisting entry init load.
+      R"(
+define i64 @neg_trapping_as0_load(i64 %sp, ptr %nullable) {
+entry:
+  %g = load i64, ptr %nullable, align 8
+  %p0 = inttoptr i64 %sp to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  store i64 %g, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+})",
+      // Aggregate type with padding must fail closed (prevents writing uninitialized padding bytes).
+      R"(
+define i64 @neg_aggregate_padding(i64 %sp) {
+entry:
+  %p0 = inttoptr i64 %sp to ptr addrspace(1)
+  store { i8, i32 } { i8 1, i32 2 }, ptr addrspace(1) %p0, align 1
+  %v = load { i8, i32 }, ptr addrspace(1) %p0, align 1
+  %e = extractvalue { i8, i32 } %v, 1
+  %z = zext i32 %e to i64
+  ret i64 %z
+})",
+      // Alloca escaped via aggregate `insertvalue`/`extractvalue` -> `ptrtoint` must fail closed.
+      R"(
+define i64 @neg_agg_alloca_p2i() {
+entry:
+  %a = alloca [16 x i8], align 16
+  %agg = insertvalue { ptr } poison, ptr %a, 0
+  %pa = extractvalue { ptr } %agg, 0
+  %base = ptrtoint ptr %pa to i64
+  %p1 = inttoptr i64 %base to ptr addrspace(1)
+  store i64 99, ptr addrspace(1) %p1, align 1
+  %v2 = load i64, ptr %a, align 8
+  %v1 = load i64, ptr addrspace(1) %p1, align 1
+  %sum = add i64 %v1, %v2
+  ret i64 %sum
+})",
+  };
+  for (const char* nir : neg_x64) {
+    auto m = karyo::LiftedModule::from_ir(nir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(m, nullptr);
+    EXPECT_EQ(karyo::passes::promote_symbolic_stack_window(m->module(), karyo::Arch::X86_64), 0u) << m->to_ir_string();
+  }
+
+  // x86-32 signed offset overflow (`0x7FFFFFFC + 8` overflows `int32_t`).
+  auto m32_ov = karyo::LiftedModule::from_ir(R"(
+define i32 @neg_x86_wrap(i32 %sp) {
+entry:
+  %p0 = add i32 %sp, 2147483644
+  %ptr0 = inttoptr i32 %p0 to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %ptr0, align 1
+  %r = load i32, ptr addrspace(1) %ptr0, align 1
+  ret i32 %r
+}
+)",
+                                             karyo::Arch::X86, 0x00401000ULL);
+  ASSERT_NE(m32_ov, nullptr);
+  EXPECT_EQ(karyo::passes::promote_symbolic_stack_window(m32_ov->module(), karyo::Arch::X86), 0u);
+}
+
 }  // namespace

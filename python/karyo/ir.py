@@ -914,11 +914,30 @@ class LiftedIR:
         zero_init: bool = False,
         assume_isolated: bool = False,
         thread_private: bool = False,
+        localize_arena_ints: bool = False,
     ) -> int:
         count = int(
             self._handle.promote_memory_arena(
-                base_va, size, name, zero_init, assume_isolated, thread_private
+                base_va,
+                size,
+                name,
+                zero_init,
+                assume_isolated,
+                thread_private,
+                localize_arena_ints,
             )
+        )
+        if count > 0:
+            self._sync_workspace()
+        return count
+
+    def promote_symbolic_stack_window(
+        self,
+        max_window_bytes: int = 4096,
+        min_accesses: int = 2,
+    ) -> int:
+        count = int(
+            self._handle.promote_symbolic_stack_window(int(max_window_bytes), int(min_accesses))
         )
         if count > 0:
             self._sync_workspace()
@@ -1035,8 +1054,10 @@ class LiftedIR:
         out_path: Optional[Union[str, Path]] = None,
         *,
         allow_preview: bool = False,
+        embed_const_overlay: Optional[OverlayMap] = None,
     ) -> bytes:
-        obj = self._handle.emit_coff(bool(allow_preview))
+        ov_handle = embed_const_overlay._handle if embed_const_overlay is not None else None
+        obj = self._handle.emit_coff(bool(allow_preview), ov_handle)
         if out_path is not None:
             Path(out_path).write_bytes(obj)
         return obj
