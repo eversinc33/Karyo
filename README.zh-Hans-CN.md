@@ -23,6 +23,8 @@ Windows 运行 `karyo-android.cmd app.apk`，默认输出 JSON。支持 APK、�
 
 将 `--llvm` 换成 `--decompile` 可输出定宽整数伪代码。`--unroll N` 只接受每次分支均可静态确定、使用固定栈且访问次数不超限的循环。`--inline-depth N`（1..8）可内联选中字节范围内已知的 ARM32/Thumb/AArch64 本地直接调用；间接和外部调用仍不支持。仅 `--native` 和 `emit_android_object()` 需要在 `PYTHONPATH` 中加入新构建的 `_karyo_native` 所在目录；`emit_android_object(llvm_ir)` 可生成可重定位的 AArch64/ARM/Thumb ELF 目标文件，不链接也不执行。参见 [tiny_vm 示例](docs/android.md#示例静态展开自编的-tiny_vm)。
 
+可选 `.[arm-smt]` 提供 `solve_projection()` / `find_input_for_return()`，以及比较两份返回值投影的 `verify_projection(reference_ir, candidate_ir)`，输出等价性、反例与逐路径回归输入；`--native --smt` 会先证明清理前后等价。可选 `.[arm-emu]` 提供 `emulate_projection()` 与显式 `verify_projection(..., emulate=True)`，只校验离线发射的 AArch64/ARM/Thumb 投影，代码 RX 与私有栈 RW 隔离，验证实际返回和指令预算。默认仍为静态，不执行目标样本或 JIT。
+
 ### 特性与架构
 
 Karyo 将反混淆建模为一条可编程、可迭代的流水线（**x86/x64 -> SLEIGH P-Code -> Direct-SSA LLVM 19 IR -> Windows COFF -> 重构 PE**）。它不是开箱即用的“一键脱壳/反虚拟化”工具，而是一组可组合的 C++/Python 原语，用于编写针对特定目标的探索钩子、结构化 IR 编辑、自定义 Pass 流水线、内存覆盖层以及二进制补丁：

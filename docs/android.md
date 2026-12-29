@@ -79,11 +79,33 @@ IR 函数默认用前两个通用寄存器作形参：ARM/Thumb 为两个 `i32`�
 - `native=True` / `--native`：将提升后的 IR 交给 Karyo C++ 后端分析和简化。选中库的 `llvm_ir` 改为清理后的 IR，`native` 包含清理前后统计（`before`、`after`）、输入块（`input_blocks`）和调度器候选（`dispatcher_candidates`）。
 - `decompile=True` / `--decompile`：从最终的 `llvm_ir` 生成 `pseudocode`。Python 保留报告及这些字段。命令行的 `--decompile` 和 `--llvm` 互斥，分别只打印伪代码或 IR。省略两者则输出 JSON，可用 `--native` 查看统计。
 - `smt=True` / `--smt`：可选 `.[arm-smt]` 依赖（z3-solver），将已验证的 IR 编码为定宽位向量约束并枚举有界无环路径；报告中新增 `smt` 字段（`status`、`model`、`path`、`bits`）。`solve_projection(llvm_ir, constraints=..., timeout_ms=2000)` 支持 `x0 == 4`、`return == 12` 等约束；`find_input_for_return(llvm_ir, target)` 反向求 AAPCS 参数；`render_model(result)` 输出十六进制赋值。仅纯 SMT 约束求解，不执行样本或 IR；含环图、不支持指令、未知或超时结果报错。
-- `emulate_projection(llvm_ir, args=..., max_instructions=4096, stack_size=4096, stdin=())`：可选 `.[arm-emu]` 依赖（unicorn），对已验证的无环整数投影做离线定步数值验证。先由 `_karyo_native.emit_android_object` 离线发射已验证投影的 ELF `.text`，再在私有 4 KiB 映射中按 AAPCS 参数仿真，返回 `{'status': 'ok', 'return': ..., 'bits': ..., 'instructions': ...}`。只映射投影机器码和私有栈，拒绝未映射访问、外部调用、全局变量、含环图、超限指令和非法选项；默认不启用，不执行目标样本字节，不使用 JIT，也不修改 ABI 之外的机器状态。依赖 `.[arm-llvm]` 提供的 `llvmlite` 与匹配的 `_karyo_native` 发射绑定。
+- `emulate_projection(llvm_ir, args=..., max_instructions=4096, stack_size=4096, stdin=())`：可选 `.[arm-emu]` 依赖（unicorn），先由 `_karyo_native.emit_android_object` 离线发射已验证无环投影的 ELF `.text`，再按 AAPCS 参数做 AArch64/ARM/Thumb 数值验证。仅映射 RX 代码、返回标记页与独立的 RW 私有栈（默认 4 KiB，可设 4096..65536 字节），代码不允许写入，栈不允许执行。返回 `{'status': 'ok', 'return': ..., 'bits': ..., 'instructions': ...}`，其中 `instructions` 是实际执行数；预算内未到达真实返回标记或栈未平衡时报错，不把中途寄存器当结果。拒绝机器码重定位、外部数据段依赖、全局变量、外部调用、含环图、非法选项及非空 `stdin`；展开元数据不映射。默认关闭，不执行目标样本字节或 IR，不使用 JIT。
 - 全局 overlay：提升时从 ELF `PT_LOAD` 建立稀疏视图（含 `memsz` 范围内的 BSS 地址），并解析 `.rela`/`.rel`、`DT_RELA`/`DT_REL`/`DT_JMPREL` 重定位目标。不可写段的常量 load 折叠为常量；可写段在目标未被重定位且没有先前写入时读取 ELF 初始文件值（BSS 为 0），支持函数内 store 后 load 并按 SSA 合并。重定位目标、部分写入后读取、只读段写入、未映射地址、堆和运行时内存都拒绝；存在 packed RELR 时保守地把所有可写段视为重定位目标。该 overlay 是静态输入，不表示跨函数持久全局状态、动态重定位后的值或堆已被建模。
 - 重定位清单：`read_elf` 报告中的 `relocations` 列出去重后的动态重定位条目（`va`、`type`、`symbol`、`name`、`kind`），其中 GOT/COPY 类型按 `.dynsym` 索引关联导入或导出符号名，其余类型 `kind` 为 `other`；即使未启用 `lift` 也会返回静态解析结果，packed RELR 不逐槽展开。
 
 只有 `native=True` / `--native` 要求从当前源码新构建的 `_karyo_native` 提供 `analyze_android_ir`，缺失或版本不匹配时报错；`smt=True` 要求 `.[arm-smt]` 的 `z3-solver`，缺失时报错；`emulate_projection` 要求 `.[arm-emu]` 的 `unicorn` 与匹配的 `emit_android_object` 绑定，缺失时报错。将构建目录下的 `python` 和源码目录 `python` 加入 `PYTHONPATH`。例如，构建目录为 `build` 时，Windows CMD 用 `set "PYTHONPATH=build\python;python"`，Linux 用 `export PYTHONPATH=build/python:python`。
+
+### 去虚拟化闭环：等价性、反例与输入回归
+
+`verify_projection(reference_ir, candidate_ir, constraints=(), timeout_ms=2000, emulate=False, max_instructions=4096)` 复用同一 SMT 位向量编码器，把两份 IR 的第 N 个形参绑定到同一个输入，不依赖函数名或 SSA 名字相同。目标 triple、参数数量、参数和返回位宽必须匹配。可传参考投影的参数约束，如 `x1 == 0`，比较操作 `<`、`<=`、`>`、`>=` 按有符号位向量解释，数字等值按位宽取模。不接受返回值约束来缩小证明范围，矛盾的参数前提也报错，避免空集上声称等价。
+
+```python
+import json
+from pathlib import Path
+from karyo_android import verify_projection
+
+reference = Path("before.ll").read_text(encoding="utf-8")
+candidate = Path("after.ll").read_text(encoding="utf-8")
+proof = verify_projection(reference, candidate)
+print(json.dumps(proof, indent=2))
+```
+
+- `status` 为 `equivalent` 或 `different`，`bits` 为返回位宽。
+- `paths` 给出两边静态路径数和可行路径交集数。每个可行交集都有一条 `regressions` 输入模型，附两边的路径与预期返回值，数值都以无符号十进制字符串保存。
+- 不等价时 `counterexample` 给出一条可回放的差异输入；等价时为 `None`。返回值证明不包含完整寄存器、内存状态或 lifter 本身的正确性，也不是自动 handler 识别。
+- 可选 `verify_projection(reference, candidate, emulate=True)` 需要同时安装 `.[arm-smt,arm-emu]` 及匹配的原生发射绑定，逐条回归输入核对两边离线投影机器码与 SMT 预期值，并附 `emulation`。数值不符或预算耗尽整次报错；数值回归不代替全输入域的等价性证明。读取器不会自动开启它。
+- `analyze(..., native=True, smt=True)` 或 CLI `--native --smt` 在输出清理后的 IR 前，自动静态证明清理前后返回值等价，报告增加 `smt_equivalence`；差异、不支持的指令或未知结果整次报错，不返回未验证的清理结果。
+- 每份图最多 64 条路径、256 块，展开编码共享 100,000 次操作上限；等价性最多 256 对路径组合，约束最多 256 条。`timeout_ms`（1..30000）由整次求解的所有 solver 检查共享，不按路径重置。移位越界、零除、有符号除法/余数溢出及带未支持 poison flags 的运算均 fail closed，定义域先于返回值约束检查；只支持明确编码的整数指令子集，遇到其它纯 intrinsic 也报错，不近似。
 
 ### 生成 ELF 目标文件
 

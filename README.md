@@ -23,7 +23,7 @@ For ARM LLVM output, install `python -m pip install ".[arm-llvm]"` and run `pyth
 
 Replace `--llvm` with `--decompile` for fixed-width pseudocode. `--unroll N` accepts loops only when every branch is statically determined and the trace stays within the fixed stack and visit limits. `--inline-depth N` (1..8) inlines known local direct ARM32/Thumb/AArch64 calls inside the selected bytes; indirect and external calls remain unsupported. Only `--native` and `emit_android_object()` require a fresh `_karyo_native` build on `PYTHONPATH`; `emit_android_object(llvm_ir)` emits a relocatable AArch64/ARM/Thumb ELF object without linking or execution. See [the tiny_vm example](docs/android.md#示例静态展开自编的-tiny_vm).
 
-Optional `.[arm-smt]` adds `solve_projection()` / `find_input_for_return()` for bit-vector constraint solving on verified projections. Optional `.[arm-emu]` adds `emulate_projection()` for bounded Unicorn numeric checks of offline-emitted projection machine code; default analysis remains static and never executes target samples or JIT.
+Optional `.[arm-smt]` adds `solve_projection()` / `find_input_for_return()` and `verify_projection(reference_ir, candidate_ir)` for bounded return-value equivalence, counterexamples and path regression inputs. `--native --smt` gates cleanup with a static equivalence proof. Optional `.[arm-emu]` adds `emulate_projection()` and explicit `verify_projection(..., emulate=True)` checks of offline-emitted AArch64/ARM/Thumb projections, with isolated RX code/RW stack and actual return/instruction-budget validation. Default analysis remains static and never executes target samples or JIT.
 
 ### Features & Architecture
 

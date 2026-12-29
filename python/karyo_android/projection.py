@@ -50,7 +50,14 @@ def project_arm(data, abi, instructions, *, unroll, native, decompile, inline_de
                     path_split=path_split, overlay=overlay)
     result = {}
     if native:
+        original = text
         text, result['native'] = _native_report(text)
+        if smt:
+            from .equivalence import verify_projection
+            proof = verify_projection(original, text)
+            if proof['status'] != 'equivalent':
+                raise ValueError('native ARM cleanup failed SMT return-projection equivalence')
+            result['smt_equivalence'] = proof
     result['llvm_ir'] = text
     if decompile:
         from .arm_pseudocode import render_pseudocode

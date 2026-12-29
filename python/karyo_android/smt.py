@@ -5,6 +5,7 @@ constraints derived from verified LLVM IR and solved with a bounded timeout.
 """
 
 import re
+import time
 
 _SSA = r'%(?:"[^"]*"|[\w.$-]+)'
 _INT = r'-?\d+'
@@ -19,10 +20,10 @@ _BIN = {
     'shl': lambda a, b: a << b,
     'lshr': lambda z3, a, b: z3.LShR(a, b),
     'ashr': lambda z3, a, b: a >> b,
-    'udiv': lambda z3, a, b: z3.If(b == 0, z3.BitVecVal(-1, a.size()), z3.UDiv(a, b)),
-    'urem': lambda z3, a, b: z3.If(b == 0, a, z3.URem(a, b)),
-    'sdiv': lambda z3, a, b: z3.If(b == 0, z3.BitVecVal(-1, a.size()), a / b),
-    'srem': lambda z3, a, b: z3.If(b == 0, a, a % b),
+    'udiv': lambda z3, a, b: z3.UDiv(a, b),
+    'urem': lambda z3, a, b: z3.URem(a, b),
+    'sdiv': lambda z3, a, b: a / b,
+    'srem': lambda z3, a, b: z3.SRem(a, b),
 }
 _Z3_BIN = frozenset(('lshr', 'ashr', 'udiv', 'urem', 'sdiv', 'srem'))
 _ICMP = {
@@ -40,7 +41,7 @@ _ICMP = {
 _ASSIGN = re.compile(rf'^\s*({_SSA}) = (\w+)\s*(.*)$')
 _PHI = re.compile(rf'^\s*({_SSA}) = phi (i\d+)\s+(.*)$')
 _PHI_ITEM = re.compile(rf'^\s*({_VALUE})\s*,\s*({_SSA})\s*$')
-_CALL = re.compile(rf'^\s*{_SSA} = call i(\d+) @llvm\.(ctlz|cttz|ctpop)\.i\d+\(i\d+ ({_VALUE})\)$')
+_CALL = re.compile(rf'^\s*{_SSA} = call i(\d+) @llvm\.(ctlz|cttz|ctpop)\.i\d+\(i\d+ ({_VALUE})(?:, i1 (true|false))?\)$')
 _COND_BR = re.compile(rf'^\s*br i1 ({_VALUE}), label %\S+, label %\S+\s*$')
 _UNCOND_BR = re.compile(rf'^\s*br label ({_SSA})\s*$')
 _CMP = {
@@ -95,7 +96,10 @@ def _parse_type(text):
     match = re.fullmatch(r'i(\d+)', text)
     if not match:
         raise ValueError(f'unsupported LLVM type: {text}')
-    return int(match[1])
+    width = int(match[1])
+    if not 1 <= width <= 128:
+        raise ValueError('unsupported LLVM integer width')
+    return width
 
 
 def _parse_number(value):
@@ -107,15 +111,14 @@ def _parse_number(value):
 
 
 def _parse_value(text, width, env, z3):
-    text = text.strip()
+    text = re.sub(r'^i\d+\s+', '', text.strip())
     if text.startswith('%'):
         key = text.lstrip('%')
         if key not in env:
             raise ValueError(f'undefined SSA value {text}')
+        if env[key].size() != width:
+            raise ValueError('LLVM operand width mismatch')
         return env[key]
-    prefix = re.match(r'^i\d+\s+(.+)$', text)
-    if prefix:
-        text = prefix[1].strip()
     if text in ('true', 'false'):
         return z3.BitVecVal(1 if text == 'true' else 0, width)
     if re.fullmatch(_INT, text):
@@ -132,7 +135,7 @@ def _popcount(value, width, z3):
     return z3.Extract(width - 1, 0, total)
 
 
-def _encode(fn, z3, max_paths=64):
+def _encode(fn, z3, max_paths=64, inputs=None):
     if list(fn.attributes) or fn.global_value_type.is_function_vararg:
         raise ValueError('unsupported function attributes or varargs')
     ret_width = _parse_type(str(fn.global_value_type.get_function_return()))
@@ -143,9 +146,23 @@ def _encode(fn, z3, max_paths=64):
     if len(blocks) > max_paths * 4:
         raise ValueError('SMT block limit exceeded')
     entry = next(iter(blocks))
-    env = {arg.name: z3.BitVec(arg.name, _parse_type(str(arg.type))) for arg in fn.arguments}
-    argument_names = set(env)
+    args = list(fn.arguments)
+    if not 2 <= len(args) <= 8 or ret_width not in (32, 64):
+        raise ValueError('unsupported integer projection signature')
+    if any(str(arg.type) != f'i{ret_width}' or list(arg.attributes) for arg in args):
+        raise ValueError('unsupported integer projection argument width or attributes')
+    if any(not re.fullmatch(r'[\w.$-]+', value.name) for value in [*args, *fn.blocks]):
+        raise ValueError('unsupported unnamed or quoted LLVM value')
+    if inputs is None:
+        inputs = [z3.BitVec(f'karyo_input_{i}', ret_width) for i in range(len(args))]
+    if len(inputs) != len(args) or any(value.size() != ret_width for value in inputs):
+        raise ValueError('projection argument signature mismatch')
+    arguments = dict(zip((arg.name for arg in args), inputs))
+    env = arguments.copy()
     results = []
+    defined = []
+    visited = set()
+    operations = 0
     work = [(entry, env.copy(), [], [])]
     while work:
         current, env, constraints, path = work.pop()
@@ -153,16 +170,20 @@ def _encode(fn, z3, max_paths=64):
             raise ValueError('SMT solver reached a missing block')
         if current in path:
             raise ValueError('SMT solver requires an acyclic control-flow graph')
+        visited.add(current)
         cond = None
         next_block = None
         terminated = False
         for line in blocks[current]:
+            operations += 1
+            if operations > 100_000:
+                raise ValueError('SMT operation limit exceeded')
             if line.startswith('ret '):
                 ret_type, ret_value = line[4:].split(None, 1)
                 if _parse_type(ret_type) != ret_width:
                     raise ValueError('return type mismatch')
                 value = _parse_value(ret_value.strip(), ret_width, env, z3)
-                results.append((env, value, constraints, path, ret_width))
+                results.append((env, value, constraints, [*path, current], ret_width))
                 terminated = True
                 break
             cond_br = _COND_BR.fullmatch(line)
@@ -184,8 +205,8 @@ def _encode(fn, z3, max_paths=64):
                     if not match:
                         raise ValueError(f'unsupported LLVM phi: {line}')
                     incoming.append((match[2], match[1]))
-                selected = [val for pred, val in incoming if pred.lstrip('%') == path[-1]]
-                if len(selected) != 1:
+                selected = [val for pred, val in incoming if path and pred.lstrip('%') == path[-1]]
+                if not selected or len(set(selected)) != 1:
                     raise ValueError('SMT solver requires a statically known phi predecessor')
                 env[phi[1].replace('%', '')] = _parse_value(selected[0], width, env, z3)
                 continue
@@ -208,8 +229,8 @@ def _encode(fn, z3, max_paths=64):
                 env[dest] = z3.If(flag, z3.BitVecVal(1, 1), z3.BitVecVal(0, 1))
                 continue
             if opcode == 'select':
-                typ, cond_text, left, right = args
-                width = _parse_type(typ)
+                cond_text, left, right = args
+                width = _parse_type(left.split()[0])
                 flag = _parse_value(cond_text, 1, env, z3) != z3.BitVecVal(0, 1)
                 env[dest] = z3.If(flag, _parse_value(left, width, env, z3),
                                   _parse_value(right, width, env, z3))
@@ -237,17 +258,20 @@ def _encode(fn, z3, max_paths=64):
                 width = int(call[1])
                 bits = _parse_value(call[3], width, env, z3)
                 if call[2] == 'ctpop':
+                    if call[4] is not None:
+                        raise ValueError('unsupported LLVM bitcount signature')
                     env[dest] = _popcount(bits, width, z3)
-                elif call[2] == 'ctlz':
-                    env[dest] = z3.Concat(*[z3.If(z3.Extract(i, i, bits) == 1,
-                                                 z3.BitVecVal(width - 1 - i, width),
-                                                 z3.BitVecVal(0, width))
-                                            for i in range(width - 1, -1, -1)])
                 else:
-                    env[dest] = z3.Concat(*[z3.If(z3.Extract(i, i, bits) == 0,
-                                                 z3.BitVecVal(i, width),
-                                                 z3.BitVecVal(0, width))
-                                            for i in range(width - 1, -1, -1)])
+                    if call[4] is None:
+                        raise ValueError('unsupported LLVM bitcount signature')
+                    if call[4] == 'true':
+                        defined.append((tuple(constraints), bits != 0))
+                    count = z3.BitVecVal(width, width)
+                    indices = range(width) if call[2] == 'ctlz' else range(width - 1, -1, -1)
+                    for i in indices:
+                        number = width - 1 - i if call[2] == 'ctlz' else i
+                        count = z3.If(z3.Extract(i, i, bits) == 1, z3.BitVecVal(number, width), count)
+                    env[dest] = count
                 continue
             if opcode in _BIN:
                 typ, operands = rest.split(None, 1)
@@ -255,6 +279,12 @@ def _encode(fn, z3, max_paths=64):
                 width = _parse_type(typ)
                 a = _parse_value(left, width, env, z3)
                 b = _parse_value(right, width, env, z3)
+                if opcode in ('shl', 'lshr', 'ashr'):
+                    defined.append((tuple(constraints), z3.ULT(b, width)))
+                if opcode in ('udiv', 'urem', 'sdiv', 'srem'):
+                    defined.append((tuple(constraints), b != 0))
+                    if opcode in ('sdiv', 'srem'):
+                        defined.append((tuple(constraints), z3.Not(z3.And(a == (1 << (width - 1)), b == -1))))
                 fn_op = _BIN[opcode]
                 env[dest] = fn_op(z3, a, b) if opcode in _Z3_BIN else fn_op(a, b)
                 continue
@@ -263,96 +293,140 @@ def _encode(fn, z3, max_paths=64):
             continue
         if next_block is None or (len(next_block) == 2 and cond is None):
             raise ValueError('unsupported LLVM branch or terminator')
-        if len(work) + len(results) >= max_paths:
+        if len(work) + len(results) + len(next_block) > max_paths:
             raise ValueError('SMT path limit exceeded')
         for index, dest in enumerate(next_block):
             choice = cond if len(next_block) == 2 else z3.BoolVal(True)
             guard = choice if index == 0 else z3.Not(choice)
             work.append((dest, env.copy(), [*constraints, guard], [*path, current]))
-    return results, argument_names
+    if visited != set(blocks) or not results:
+        raise ValueError('unsupported unreachable blocks or missing return paths')
+    return results, arguments, defined
 
 
-def solve_projection(llvm_ir: str, *, constraints=(), timeout_ms=2000) -> dict:
-    """Solve fixed-width bit-vector queries on one verified Android integer projection.
+class _Query:
+    """Share one wall-clock budget across every solver check in a query."""
 
-    Returns a JSON-ready dict with `sat` if any bounded path satisfies the
-    constraints, plus a model mapping argument names to unsigned decimal strings.
-    `unsat` means every statically enumerated path was infeasible under the
-    constraints. Unsupported IR, timeouts and unknown results raise ValueError.
-    """
-    if not isinstance(llvm_ir, str) or '\0' in llvm_ir:
-        raise ValueError('expected textual LLVM IR')
-    if type(timeout_ms) is not int or not 1 <= timeout_ms <= 30000:
-        raise ValueError('timeout_ms must be an integer in 1..30000')
-    if constraints is None:
-        constraints = ()
+    def __init__(self, timeout_ms):
+        if type(timeout_ms) is not int or not 1 <= timeout_ms <= 30000:
+            raise ValueError('timeout_ms must be an integer in 1..30000')
+        self.z3 = _import_z3()
+        self.deadline = time.monotonic() + timeout_ms / 1000
+
+    def solver(self, equations=()):
+        solver = self.z3.Solver()
+        solver.add(*equations)
+        return solver
+
+    def check(self, solver):
+        remaining = int((self.deadline - time.monotonic()) * 1000)
+        if remaining < 1:
+            raise ValueError('SMT solving timed out or was inconclusive')
+        solver.set(timeout=remaining)
+        status = solver.check()
+        if status == self.z3.unknown:
+            raise ValueError('SMT solving timed out or was inconclusive')
+        return status
+
+
+def _read_projection(text, z3, inputs=None):
+    if not isinstance(text, str) or '\0' in text or len(text) > 16 * 1024 * 1024:
+        raise ValueError('expected bounded textual LLVM IR')
+    llvm = _import_llvm()
     try:
-        llvm = _import_llvm()
-        with llvm.create_context() as context, llvm.parse_assembly(llvm_ir, context) as module:
+        with llvm.create_context() as context, llvm.parse_assembly(text, context) as module:
             module.verify()
             functions = [fn for fn in module.functions if not fn.is_declaration]
             if len(functions) != 1 or list(module.global_variables):
                 raise ValueError('expected one integer projection without globals')
-            z3 = _import_z3()
-            paths, argument_names = _encode(functions[0], z3)
-            ret_width = paths[0][4]
-            model = {}
-            selected_path = []
-            sat = False
-            for env, result, equations, path, _ in paths:
-                solver = z3.Solver()
-                solver.set('timeout', timeout_ms)
-                for expr in equations:
-                    solver.add(expr)
-                for item in constraints:
-                    if isinstance(item, tuple) and len(item) == 2 and item[0] == 'return':
-                        solver.add(result == z3.BitVecVal(_parse_number(item[1]), ret_width))
-                    elif isinstance(item, str):
-                        text = item.strip()
-                        if text.startswith('return ') or text.startswith('result '):
-                            spec = text.split(None, 1)[1].strip()
-                            op, _, value = spec.partition(' ')
-                            target = z3.BitVecVal(_parse_number(value), ret_width)
-                            if op == '==':
-                                solver.add(result == target)
-                            elif op == '!=':
-                                solver.add(result != target)
-                            else:
-                                raise ValueError(f'unsupported return constraint {item!r}')
-                        elif text.startswith(('x', 'r')):
-                            name, _, rest = text.partition(' ')
-                            var = env.get(name)
-                            if var is None:
-                                raise ValueError(f'unknown argument constraint {item!r}')
-                            op, _, number = rest.partition(' ')
-                            bits = _parse_value(number, var.size(), env, z3)
-                            if op not in _CMP:
-                                raise ValueError(f'unsupported argument constraint {item!r}')
-                            solver.add(_CMP[op](var, bits))
-                        else:
-                            raise ValueError(f'unsupported constraint {item!r}')
-                    else:
-                        raise ValueError(f'unsupported constraint {item!r}')
-                status = solver.check()
-                if status == z3.unknown:
-                    raise ValueError('SMT solving timed out or was inconclusive')
-                if status == z3.sat:
-                    assignment = solver.model()
-                    model = {}
-                    for name, var in env.items():
-                        if name not in argument_names:
-                            continue
-                        value = assignment.eval(var, model_completion=True)
-                        if not z3.is_bv_value(value):
-                            raise ValueError('SMT model did not produce a concrete bit-vector')
-                        model[name] = str(value.as_long())
-                    selected_path = path
-                    sat = True
-                    break
-            return {'status': 'sat' if sat else 'unsat', 'model': model,
-                    'path': selected_path, 'bits': ret_width}
+            triple = str(module.triple)
+            if triple not in ('', 'aarch64-linux-android', 'armv7-linux-androideabi', 'thumbv7-linux-androideabi'):
+                raise ValueError('unsupported projection target triple')
+            paths, arguments, defined = _encode(functions[0], z3, inputs=inputs)
+            if triple and (paths[0][4] != (64 if triple == 'aarch64-linux-android' else 32)
+                           or len(arguments) > (8 if triple == 'aarch64-linux-android' else 4)):
+                raise ValueError('projection target triple and signature width mismatch')
+            return triple, paths, arguments, defined
     except RuntimeError as exc:
         raise ValueError(f'LLVM verification failed: {exc}') from exc
+
+
+def _constraint_items(constraints):
+    if constraints is None:
+        return ()
+    if isinstance(constraints, (str, bytes)):
+        raise ValueError('unsupported constraint collection')
+    try:
+        items = []
+        for item in constraints:
+            if len(items) >= 256:
+                raise ValueError('SMT constraint limit exceeded')
+            items.append(item)
+        return tuple(items)
+    except TypeError as exc:
+        raise ValueError('unsupported constraint collection') from exc
+
+
+def _constraints(items, arguments, result, z3, *, allow_return=True):
+    assumptions, outputs = [], []
+    for item in items:
+        if isinstance(item, tuple) and len(item) == 2 and item[0] == 'return':
+            name, op, number = 'return', '==', item[1]
+        elif isinstance(item, str):
+            parts = item.split()
+            if len(parts) != 3:
+                raise ValueError(f'unsupported constraint {item!r}')
+            name, op, number = parts
+        else:
+            raise ValueError(f'unsupported constraint {item!r}')
+        if name in ('return', 'result'):
+            if not allow_return or op not in ('==', '!='):
+                raise ValueError('only argument constraints are allowed for equivalence')
+            var, target = result, outputs
+        else:
+            if name not in arguments:
+                raise ValueError(f'unknown argument constraint {item!r}')
+            var, target = arguments[name], assumptions
+        if op not in _CMP:
+            raise ValueError(f'unsupported constraint operator {op!r}')
+        try:
+            value = z3.BitVecVal(_parse_number(number), var.size())
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f'unsupported constraint value {item!r}') from exc
+        target.append(_CMP[op](var, value))
+    return assumptions, outputs
+
+
+def _check_defined(query, defined, assumptions):
+    z3 = query.z3
+    invalid = [z3.And(*guards, z3.Not(condition)) for guards, condition in defined
+               if not z3.is_true(z3.simplify(condition))]
+    if invalid and query.check(query.solver([*assumptions, z3.Or(*invalid)])) == z3.sat:
+        raise ValueError('undefined LLVM arithmetic under the argument constraints')
+
+
+def _model_values(model, arguments):
+    return {name: str(model.eval(var, model_completion=True).as_long()) for name, var in arguments.items()}
+
+
+def solve_projection(llvm_ir: str, *, constraints=(), timeout_ms=2000) -> dict:
+    """Solve bounded LLVM bit-vector paths without executing target code or IR.
+
+    Undefined arithmetic is rejected under argument-only assumptions before
+    return constraints are applied. Unsupported IR and inconclusive checks fail.
+    """
+    query = _Query(timeout_ms)
+    z3 = query.z3
+    _, paths, arguments, defined = _read_projection(llvm_ir, z3)
+    items = _constraint_items(constraints)
+    assumptions, _ = _constraints(items, arguments, paths[0][1], z3)
+    _check_defined(query, defined, assumptions)
+    for _, result, equations, path, bits in paths:
+        _, outputs = _constraints(items, arguments, result, z3)
+        solver = query.solver([*assumptions, *equations, *outputs])
+        if query.check(solver) == z3.sat:
+            return {'status': 'sat', 'model': _model_values(solver.model(), arguments), 'path': path, 'bits': bits}
+    return {'status': 'unsat', 'model': {}, 'path': [], 'bits': paths[0][4]}
 
 
 def find_input_for_return(llvm_ir: str, target: int, *, constraints=(), timeout_ms=2000) -> dict:
