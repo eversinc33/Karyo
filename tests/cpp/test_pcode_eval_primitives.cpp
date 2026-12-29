@@ -863,4 +863,65 @@ TEST(PCodeEvalPrimitives, ValueFactsBfsCutsetOverDeepDag) {
   facts.set_values(c, {3});
   facts.set_values(d, {4});
   EXPECT_TRUE(facts.prove_constant(nc, nullptr, /*allow_smt=*/true).has_value());
+
+  // 3. Progressive shallow (64-node) BFS cutset: shallow 38-op constant MBA over two deep (>300-node)
+  //    opaque sub-DAGs `%sx`, `%sy` proves `0x14001a028` rapidly without dragging deep upstream MBA into SMT.
+  auto make_deep_mba = [&](karyo::ValueId seed, karyo::ValueId salt) {
+    karyo::ValueId cur = seed;
+    for (int i = 0; i < 120; ++i) {
+      const auto k = g.constant(static_cast<uint64_t>(0x9E3779B97F4A7C15ULL * (i + 1)), 64);
+      const auto ncur = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_NEGATE), cur, 0, 64);
+      const auto nk = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_NEGATE), k, 0, 64);
+      const auto t1 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_AND), ncur, k, 64);
+      const auto t2 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_AND), cur, nk, 64);
+      cur = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD),
+                 g.op(static_cast<uint32_t>(ghidra::CPUI_INT_OR), t1, t2, 64), salt, 64);
+    }
+    return cur;
+  };
+  const auto sx = make_deep_mba(g.unknown(64), g.unknown(64));
+  const auto sy = make_deep_mba(g.unknown(64), g.unknown(64));
+  const auto t17 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_SUB), g.constant(uint64_t(-8333237LL), 64), sx, 64);
+  const auto t18 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR), sy, g.constant(~uint64_t{0}, 64), 64);
+  const auto t19 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), t17, t18, 64);
+  const auto t20 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), sy, sy, 64);
+  const auto t21 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR), t20, g.constant(~uint64_t{0}, 64), 64);
+  const auto t22 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_SUB), t19, t21, 64);
+  const auto t23 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_SUB), t22, sy, 64);
+  const auto t24 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR), sx, g.constant(~uint64_t{0}, 64), 64);
+  const auto t25 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_SUB), t23, t24, 64);
+  const auto t26 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), t25, g.constant(~uint64_t{0}, 64), 64);
+  const auto t27 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR), t26, g.constant(8333276ULL, 64), 64);
+  const auto t28 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_OR), t26, g.constant(8333276ULL, 64), 64);
+  const auto t29 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR), t27, t28, 64);
+  const auto t30 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR), t26, g.constant(~uint64_t{0}, 64), 64);
+  const auto t31 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_AND), t30, g.constant(uint64_t(-8333277LL), 64), 64);
+  const auto t32 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_SUB), t29, t31, 64);
+  const auto t33 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_AND), t32, g.constant(65535ULL, 64), 64);
+  const auto t34 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), t33, t33, 64);
+  const auto t35 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_SUB), t32, t34, 64);
+  const auto t36 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), t35, g.constant(65535ULL, 64), 64);
+  const auto t37 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_OR), t32, g.constant(65535ULL, 64), 64);
+  const auto t38 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR), t37, g.constant(~uint64_t{0}, 64), 64);
+  const auto t39 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_AND), t36, t38, 64);
+  const auto t40 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR), t36, g.constant(~uint64_t{0}, 64), 64);
+  const auto t41 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_AND), t37, t40, 64);
+  const auto t42 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_OR), t39, t41, 64);
+  const auto t47 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_AND), t42, g.constant(5368815616ULL, 64), 64);
+  const auto t48 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR), t42, g.constant(~uint64_t{0}, 64), 64);
+  const auto t49 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_AND), t48, g.constant(uint64_t(-5368815617LL), 64), 64);
+  const auto t50 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR), t49, g.constant(~uint64_t{0}, 64), 64);
+  const auto t51 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_AND), t47, t50, 64);
+  const auto t52 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_OR), t47, t50, 64);
+  const auto t53 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), t51, t52, 64);
+  const auto t54 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), t53, g.constant(1036908783ULL, 64), 64);
+  const auto t55 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR), t54, g.constant(~uint64_t{0}, 64), 64);
+  const auto t56 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), t55, g.constant(2073817567ULL, 64), 64);
+  const auto t57 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_SUB), g.constant(0ULL, 64), t56, 64);
+  const auto t78 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), t57, g.constant(1036908783ULL, 64), 64);
+  EXPECT_EQ(facts.prove_constant(t78, nullptr, /*allow_smt=*/true), std::optional<uint64_t>{0x14001a028ULL});
+
+  // 4. Negative >= 16-node non-constant MBA over deep sub-DAGs must return `nullopt` without crashing.
+  const auto nc_mba = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), t78, sx, 64);
+  EXPECT_EQ(facts.prove_constant(nc_mba, nullptr, /*allow_smt=*/true), std::nullopt);
 }

@@ -42,6 +42,9 @@
 //    - `t > MAX`: `2^(n-1) <= t <= 2^n - 1`, so the n-bit difference `t - 2^n` is negative while `a >s b`: 1 xor 1 = 0;
 //    - `t < MIN`: `-2^n + 1 <= t < -2^(n-1)`, so the n-bit difference `t + 2^n` is `>= 0` while `a <s b`: 0 xor 1 = 1.
 //    Where `sub` carries `nsw` and the difference overflows, the original is poison and any value refines it.
+//
+// C. Trivial overflow intrinsics: `{uadd,sadd}.with.overflow(x, ~x) -> {-1, false}` and
+//    `{usub,ssub}.with.overflow(x, x) -> {0, false}` for any scalar integer width.
 
 namespace karyo {
 
@@ -291,6 +294,46 @@ llvm::Value* fold_sign_overflow(llvm::Instruction& I) {
   return nullptr;
 }
 
+/// Fold `{uadd,sadd}.with.overflow(x, ~x)` to `{-1, false}` and `{usub,ssub}.with.overflow(x, x)` to `{0, false}`.
+/// Both hold for all integer widths and refine `undef`/`poison` soundly.
+llvm::ConstantStruct* fold_trivial_overflow_intrinsic(const llvm::IntrinsicInst& ii) {
+  auto* sty = llvm::dyn_cast<llvm::StructType>(ii.getType());
+  if (!sty || sty->getNumElements() != 2 || !sty->getElementType(0)->isIntegerTy() ||
+      !sty->getElementType(1)->isIntegerTy(1)) {
+    return nullptr;
+  }
+  llvm::Value* a = ii.getArgOperand(0);
+  llvm::Value* b = ii.getArgOperand(1);
+  auto is_bitwise_not_of = [](const llvm::Value* cand, const llvm::Value* x) -> bool {
+    const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cand);
+    if (!bo || bo->getOpcode() != llvm::Instruction::Xor) return false;
+    auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
+    auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+    return (c1 && c1->isAllOnesValue() && bo->getOperand(0) == x) ||
+           (c0 && c0->isAllOnesValue() && bo->getOperand(1) == x);
+  };
+  llvm::Constant* elem0 = nullptr;
+  switch (ii.getIntrinsicID()) {
+    case llvm::Intrinsic::uadd_with_overflow:
+    case llvm::Intrinsic::sadd_with_overflow:
+      if (is_bitwise_not_of(a, b) || is_bitwise_not_of(b, a)) {
+        elem0 = llvm::ConstantInt::getAllOnesValue(sty->getElementType(0));
+      }
+      break;
+    case llvm::Intrinsic::usub_with_overflow:
+    case llvm::Intrinsic::ssub_with_overflow:
+      if (a == b) {
+        elem0 = llvm::ConstantInt::getNullValue(sty->getElementType(0));
+      }
+      break;
+    default:
+      break;
+  }
+  if (!elem0) return nullptr;
+  return llvm::cast<llvm::ConstantStruct>(
+      llvm::ConstantStruct::get(sty, {elem0, llvm::ConstantInt::getFalse(ii.getContext())}));
+}
+
 }  // namespace
 
 namespace passes {
@@ -300,6 +343,33 @@ uint32_t fold_flag_compares(llvm::Module& mod) {
   const unsigned va_md_kind = mod.getContext().getMDKindID(intrinsics::kMdVa);
   for (llvm::Function& F : mod) {
     if (F.isDeclaration()) continue;
+    std::vector<llvm::IntrinsicInst*> ov_work;
+    for (llvm::Instruction& I : llvm::instructions(F)) {
+      if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(&I); is_add_sub_overflow(ii)) {
+        ov_work.push_back(ii);
+      }
+    }
+    for (llvm::IntrinsicInst* ii : ov_work) {
+      llvm::ConstantStruct* cs = fold_trivial_overflow_intrinsic(*ii);
+      if (!cs) continue;
+      llvm::SmallVector<llvm::ExtractValueInst*, 4> evs;
+      for (llvm::User* u : ii->users()) {
+        if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(u); ev && ev->getNumIndices() == 1) {
+          evs.push_back(ev);
+        }
+      }
+      for (llvm::ExtractValueInst* ev : evs) {
+        const unsigned idx = ev->getIndices()[0];
+        if (idx < 2) {
+          ev->replaceAllUsesWith(cs->getAggregateElement(idx));
+          ev->eraseFromParent();
+        }
+      }
+      ii->replaceAllUsesWith(cs);
+      ii->eraseFromParent();
+      ++folded;
+    }
+
     std::vector<llvm::Instruction*> work;
     for (llvm::Instruction& I : llvm::instructions(F)) {
       if (is_flag_xor(I)) work.push_back(&I);

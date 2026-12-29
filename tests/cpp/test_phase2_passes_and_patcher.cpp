@@ -5352,6 +5352,80 @@ declare {i8, i1} @llvm.uadd.with.overflow.i8(i8, i8)
   };
   EXPECT_EQ(chain_fold(16), 1u);
   EXPECT_EQ(chain_fold(17), 0u);
+
+  // Trivial overflow identities: `{uadd,sadd}.with.overflow(x, ~x) -> {-1, false}` and
+  // `{usub,ssub}.with.overflow(x, x) -> {0, false}` (both operand orders and width i1), plus negatives.
+  {
+    const char* ov_decls =
+        "declare {i32, i1} @llvm.uadd.with.overflow.i32(i32, i32)\n"
+        "declare {i32, i1} @llvm.sadd.with.overflow.i32(i32, i32)\n"
+        "declare {i1, i1} @llvm.uadd.with.overflow.i1(i1, i1)\n"
+        "declare {i32, i1} @llvm.usub.with.overflow.i32(i32, i32)\n"
+        "declare {i32, i1} @llvm.ssub.with.overflow.i32(i32, i32)\n"
+        "declare {<2 x i32>, <2 x i1>} @llvm.uadd.with.overflow.v2i32(<2 x i32>, <2 x i32>)\n";
+    struct OvCase {
+      const char* name;
+      const char* body;
+      uint32_t folded;
+      const char* expect;
+    };
+    const OvCase ov_cases[] = {
+        {"uadd_not_rhs",
+         "define i1 @f(i32 %x) {\nentry:\n  %nx = xor i32 %x, -1\n"
+         "  %o = call {i32, i1} @llvm.uadd.with.overflow.i32(i32 %x, i32 %nx)\n"
+         "  %of = extractvalue {i32, i1} %o, 1\n  ret i1 %of\n}\n",
+         1, "ret i1 false"},
+        {"sadd_not_lhs_val",
+         "define i32 @f(i32 %x) {\nentry:\n  %nx = xor i32 -1, %x\n"
+         "  %o = call {i32, i1} @llvm.sadd.with.overflow.i32(i32 %nx, i32 %x)\n"
+         "  %v = extractvalue {i32, i1} %o, 0\n  ret i32 %v\n}\n",
+         1, "ret i32 -1"},
+        {"uadd_not_i1",
+         "define i1 @f(i1 %x) {\nentry:\n  %nx = xor i1 %x, true\n"
+         "  %o = call {i1, i1} @llvm.uadd.with.overflow.i1(i1 %x, i1 %nx)\n"
+         "  %of = extractvalue {i1, i1} %o, 1\n  ret i1 %of\n}\n",
+         1, "ret i1 false"},
+        {"usub_self",
+         "define i1 @f(i32 %x) {\nentry:\n"
+         "  %o = call {i32, i1} @llvm.usub.with.overflow.i32(i32 %x, i32 %x)\n"
+         "  %of = extractvalue {i32, i1} %o, 1\n  ret i1 %of\n}\n",
+         1, "ret i1 false"},
+        {"ssub_self",
+         "define i32 @f(i32 %x) {\nentry:\n"
+         "  %o = call {i32, i1} @llvm.ssub.with.overflow.i32(i32 %x, i32 %x)\n"
+         "  %v = extractvalue {i32, i1} %o, 0\n  ret i32 %v\n}\n",
+         1, "ret i32 0"},
+        {"neg_vector_uadd_not",
+         "define <2 x i1> @f(<2 x i32> %x) {\nentry:\n  %nx = xor <2 x i32> %x, <i32 -1, i32 -1>\n"
+         "  %o = call {<2 x i32>, <2 x i1>} @llvm.uadd.with.overflow.v2i32(<2 x i32> %x, <2 x i32> %nx)\n"
+         "  %of = extractvalue {<2 x i32>, <2 x i1>} %o, 1\n  ret <2 x i1> %of\n}\n",
+         0, "uadd.with.overflow.v2i32"},
+        {"neg_uadd_xor_1",
+         "define i1 @f(i32 %x) {\nentry:\n  %nx = xor i32 %x, 1\n"
+         "  %o = call {i32, i1} @llvm.uadd.with.overflow.i32(i32 %x, i32 %nx)\n"
+         "  %of = extractvalue {i32, i1} %o, 1\n  ret i1 %of\n}\n",
+         0, "uadd.with.overflow"},
+        {"neg_uadd_diff_var",
+         "define i1 @f(i32 %x, i32 %y) {\nentry:\n  %ny = xor i32 %y, -1\n"
+         "  %o = call {i32, i1} @llvm.uadd.with.overflow.i32(i32 %x, i32 %ny)\n"
+         "  %of = extractvalue {i32, i1} %o, 1\n  ret i1 %of\n}\n",
+         0, "uadd.with.overflow"},
+        {"neg_usub_not",
+         "define i1 @f(i32 %x) {\nentry:\n  %nx = xor i32 %x, -1\n"
+         "  %o = call {i32, i1} @llvm.usub.with.overflow.i32(i32 %x, i32 %nx)\n"
+         "  %of = extractvalue {i32, i1} %o, 1\n  ret i1 %of\n}\n",
+         0, "usub.with.overflow"},
+    };
+    for (const OvCase& oc : ov_cases) {
+      SCOPED_TRACE(oc.name);
+      auto mod = karyo::LiftedModule::from_ir(std::string(oc.body) + ov_decls, karyo::Arch::X86_64);
+      ASSERT_NE(mod, nullptr);
+      EXPECT_EQ(karyo::passes::fold_flag_compares(mod->module()), oc.folded);
+      std::string err;
+      EXPECT_TRUE(mod->verify(&err)) << err;
+      EXPECT_NE(mod->to_ir_string().find(oc.expect), std::string::npos) << mod->to_ir_string();
+    }
+  }
 }
 
 TEST(Phase2PassTest, BranchCondPropEvaluatesOverflowFieldsUnderAnEquality) {

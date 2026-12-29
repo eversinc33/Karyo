@@ -17,7 +17,7 @@ using block_eval_detail::mask_bits;
 
 constexpr uint64_t kMaxStackBoundSpan = 0x4000ULL;
 constexpr size_t kMaxStackBoundRanges = 16;
-constexpr int kMaxStackBoundDepth = 10;
+constexpr int kMaxStackBoundDepth = 16;
 
 bool fits_signed_bits(__int128 v, unsigned bits) {
   if (bits == 0 || bits > 64) return false;
@@ -72,9 +72,9 @@ bool merge_inclusive_ranges(std::vector<std::pair<VA, VA>>& ranges) {
   return ranges.size() <= kMaxStackBoundRanges;
 }
 
-bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64_t& out_lo, int64_t& out_hi,
-                        int depth) {
-  if (depth > kMaxStackBoundDepth || v == 0 || v >= g.size()) return false;
+bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64_t& out_lo, int64_t& out_hi, int depth,
+                        int& budget) {
+  if (depth > kMaxStackBoundDepth || --budget <= 0 || v == 0 || v >= g.size()) return false;
   const ValueGraph::Node& vn = g.node(v);
   if (vn.bits == 0 || vn.bits > 64) return false;
   if (auto c = g.constant_of(v)) {
@@ -92,8 +92,8 @@ bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64
 
   if (vn.opcode == ValueGraph::kSelect) {
     int64_t t_lo = 0, t_hi = 0, f_lo = 0, f_hi = 0;
-    if (!bound_offset_range(g, vn.a, ptr_bits, t_lo, t_hi, depth + 1) ||
-        !bound_offset_range(g, vn.b, ptr_bits, f_lo, f_hi, depth + 1)) {
+    if (!bound_offset_range(g, vn.a, ptr_bits, t_lo, t_hi, depth + 1, budget) ||
+        !bound_offset_range(g, vn.b, ptr_bits, f_lo, f_hi, depth + 1, budget)) {
       return false;
     }
     const int64_t lo = std::min(t_lo, f_lo);
@@ -107,7 +107,38 @@ bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64
   const auto vopc = static_cast<ghidra::OpCode>(vn.opcode);
   switch (vopc) {
     case ghidra::CPUI_COPY:
-      return bound_offset_range(g, vn.a, ptr_bits, out_lo, out_hi, depth + 1);
+      return bound_offset_range(g, vn.a, ptr_bits, out_lo, out_hi, depth + 1, budget);
+
+    case ghidra::CPUI_SUBPIECE: {
+      const unsigned src_bits = g.bits(vn.a);
+      if (vn.imm != 0 || src_bits < vn.bits) return false;
+      int64_t a_lo = 0, a_hi = 0;
+      if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1, budget)) return false;
+      if (!fits_signed_bits(a_lo, vn.bits) || !fits_signed_bits(a_hi, vn.bits) || !in_stack_offset_span(a_lo, a_hi)) {
+        return false;
+      }
+      out_lo = a_lo;
+      out_hi = a_hi;
+      return true;
+    }
+
+    case ghidra::CPUI_INT_OR:
+    case ghidra::CPUI_INT_XOR: {
+      int64_t a_lo = 0, a_hi = 0, b_lo = 0, b_hi = 0;
+      if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1, budget) ||
+          !bound_offset_range(g, vn.b, ptr_bits, b_lo, b_hi, depth + 1, budget)) {
+        return false;
+      }
+      if (a_lo < 0 || b_lo < 0) return false;
+      const __int128 lo = (vopc == ghidra::CPUI_INT_OR) ? static_cast<__int128>(std::max(a_lo, b_lo)) : __int128{0};
+      const __int128 hi = static_cast<__int128>(a_hi) + static_cast<__int128>(b_hi);
+      if (!fits_signed_bits(lo, vn.bits) || !fits_signed_bits(hi, vn.bits) || !in_stack_offset_span(lo, hi)) {
+        return false;
+      }
+      out_lo = static_cast<int64_t>(lo);
+      out_hi = static_cast<int64_t>(hi);
+      return true;
+    }
 
     case ghidra::CPUI_INT_ZEXT: {
       const unsigned ib = g.bits(vn.a);
@@ -126,7 +157,7 @@ bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64
         return true;
       }
       int64_t sub_lo = 0, sub_hi = 0;
-      if (bound_offset_range(g, vn.a, ptr_bits, sub_lo, sub_hi, depth + 1) && sub_lo >= 0) {
+      if (bound_offset_range(g, vn.a, ptr_bits, sub_lo, sub_hi, depth + 1, budget) && sub_lo >= 0) {
         out_lo = sub_lo;
         out_hi = sub_hi;
         return true;
@@ -149,7 +180,7 @@ bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64
         return true;
       }
       int64_t sub_lo = 0, sub_hi = 0;
-      if (bound_offset_range(g, vn.a, ptr_bits, sub_lo, sub_hi, depth + 1) && fits_signed_bits(sub_lo, ib) &&
+      if (bound_offset_range(g, vn.a, ptr_bits, sub_lo, sub_hi, depth + 1, budget) && fits_signed_bits(sub_lo, ib) &&
           fits_signed_bits(sub_hi, ib)) {
         out_lo = sub_lo;
         out_hi = sub_hi;
@@ -173,7 +204,7 @@ bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64
         const uint64_t low = full ^ m;
         if (low <= 0x3FULL && (low & (low + 1u)) == 0) {
           int64_t a_lo = 0, a_hi = 0;
-          if (!bound_offset_range(g, x_id, ptr_bits, a_lo, a_hi, depth + 1)) return false;
+          if (!bound_offset_range(g, x_id, ptr_bits, a_lo, a_hi, depth + 1, budget)) return false;
           const int64_t smask = ~static_cast<int64_t>(low);
           const int64_t lo = a_lo & smask;
           const int64_t hi = a_hi & smask;
@@ -192,7 +223,7 @@ bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64
       auto sh = g.constant_of(vn.b);
       if (!sh || *sh > 6u) return false;
       int64_t a_lo = 0, a_hi = 0;
-      if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1)) return false;
+      if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1, budget)) return false;
       const __int128 lo = static_cast<__int128>(a_lo) * (__int128{1} << *sh);
       const __int128 hi = static_cast<__int128>(a_hi) * (__int128{1} << *sh);
       if (!fits_signed_bits(lo, vn.bits) || !fits_signed_bits(hi, vn.bits) || !in_stack_offset_span(lo, hi)) {
@@ -215,7 +246,7 @@ bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64
         }
         if (mul < -64 || mul > 64) return false;
         int64_t a_lo = 0, a_hi = 0;
-        if (!bound_offset_range(g, x_id, ptr_bits, a_lo, a_hi, depth + 1)) return false;
+        if (!bound_offset_range(g, x_id, ptr_bits, a_lo, a_hi, depth + 1, budget)) return false;
         const __int128 p1 = static_cast<__int128>(a_lo) * mul;
         const __int128 p2 = static_cast<__int128>(a_hi) * mul;
         const __int128 lo = std::min(p1, p2);
@@ -232,7 +263,7 @@ bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64
 
     case ghidra::CPUI_INT_2COMP: {
       int64_t a_lo = 0, a_hi = 0;
-      if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1)) return false;
+      if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1, budget)) return false;
       const __int128 lo = -static_cast<__int128>(a_hi);
       const __int128 hi = -static_cast<__int128>(a_lo);
       if (!fits_signed_bits(lo, vn.bits) || !fits_signed_bits(hi, vn.bits) || !in_stack_offset_span(lo, hi)) {
@@ -245,7 +276,7 @@ bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64
 
     case ghidra::CPUI_INT_NEGATE: {
       int64_t a_lo = 0, a_hi = 0;
-      if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1)) return false;
+      if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1, budget)) return false;
       const __int128 lo = -static_cast<__int128>(a_hi) - 1;
       const __int128 hi = -static_cast<__int128>(a_lo) - 1;
       if (!fits_signed_bits(lo, vn.bits) || !fits_signed_bits(hi, vn.bits) || !in_stack_offset_span(lo, hi)) {
@@ -259,8 +290,8 @@ bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64
     case ghidra::CPUI_INT_ADD:
     case ghidra::CPUI_INT_SUB: {
       int64_t a_lo = 0, a_hi = 0, b_lo = 0, b_hi = 0;
-      if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1) ||
-          !bound_offset_range(g, vn.b, ptr_bits, b_lo, b_hi, depth + 1)) {
+      if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1, budget) ||
+          !bound_offset_range(g, vn.b, ptr_bits, b_lo, b_hi, depth + 1, budget)) {
         return false;
       }
       const bool sub = (vopc == ghidra::CPUI_INT_SUB);
@@ -350,8 +381,8 @@ bool bound_stack_addr_ranges(const ValueGraph& g, ValueId v, ValueId stack_base_
       const ValueGraph::Node& on = g.node(off_id);
       if (on.kind == ValueGraph::Kind::Op && on.opcode == ValueGraph::kSelect) {
         int64_t t_lo = 0, t_hi = 0, f_lo = 0, f_hi = 0;
-        if (bound_offset_range(g, on.a, ptr_bits, t_lo, t_hi, depth + 1) &&
-            bound_offset_range(g, on.b, ptr_bits, f_lo, f_hi, depth + 1)) {
+        if (bound_offset_range(g, on.a, ptr_bits, t_lo, t_hi, depth + 1, budget) &&
+            bound_offset_range(g, on.b, ptr_bits, f_lo, f_hi, depth + 1, budget)) {
           std::vector<std::pair<VA, VA>> combined;
           if (shift_by_delta(base_ranges, t_lo, t_hi, combined) && shift_by_delta(base_ranges, f_lo, f_hi, combined) &&
               merge_inclusive_ranges(combined)) {
@@ -362,7 +393,7 @@ bool bound_stack_addr_ranges(const ValueGraph& g, ValueId v, ValueId stack_base_
       }
     }
     int64_t d_lo = 0, d_hi = 0;
-    if (!bound_offset_range(g, off_id, ptr_bits, d_lo, d_hi, depth + 1)) return false;
+    if (!bound_offset_range(g, off_id, ptr_bits, d_lo, d_hi, depth + 1, budget)) return false;
     std::vector<std::pair<VA, VA>> shifted;
     if (!shift_by_delta(base_ranges, d_lo, d_hi, shifted) || !merge_inclusive_ranges(shifted)) return false;
     out_ranges = std::move(shifted);

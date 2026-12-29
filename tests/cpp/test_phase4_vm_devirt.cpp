@@ -3227,4 +3227,89 @@ TEST(Phase4VMDevirtTest, UserArenaSymbolicStoreInvalidationAndMemBundleRecovery)
     EXPECT_TRUE(r2.jump_indirect_sites.empty());
     EXPECT_NE(r2.module->to_ir_string().find("ret i64 305419896"), std::string::npos) << r2.module->to_ir_string();
   }
+
+  // 4. Stack-bounded `sext(add(trunc(or(0, zext(i8))), -1))` store preserves disjoint `vmctx` arena,
+  //    while an unbounded `sext(sub(ecx, 1))` stack store fails closed and invalidates `vmctx`.
+  {
+    auto emit_u64 = [](std::vector<uint8_t>& c, uint64_t v) {
+      for (int i = 0; i < 8; ++i)
+        c.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    auto run_case = [&](const std::vector<uint8_t>& code, bool expect_preserved, const char* tag) {
+      auto pe = build_vm_pe64(code, std::vector<uint8_t>(0x1000, 0));
+      auto img = karyo::PEImage::load_bytes(pe, tag);
+      ASSERT_NE(img, nullptr) << tag;
+      karyo::OverlayMap ov = img->base_overlay();
+      karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+      karyo::ConcolicOptions opts;
+      opts.entry_va = 0x140001000ULL;
+      opts.func_name = tag;
+      opts.num_args = 1;
+      opts.fresh_stack = true;
+      opts.memory.arenas.push_back(karyo::MemoryArenaSpec{"vmctx", 0x140002000ULL, 0x1000, false, false});
+      opts.post_opt.level = karyo::ConcolicOptLevel::None;
+      auto res = ex.explore(ov, opts);
+      ASSERT_NE(res.module, nullptr) << tag;
+      const std::string raw_ir = res.module->to_ir_string();
+      if (expect_preserved) {
+        EXPECT_NE(raw_ir.find("ret i64 17476"), std::string::npos) << tag << "\n" << raw_ir;
+      } else {
+        EXPECT_EQ(raw_ir.find("ret i64 17476"), std::string::npos) << tag << "\n" << raw_ir;
+      }
+    };
+
+    // Positive: `sub rsp, 0x200; movzx rax, cl; or rax, 4; xor rax, 2; sub eax, 1; movsxd rax, eax; mov byte
+    // [rsp+rax+0x10], 0x2a`
+    {
+      std::vector<uint8_t> c;
+      auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+      emit({0x48, 0x81, 0xEC, 0x00, 0x02, 0x00, 0x00});  // sub rsp, 0x200
+      emit({0x48, 0xBB});                                // movabs rbx, 0x140002000
+      emit_u64(c, 0x140002000ULL);
+      emit({0x48, 0xC7, 0x43, 0x10, 0x44, 0x44, 0x00, 0x00});  // mov qword [rbx+0x10], 0x4444
+      emit({0x48, 0x0F, 0xB6, 0xC1});                          // movzx rax, cl
+      emit({0x48, 0x83, 0xC8, 0x04});                          // or rax, 4 (non-zero OR)
+      emit({0x48, 0x83, 0xF0, 0x02});                          // xor rax, 2 (non-zero XOR)
+      emit({0x83, 0xE8, 0x01});                                // sub eax, 1 (trunc i64->i32 + add -1)
+      emit({0x48, 0x63, 0xC0});                                // movsxd rax, eax (sext i32->i64)
+      emit({0xC6, 0x44, 0x04, 0x10, 0x2A});                    // mov byte [rsp+rax+0x10], 0x2a
+      emit({0x48, 0x8B, 0x43, 0x10});                          // mov rax, [rbx+0x10]
+      emit({0x48, 0x81, 0xC4, 0x00, 0x02, 0x00, 0x00, 0xC3});  // add rsp, 0x200; ret
+      run_case(c, true, "stack_subpiece_or_bounded");
+    }
+
+    // Adversarial negative 1: OR with negative operand (`movsx rax, cl; or rax, 4`) fails closed.
+    {
+      std::vector<uint8_t> c;
+      auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+      emit({0x48, 0x81, 0xEC, 0x00, 0x02, 0x00, 0x00});  // sub rsp, 0x200
+      emit({0x48, 0xBB});                                // movabs rbx, 0x140002000
+      emit_u64(c, 0x140002000ULL);
+      emit({0x48, 0xC7, 0x43, 0x10, 0x44, 0x44, 0x00, 0x00});  // mov qword [rbx+0x10], 0x4444
+      emit({0x48, 0x0F, 0xBE, 0xC1});                          // movsx rax, cl (signed [-128, 127])
+      emit({0x48, 0x83, 0xC8, 0x04});                          // or rax, 4 (negative operand!)
+      emit({0xC6, 0x44, 0x04, 0x10, 0x2A});                    // mov byte [rsp+rax+0x10], 0x2a
+      emit({0x48, 0x8B, 0x43, 0x10});                          // mov rax, [rbx+0x10]
+      emit({0x48, 0x81, 0xC4, 0x00, 0x02, 0x00, 0x00, 0xC3});  // add rsp, 0x200; ret
+      run_case(c, false, "stack_or_negative_operand");
+    }
+
+    // Adversarial negative 2: unconstrained 32-bit `ecx` -> `sub eax, 1; movsxd rax, eax; mov byte [rsp+rax+0x10],
+    // 0x2a` can escape the 64 KiB local stack frame and alias `vmctx` (must invalidate `vmctx`).
+    {
+      std::vector<uint8_t> c;
+      auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+      emit({0x48, 0x81, 0xEC, 0x00, 0x02, 0x00, 0x00});  // sub rsp, 0x200
+      emit({0x48, 0xBB});                                // movabs rbx, 0x140002000
+      emit_u64(c, 0x140002000ULL);
+      emit({0x48, 0xC7, 0x43, 0x10, 0x44, 0x44, 0x00, 0x00});  // mov qword [rbx+0x10], 0x4444
+      emit({0x89, 0xC8});                                      // mov eax, ecx (unbounded i32)
+      emit({0x83, 0xE8, 0x01});                                // sub eax, 1
+      emit({0x48, 0x63, 0xC0});                                // movsxd rax, eax
+      emit({0xC6, 0x44, 0x04, 0x10, 0x2A});                    // mov byte [rsp+rax+0x10], 0x2a
+      emit({0x48, 0x8B, 0x43, 0x10});                          // mov rax, [rbx+0x10]
+      emit({0x48, 0x81, 0xC4, 0x00, 0x02, 0x00, 0x00, 0xC3});  // add rsp, 0x200; ret
+      run_case(c, false, "stack_subpiece_unbounded");
+    }
+  }
 }
