@@ -68,8 +68,10 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
 
 /// Promotes a constant-offset `addrspace(1)` window rooted at an entry-dominating symbolic integer base
 /// into a local `addrspace(0)` alloca with exact non-speculative byte-level entry init and exit writeback.
+/// When `assume_disjoint_bases` is true, distinct entry `Argument` bases with constant-offset accesses are
+/// treated as non-aliasing.
 uint32_t promote_symbolic_stack_window(llvm::Module& mod, Arch arch, uint64_t max_window_bytes = 4096,
-                                       uint32_t min_accesses = 2);
+                                       uint32_t min_accesses = 2, bool assume_disjoint_bases = false);
 
 /// Sound escape-aware intra-block byte-granular store-to-load forwarding for non-escaping allocas.
 uint32_t forward_alloca_loads(llvm::Module& mod);
@@ -557,8 +559,9 @@ struct PromoteSymbolicStackWindowPass : llvm::PassInfoMixin<PromoteSymbolicStack
   Arch arch = Arch::X86_64;
   uint64_t max_window_bytes = 4096;
   uint32_t min_accesses = 2;
+  bool assume_disjoint_bases = false;
   llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
-    if (passes::promote_symbolic_stack_window(mod, arch, max_window_bytes, min_accesses) == 0) {
+    if (passes::promote_symbolic_stack_window(mod, arch, max_window_bytes, min_accesses, assume_disjoint_bases) == 0) {
       return llvm::PreservedAnalyses::all();
     }
     llvm::PreservedAnalyses pa;

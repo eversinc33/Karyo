@@ -588,6 +588,84 @@ entry:
     _, syms_oob = _parse_coff_symbols(adv_oob_call.emit_coff(embed_const_overlay=ov))
     assert "__karyo_va_140003080" in syms_oob, syms_oob
 
+    # 5. Select/PHI of Constant VAs passed to external calls embed cleanly both WITH and WITHOUT `!karyo.reloc_vas`.
+    for with_reloc in (True, False):
+        reloc_md = "!karyo.reloc_vas = !{!1}\n!1 = !{i64 5368717312, i64 5368717376}\n" if with_reloc else ""
+        sel_call_ir = karyo.module_from_ir(
+            f"""
+declare i64 @WriteFile(i64, i64, i64, i64, i64)
+define i64 @sub_140001000(i1 %cond) {{
+entry:
+  %s = select i1 %cond, i64 5368717312, i64 5368717376
+  %r1 = call i64 @WriteFile(i64 1, i64 5368717312, i64 11, i64 0, i64 0)
+  %r2 = call i64 @WriteFile(i64 1, i64 %s, i64 8, i64 0, i64 0)
+  %sum = add i64 %r1, %r2
+  ret i64 %sum
+}}
+
+!karyo.image_bounds = !{{!0}}
+{reloc_md}!0 = !{{i64 5368709120, i64 5368725504}}
+""",
+            arch="x86_64",
+            entry_va=0x140001000,
+        )
+        coff_sel = sel_call_ir.emit_coff(embed_const_overlay=ov)
+        _, syms_sel = _parse_coff_symbols(coff_sel)
+        assert "__karyo_va_140002000" not in syms_sel, (with_reloc, syms_sel)
+        assert "__karyo_va_140002040" not in syms_sel, (with_reloc, syms_sel)
+        assert table_bytes in coff_sel, with_reloc
+        assert str_bytes in coff_sel, with_reloc
+
+    # 6. Adversarial B1/B2/B3 negatives:
+    #    - Dead PHINode cycle with 0 CallBase users must NOT embed or leak `__karyo_va_*`.
+    #    - Non-reloc call arg sharing a VA rejected by a StoreInst rolls back cleanly (no new leak).
+    #    - Defined internal callee arg must NOT embed.
+    #    - Select feeding both a CallBase arg and an ICmp must NOT embed.
+    adv_embed_ir = karyo.module_from_ir(
+        """
+declare i64 @WriteFile(i64, i64, i64, i64, i64)
+
+define i64 @internal_callee(i64 %x) {
+entry:
+  ret i64 %x
+}
+
+define i64 @sub_140001000(i1 %c) {
+entry:
+  br label %dead_loop
+dead_loop:
+  %dp = phi i64 [ 5368717312, %entry ], [ %dp, %dead_loop ]
+  br i1 %c, label %dead_loop, label %next
+next:
+  %s = select i1 %c, i64 5368717376, i64 5368717312
+  %cmp = icmp eq i64 %s, 5368717376
+  %w1 = call i64 @WriteFile(i64 1, i64 %s, i64 4, i64 0, i64 0)
+  %ic = call i64 @internal_callee(i64 5368717376)
+  %pw = inttoptr i64 5368717312 to ptr addrspace(1)
+  store i8 1, ptr addrspace(1) %pw, align 1
+  %w2 = call i64 @WriteFile(i64 1, i64 5368717312, i64 4, i64 0, i64 0)
+  %z = zext i1 %cmp to i64
+  %r1 = add i64 %w1, %ic
+  %r2 = add i64 %r1, %w2
+  %r3 = add i64 %r2, %z
+  ret i64 %r3
+}
+
+!karyo.image_bounds = !{!0}
+!0 = !{i64 5368709120, i64 5368725504}
+""",
+        arch="x86_64",
+        entry_va=0x140001000,
+    )
+    coff_adv_embed = adv_embed_ir.emit_coff(embed_const_overlay=ov)
+    _, syms_adv_embed = _parse_coff_symbols(coff_adv_embed)
+    assert str_bytes not in coff_adv_embed
+    assert "__karyo_va_140002040" not in syms_adv_embed, syms_adv_embed
+    # `0x140002000` is directly written via `store`, so it stays external (`__karyo_va_140002000`), not embedded.
+    assert table_bytes not in coff_adv_embed
+
+
+
 
 
 

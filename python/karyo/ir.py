@@ -935,9 +935,15 @@ class LiftedIR:
         self,
         max_window_bytes: int = 4096,
         min_accesses: int = 2,
+        *,
+        assume_disjoint_bases: bool = False,
     ) -> int:
         count = int(
-            self._handle.promote_symbolic_stack_window(int(max_window_bytes), int(min_accesses))
+            self._handle.promote_symbolic_stack_window(
+                int(max_window_bytes),
+                int(min_accesses),
+                bool(assume_disjoint_bases),
+            )
         )
         if count > 0:
             self._sync_workspace()

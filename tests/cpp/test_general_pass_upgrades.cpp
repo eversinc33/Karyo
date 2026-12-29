@@ -1157,6 +1157,91 @@ entry:
                                                 "vm_arena", true, false, false, true),
             0u);
   EXPECT_EQ(mod_neg->to_ir_string().find("alloca"), std::string::npos) << mod_neg->to_ir_string();
+
+  // Regression: Phase-2 promoted `sub %addr, base_va -> gep %arena` must NOT be double-localized,
+  // while `assume_isolated=true` localizes direct and dynamic external CallBase arguments cleanly.
+  const std::string ir_call_and_no_double = R"(
+declare i64 @WriteFile(i64, i64, i64, i64, i64)
+
+define void @repro_natstk_no_double(i64 %idx) {
+entry:
+  %a = add i64 %idx, 87960931270304
+  %lo = and i64 %a, 127
+  %addr = add i64 %lo, 87960931270272
+  %p = inttoptr i64 %addr to ptr addrspace(1)
+  store i8 48, ptr addrspace(1) %p, align 1
+  %w = call i64 @WriteFile(i64 1, i64 87960931270408, i64 1, i64 0, i64 0)
+  ret void
+}
+
+define void @repro_natstk_dyn_and_call(i64 %idx) {
+entry:
+  %a = add i64 %idx, 87960931270304
+  %p = inttoptr i64 %a to ptr addrspace(1)
+  store i8 48, ptr addrspace(1) %p, align 1
+  %w = call i64 @WriteFile(i64 1, i64 %a, i64 1, i64 87960931270408, i64 0)
+  ret void
+}
+)";
+  auto mod_fix = karyo::LiftedModule::from_ir(ir_call_and_no_double, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod_fix, nullptr);
+  EXPECT_GT(karyo::passes::promote_memory_arena(mod_fix->module(), karyo::Arch::X86_64, 0x5000000FFB00ULL, 0x600,
+                                                "natstk", false, true, true, true),
+            0u);
+  ASSERT_TRUE(mod_fix->verify(&err)) << err << "\n" << mod_fix->to_ir_string();
+  const std::string fix_ir = mod_fix->to_ir_string();
+  // In `repro_natstk_no_double`, `%addr` is localized BEFORE Phase-2b and attached via provenance
+  // (zero `sub ..., 87960931269376` double-ptrtoint corruption!), while `87960931270408` in `@WriteFile` IS localized!
+  EXPECT_EQ(fix_ir.find("sub i64 %addr, 87960931269376"), std::string::npos) << fix_ir;
+  EXPECT_EQ(fix_ir.find("87960931270408"), std::string::npos) << fix_ir;
+  // In `repro_natstk_dyn_and_call`, `%a` feeds both dynamic `store i8` and `@WriteFile` -> localized & attached!
+  EXPECT_EQ(fix_ir.find("store i8 48, ptr addrspace(1)"), std::string::npos) << fix_ir;
+
+  // Adversarial regressions (B3/B4/B5):
+  // - `sub %end_va, arena_va` (op1) must NOT localize `%end_va - arena_va` pointer-difference math.
+  // - Defined internal callee and `InlineAsm` must NOT localize arena ints.
+  // - `AtomicRMWInst` and mixed dynamic `SelectPtrSplit` must stay promoted cleanly via Phase 2b.
+  const std::string ir_adv_loc = R"(
+declare i64 @WriteFile(i64, i64, i64, i64, i64)
+
+define i64 @internal_helper(i64 %p) {
+entry:
+  ret i64 %p
+}
+
+define i64 @sub_op1_and_internal_neg(i64 %end_va) {
+entry:
+  %len = sub i64 %end_va, 87960931270272
+  %w = call i64 @WriteFile(i64 1, i64 %len, i64 1, i64 0, i64 0)
+  %h = call i64 @internal_helper(i64 87960931270272)
+  %sum = add i64 %w, %h
+  ret i64 %sum
+}
+
+define i64 @rmw_and_mixed_sel(i1 %cond, i64 %idx, i64 %other_va) {
+entry:
+  %lo = and i64 %idx, 120
+  %addr = add i64 %lo, 87960931270272
+  %p = inttoptr i64 %addr to ptr addrspace(1)
+  %old = atomicrmw add ptr addrspace(1) %p, i64 1 seq_cst, align 8
+  %sel = select i1 %cond, i64 %addr, i64 %other_va
+  %sp = inttoptr i64 %sel to ptr addrspace(1)
+  %sv = load i8, ptr addrspace(1) %sp, align 1
+  %zv = zext i8 %sv to i64
+  %r = add i64 %old, %zv
+  ret i64 %r
+}
+)";
+  auto mod_adv_loc = karyo::LiftedModule::from_ir(ir_adv_loc, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod_adv_loc, nullptr);
+  karyo::passes::promote_memory_arena(mod_adv_loc->module(), karyo::Arch::X86_64, 0x5000000FFB00ULL, 0x600, "natstk",
+                                      false, true, true, true);
+  ASSERT_TRUE(mod_adv_loc->verify(&err)) << err << "\n" << mod_adv_loc->to_ir_string();
+  const std::string adv_loc_ir = mod_adv_loc->to_ir_string();
+  EXPECT_NE(adv_loc_ir.find("%len = sub i64 %end_va, 87960931270272"), std::string::npos) << adv_loc_ir;
+  EXPECT_NE(adv_loc_ir.find("call i64 @internal_helper(i64 87960931270272)"), std::string::npos) << adv_loc_ir;
+  EXPECT_EQ(adv_loc_ir.find("atomicrmw add ptr addrspace(1)"), std::string::npos) << adv_loc_ir;
+  EXPECT_NE(adv_loc_ir.find("asel.t:"), std::string::npos) << adv_loc_ir;
 }
 
 TEST(GeneralPassUpgradesTest, PromoteSymbolicStackWindowPositiveAndAdversarialNegatives) {
@@ -1342,6 +1427,74 @@ entry:
                                              karyo::Arch::X86, 0x00401000ULL);
   ASSERT_NE(m32_ov, nullptr);
   EXPECT_EQ(karyo::passes::promote_symbolic_stack_window(m32_ov->module(), karyo::Arch::X86), 0u);
+
+  // 3. Opt-in `assume_disjoint_bases=true` promotes a two-base VM handler (`%rcx` vmctx vs `%rdx` vmstk)
+  //    while default (`false`) fails closed, and unknown/dynamic bases still fail closed even when enabled.
+  const std::string ir_two_base = R"(
+define i64 @hdl_two_base(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  %imm = load i64, ptr addrspace(1) %p0, align 1
+  %m8 = add i64 %rdx, -8
+  %pm8 = inttoptr i64 %m8 to ptr addrspace(1)
+  store i64 %imm, ptr addrspace(1) %pm8, align 1
+  %ctx_a = add i64 %rcx, 176
+  %ctx_p = inttoptr i64 %ctx_a to ptr addrspace(1)
+  %val = load i64, ptr addrspace(1) %ctx_p, align 1
+  %sp_val = load i64, ptr addrspace(1) %pm8, align 1
+  %res = xor i64 %val, %sp_val
+  store i64 %res, ptr addrspace(1) %p0, align 1
+  ret i64 %rdx
+}
+)";
+  auto m_tb_def = karyo::LiftedModule::from_ir(ir_two_base, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(m_tb_def, nullptr);
+  EXPECT_EQ(karyo::passes::promote_symbolic_stack_window(m_tb_def->module(), karyo::Arch::X86_64), 0u);
+
+  auto m_tb_opt = karyo::LiftedModule::from_ir(ir_two_base, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(m_tb_opt, nullptr);
+  EXPECT_EQ(karyo::passes::promote_symbolic_stack_window(m_tb_opt->module(), karyo::Arch::X86_64, 4096, 2, true), 4u);
+  ASSERT_TRUE(m_tb_opt->verify(&err)) << err << "\n" << m_tb_opt->to_ir_string();
+
+  auto m_tb_pipe = karyo::LiftedModule::from_ir(ir_two_base, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(m_tb_pipe, nullptr);
+  EXPECT_NO_THROW(m_tb_pipe->run_passes("promote_symbolic_stack_window<assume_disjoint_bases=1>"));
+  EXPECT_NE(m_tb_pipe->to_ir_string().find("%karyo_symwin"), std::string::npos);
+  EXPECT_THROW(m_tb_pipe->run_passes("promote_symbolic_stack_window<assume_disjoint_bases=2>"), std::runtime_error);
+
+  // Even with `assume_disjoint_bases=true`, a dynamic/non-Argument offset write still fails closed.
+  const std::string ir_two_base_dyn = R"(
+define i64 @hdl_two_base_dyn(i64 %rcx, i64 %rdx, i64 %idx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  %dyn = add i64 %rcx, %idx
+  %dp = inttoptr i64 %dyn to ptr addrspace(1)
+  store i64 2, ptr addrspace(1) %dp, align 1
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+}
+)";
+  auto m_tb_dyn = karyo::LiftedModule::from_ir(ir_two_base_dyn, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(m_tb_dyn, nullptr);
+  EXPECT_EQ(karyo::passes::promote_symbolic_stack_window(m_tb_dyn->module(), karyo::Arch::X86_64, 4096, 2, true), 0u);
+
+  // Even with `assume_disjoint_bases=true`, atomic/volatile accesses on another Argument base impose
+  // memory ordering barriers and MUST fail closed.
+  const std::string ir_two_base_atomic = R"(
+define i64 @hdl_two_base_atomic(i64 %rcx, i64 %rdx) {
+entry:
+  %p0 = inttoptr i64 %rdx to ptr addrspace(1)
+  store i64 1, ptr addrspace(1) %p0, align 1
+  %pc = inttoptr i64 %rcx to ptr addrspace(1)
+  store atomic i64 2, ptr addrspace(1) %pc release, align 8
+  %v = load i64, ptr addrspace(1) %p0, align 1
+  ret i64 %v
+}
+)";
+  auto m_tb_atom = karyo::LiftedModule::from_ir(ir_two_base_atomic, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(m_tb_atom, nullptr);
+  EXPECT_EQ(karyo::passes::promote_symbolic_stack_window(m_tb_atom->module(), karyo::Arch::X86_64, 4096, 2, true), 0u);
 }
 
 }  // namespace

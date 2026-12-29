@@ -735,190 +735,306 @@ std::vector<uint8_t> LiftedModule::emit_coff_object(bool allow_preview, const Ov
   // Optional constant-overlay embedding: materialize referenced read-only `MemoryMutability::Constant`
   // `@__karyo_va_<hex>` slices as private constant globals so standalone COFF `.obj` files carry
   // constant tables/strings without undefined external VA symbols.
-  if (embed_const_overlay != nullptr && !symbolizer.created_va_globals.empty()) {
+  if (embed_const_overlay != nullptr) {
     constexpr size_t kMaxEmbedSliceBytes = 65536;
     constexpr size_t kMaxTraversalSteps = 128;
-    const llvm::DataLayout& cdl = cloned->getDataLayout();
 
-    for (const auto& [va, gv] : symbolizer.created_va_globals) {
-      if (!gv || gv->use_empty()) continue;
-
-      bool reject = false;
-      bool call_arg_escape = false;
-      uint64_t max_end = 0;
-
-      struct UseState {
-        const llvm::Value* val;
-        uint64_t off;
-      };
-      llvm::SmallVector<UseState, 16> work;
-      work.push_back({gv, 0});
-      llvm::DenseMap<const llvm::Value*, uint64_t> max_off_seen;
-      max_off_seen[gv] = 0;
-      size_t steps = 0;
-
-      auto enqueue = [&](const llvm::Value* next_v, uint64_t next_off) -> bool {
-        if (next_off > kMaxEmbedSliceBytes) return false;
-        auto it = max_off_seen.find(next_v);
-        if (it != max_off_seen.end()) {
-          if (next_off <= it->second) return true;
-          // Increasing offset returning to a `PHINode` indicates a pointer-bump loop -> fail closed.
-          if (llvm::isa<llvm::PHINode>(next_v)) return false;
-          it->second = next_off;
-        } else {
-          max_off_seen[next_v] = next_off;
+    auto is_embeddable_call_arg = [](const llvm::CallBase* cb, unsigned oi) -> bool {
+      if (!cb || cb->isInlineAsm() || oi >= cb->arg_size() || cb->paramHasAttr(oi, llvm::Attribute::ImmArg)) {
+        return false;
+      }
+      if (const auto* cf = cb->getCalledFunction()) {
+        if (!cf->isDeclaration() || cf->isIntrinsic() || cf->getName().starts_with(intrinsics::kKaryoPrefix)) {
+          return false;
         }
-        work.push_back({next_v, next_off});
-        return true;
-      };
+      }
+      return true;
+    };
 
-      while (!work.empty() && !reject) {
-        if (++steps > kMaxTraversalSteps) {
-          reject = true;
-          break;
-        }
-        const UseState st = work.pop_back_val();
-        for (const llvm::Use& u : st.val->uses()) {
-          const llvm::User* U = u.getUser();
-          if (const auto* li = llvm::dyn_cast<llvm::LoadInst>(U)) {
-            if (u.getOperandNo() != li->getPointerOperandIndex()) {
-              reject = true;
-              break;
-            }
-            llvm::TypeSize tsz = cdl.getTypeStoreSize(li->getType());
-            uint64_t end_off = 0;
-            if (tsz.isScalable() || tsz.getFixedValue() == 0 ||
-                __builtin_add_overflow(st.off, tsz.getFixedValue(), &end_off) || end_off > kMaxEmbedSliceBytes) {
-              reject = true;
-              break;
-            }
-            max_end = std::max(max_end, end_off);
-          } else if (llvm::isa<llvm::StoreInst>(U) || llvm::isa<llvm::AtomicRMWInst>(U) ||
-                     llvm::isa<llvm::AtomicCmpXchgInst>(U)) {
-            reject = true;
-            break;
-          } else if (const auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(U)) {
-            if (u.getOperandNo() == 0) {
-              reject = true;
-              break;
-            }
-            uint64_t end_off = 0;
-            if (const auto* lci = llvm::dyn_cast<llvm::ConstantInt>(mi->getLength());
-                lci && lci->getValue().getActiveBits() <= 64 &&
-                !__builtin_add_overflow(st.off, lci->getZExtValue(), &end_off) && end_off <= kMaxEmbedSliceBytes) {
-              max_end = std::max(max_end, end_off);
-            } else {
-              reject = true;
-              break;
-            }
-          } else if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(U)) {
-            uint64_t need_end = 0;
-            if (&u == &cb->getCalledOperandUse() || __builtin_add_overflow(st.off, uint64_t{1}, &need_end) ||
-                need_end > kMaxEmbedSliceBytes) {
-              reject = true;
-              break;
-            }
-            max_end = std::max(max_end, need_end);
-            call_arg_escape = true;
-          } else if (const auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(U)) {
-            // Allow `ptrtoint @__karyo_va_<hex>` ONLY when every user is a non-callee `CallBase` argument
-            // (e.g. passing a read-only string/buffer VA to an external API).
-            uint64_t need_end = 0;
-            if (pti->use_empty() || __builtin_add_overflow(st.off, uint64_t{1}, &need_end) ||
-                need_end > kMaxEmbedSliceBytes) {
-              reject = true;
-              break;
-            }
-            for (const llvm::Use& pu : pti->uses()) {
-              const auto* cb = llvm::dyn_cast<llvm::CallBase>(pu.getUser());
-              if (!cb || &pu == &cb->getCalledOperandUse()) {
-                reject = true;
-                break;
-              }
-            }
-            if (reject) break;
-            max_end = std::max(max_end, need_end);
-            call_arg_escape = true;
-          } else if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(U)) {
-            if (u.getOperandNo() != 0) {
-              reject = true;
-              break;
-            }
-            llvm::APInt off_ap(cdl.getIndexSizeInBits(0), 0);
-            uint64_t next_off = 0;
-            if (gep->accumulateConstantOffset(cdl, off_ap)) {
-              const int64_t delta = off_ap.getSExtValue();
-              if (delta < 0 || __builtin_add_overflow(st.off, static_cast<uint64_t>(delta), &next_off) ||
-                  !enqueue(gep, next_off)) {
-                reject = true;
-                break;
-              }
-            } else if (gep->getNumIndices() == 1 && gep->getSourceElementType()->isIntegerTy(8)) {
-              llvm::Value* idx = gep->getOperand(1);
-              llvm::ConstantRange r = ir::compute_value_range_native(idx, cdl, 12);
-              if (r.isEmptySet() || r.isFullSet() || r.isWrappedSet() || r.getSignedMin().isNegative() ||
-                  r.getUnsignedMax().ugt(kMaxEmbedSliceBytes) ||
-                  __builtin_add_overflow(st.off, static_cast<uint64_t>(r.getUnsignedMax().getZExtValue()), &next_off) ||
-                  !enqueue(gep, next_off)) {
-                reject = true;
-                break;
-              }
-            } else {
-              reject = true;
-              break;
-            }
-          } else if (llvm::isa<llvm::BitCastOperator>(U) || llvm::isa<llvm::AddrSpaceCastOperator>(U)) {
-            if (!enqueue(U, st.off)) {
-              reject = true;
-              break;
-            }
-          } else if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(U)) {
-            if (u.getOperandNo() == 0 || !enqueue(sel, st.off)) {
-              reject = true;
-              break;
-            }
-          } else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(U)) {
-            if (!enqueue(phi, st.off)) {
-              reject = true;
-              break;
-            }
+    auto int_feeds_only_call_args = [&](const llvm::Value* root, size_t max_steps) -> bool {
+      if (root->use_empty()) return false;
+      bool saw_call_arg = false;
+      llvm::SmallVector<const llvm::Value*, 16> pwork{root};
+      llvm::SmallPtrSet<const llvm::Value*, 32> pseen{root};
+      size_t psteps = 0;
+      while (!pwork.empty()) {
+        if (++psteps > max_steps) return false;
+        const llvm::Value* pv = pwork.pop_back_val();
+        for (const llvm::Use& pu : pv->uses()) {
+          const llvm::User* pU = pu.getUser();
+          if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(pU)) {
+            if (!is_embeddable_call_arg(cb, pu.getOperandNo())) return false;
+            saw_call_arg = true;
+          } else if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(pU)) {
+            if (pu.getOperandNo() == 0 || sel->use_empty()) return false;
+            if (pseen.insert(sel).second) pwork.push_back(sel);
+          } else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(pU)) {
+            if (phi->use_empty()) return false;
+            if (pseen.insert(phi).second) pwork.push_back(phi);
           } else {
-            // Fail closed on `ICmpInst`, `ReturnInst`, or any other escaping/identity-sensitive user.
-            reject = true;
-            break;
+            return false;
           }
         }
       }
-      if (reject) continue;
+      return saw_call_arg;
+    };
 
-      // Read contiguous `MemoryMutability::Constant` bytes starting at `va`.
-      // For `call_arg_escape`, probe `kMaxEmbedSliceBytes + 1` bytes so regions > 64KB fail closed
-      // instead of silently truncating.
-      const size_t limit = call_arg_escape ? (kMaxEmbedSliceBytes + 1u) : static_cast<size_t>(max_end);
-      if (limit == 0) continue;
-      std::vector<uint8_t> bytes;
-      bytes.reserve(std::min<size_t>(limit, 4096u));
-      for (size_t k = 0; k < limit; ++k) {
-        if (k > 0 && va > std::numeric_limits<VA>::max() - k) break;
-        MemoryMutability mut = MemoryMutability::Mutable;
-        auto b = embed_const_overlay->read_byte(va + k, &mut);
-        if (!b.has_value() || mut != MemoryMutability::Constant) break;
-        bytes.push_back(*b);
+    // Symbolize direct `ConstantInt` call arguments (and `select`/`phi` arms feeding only call
+    // arguments) whose VA starts a bounded (`1..kMaxEmbedSliceBytes`) `Constant` overlay slice.
+    // Record every rewrite so any global rejected or skipped by the embed loop rolls back cleanly.
+    auto has_bounded_const_slice = [&](VA va) -> bool {
+      if (va < 0x10000ULL) return false;
+      MemoryMutability mut = MemoryMutability::Mutable;
+      if (!embed_const_overlay->read_byte(va, &mut).has_value() || mut != MemoryMutability::Constant) return false;
+      for (size_t k = 1; k <= kMaxEmbedSliceBytes; ++k) {
+        if (va > std::numeric_limits<VA>::max() - k) return true;
+        MemoryMutability m2 = MemoryMutability::Mutable;
+        if (!embed_const_overlay->read_byte(va + k, &m2).has_value() || m2 != MemoryMutability::Constant) return true;
       }
-      if (bytes.empty()) continue;
-      if (call_arg_escape && bytes.size() > kMaxEmbedSliceBytes) continue;
-      if (max_end > 0 && bytes.size() < max_end) continue;
+      return false;
+    };
+    struct PrepassRewrite {
+      llvm::Instruction* inst = nullptr;
+      unsigned op_idx = 0;
+      llvm::ConstantInt* orig = nullptr;
+    };
+    std::unordered_map<llvm::GlobalVariable*, std::vector<PrepassRewrite>> prepass_rewrites;
+    llvm::SmallPtrSet<llvm::GlobalVariable*, 16> prepass_new_gvs;
+    auto symbolize_prepass_operand = [&](llvm::Instruction& I, unsigned op_idx, llvm::ConstantInt* ci) {
+      const VA va = ci->getZExtValue();
+      if (!has_bounded_const_slice(va)) return;
+      std::ostringstream ss;
+      ss << intrinsics::kSymVaPrefix.data() << std::hex << va;
+      const bool existed = (cloned->getNamedValue(ss.str()) != nullptr);
+      auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(symbolizer.get_or_create_va_global(va));
+      if (!gv) return;
+      if (!existed) prepass_new_gvs.insert(gv);
+      I.setOperand(op_idx, llvm::ConstantExpr::getPtrToInt(gv, ci->getType()));
+      prepass_rewrites[gv].push_back(PrepassRewrite{&I, op_idx, ci});
+    };
+    for (auto& F : *cloned) {
+      if (F.isDeclaration()) continue;
+      for (auto& BB : F) {
+        for (auto& I : BB) {
+          if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+            for (unsigned a = 0; a < cb->arg_size(); ++a) {
+              if (!is_embeddable_call_arg(cb, a)) continue;
+              if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cb->getArgOperand(a));
+                  ci && ci->getBitWidth() == ptr_bits) {
+                symbolize_prepass_operand(I, a, ci);
+              }
+            }
+          } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+            if (sel->getType()->isIntegerTy(ptr_bits) && int_feeds_only_call_args(sel, /*max_steps=*/32)) {
+              for (unsigned oi : {1u, 2u}) {
+                if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(sel->getOperand(oi))) {
+                  symbolize_prepass_operand(I, oi, ci);
+                }
+              }
+            }
+          } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(&I)) {
+            if (phi->getType()->isIntegerTy(ptr_bits) && int_feeds_only_call_args(phi, /*max_steps=*/32)) {
+              for (unsigned p = 0; p < phi->getNumIncomingValues(); ++p) {
+                if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(phi->getIncomingValue(p))) {
+                  symbolize_prepass_operand(I, phi->getOperandNumForIncomingValue(p), ci);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
 
-      auto* init = llvm::ConstantDataArray::get(c, bytes);
-      std::ostringstream pss;
-      pss << "__karyo_const_" << std::hex << va;
-      auto* priv_gv = new llvm::GlobalVariable(*cloned, init->getType(), /*isConstant=*/true,
-                                               llvm::GlobalValue::PrivateLinkage, init, pss.str());
-      priv_gv->setDSOLocal(true);
-      const uint64_t low_bit = (va == 0) ? 16ULL : (va & (~va + 1ULL));
-      priv_gv->setAlignment(llvm::Align(std::min<uint64_t>(low_bit, 16ULL)));
-      gv->replaceAllUsesWith(priv_gv);
-      gv->eraseFromParent();
+    llvm::SmallPtrSet<llvm::GlobalVariable*, 16> embedded_gvs;
+    if (!symbolizer.created_va_globals.empty()) {
+      const llvm::DataLayout& cdl = cloned->getDataLayout();
+
+      for (const auto& [va, gv] : symbolizer.created_va_globals) {
+        if (!gv || gv->use_empty()) continue;
+
+        bool reject = false;
+        bool call_arg_escape = false;
+        uint64_t max_end = 0;
+
+        struct UseState {
+          const llvm::Value* val;
+          uint64_t off;
+        };
+        llvm::SmallVector<UseState, 16> work;
+        work.push_back({gv, 0});
+        llvm::DenseMap<const llvm::Value*, uint64_t> max_off_seen;
+        max_off_seen[gv] = 0;
+        size_t steps = 0;
+
+        auto enqueue = [&](const llvm::Value* next_v, uint64_t next_off) -> bool {
+          if (next_off > kMaxEmbedSliceBytes) return false;
+          auto it = max_off_seen.find(next_v);
+          if (it != max_off_seen.end()) {
+            if (next_off <= it->second) return true;
+            // Increasing offset returning to a `PHINode` indicates a pointer-bump loop -> fail closed.
+            if (llvm::isa<llvm::PHINode>(next_v)) return false;
+            it->second = next_off;
+          } else {
+            max_off_seen[next_v] = next_off;
+          }
+          work.push_back({next_v, next_off});
+          return true;
+        };
+
+        while (!work.empty() && !reject) {
+          if (++steps > kMaxTraversalSteps) {
+            reject = true;
+            break;
+          }
+          const UseState st = work.pop_back_val();
+          for (const llvm::Use& u : st.val->uses()) {
+            const llvm::User* U = u.getUser();
+            if (const auto* li = llvm::dyn_cast<llvm::LoadInst>(U)) {
+              if (u.getOperandNo() != li->getPointerOperandIndex()) {
+                reject = true;
+                break;
+              }
+              llvm::TypeSize tsz = cdl.getTypeStoreSize(li->getType());
+              uint64_t end_off = 0;
+              if (tsz.isScalable() || tsz.getFixedValue() == 0 ||
+                  __builtin_add_overflow(st.off, tsz.getFixedValue(), &end_off) || end_off > kMaxEmbedSliceBytes) {
+                reject = true;
+                break;
+              }
+              max_end = std::max(max_end, end_off);
+            } else if (llvm::isa<llvm::StoreInst>(U) || llvm::isa<llvm::AtomicRMWInst>(U) ||
+                       llvm::isa<llvm::AtomicCmpXchgInst>(U)) {
+              reject = true;
+              break;
+            } else if (const auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(U)) {
+              if (u.getOperandNo() == 0) {
+                reject = true;
+                break;
+              }
+              uint64_t end_off = 0;
+              if (const auto* lci = llvm::dyn_cast<llvm::ConstantInt>(mi->getLength());
+                  lci && lci->getValue().getActiveBits() <= 64 &&
+                  !__builtin_add_overflow(st.off, lci->getZExtValue(), &end_off) && end_off <= kMaxEmbedSliceBytes) {
+                max_end = std::max(max_end, end_off);
+              } else {
+                reject = true;
+                break;
+              }
+            } else if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(U)) {
+              uint64_t need_end = 0;
+              if (!is_embeddable_call_arg(cb, u.getOperandNo()) ||
+                  __builtin_add_overflow(st.off, uint64_t{1}, &need_end) || need_end > kMaxEmbedSliceBytes) {
+                reject = true;
+                break;
+              }
+              max_end = std::max(max_end, need_end);
+              call_arg_escape = true;
+            } else if (const auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(U)) {
+              // Allow `ptrtoint @__karyo_va_<hex>` when full pointer width and every transitive
+              // `select`/`phi` user terminates at a non-callee external `CallBase` argument.
+              uint64_t need_end = 0;
+              if (!pti->getType()->isIntegerTy(ptr_bits) || __builtin_add_overflow(st.off, uint64_t{1}, &need_end) ||
+                  need_end > kMaxEmbedSliceBytes || !int_feeds_only_call_args(pti, /*max_steps=*/64)) {
+                reject = true;
+                break;
+              }
+              max_end = std::max(max_end, need_end);
+              call_arg_escape = true;
+            } else if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(U)) {
+              if (u.getOperandNo() != 0) {
+                reject = true;
+                break;
+              }
+              llvm::APInt off_ap(cdl.getIndexSizeInBits(0), 0);
+              uint64_t next_off = 0;
+              if (gep->accumulateConstantOffset(cdl, off_ap)) {
+                const int64_t delta = off_ap.getSExtValue();
+                if (delta < 0 || __builtin_add_overflow(st.off, static_cast<uint64_t>(delta), &next_off) ||
+                    !enqueue(gep, next_off)) {
+                  reject = true;
+                  break;
+                }
+              } else if (gep->getNumIndices() == 1 && gep->getSourceElementType()->isIntegerTy(8)) {
+                llvm::Value* idx = gep->getOperand(1);
+                llvm::ConstantRange r = ir::compute_value_range_native(idx, cdl, 12);
+                if (r.isEmptySet() || r.isFullSet() || r.isWrappedSet() || r.getSignedMin().isNegative() ||
+                    r.getUnsignedMax().ugt(kMaxEmbedSliceBytes) ||
+                    __builtin_add_overflow(st.off, static_cast<uint64_t>(r.getUnsignedMax().getZExtValue()),
+                                           &next_off) ||
+                    !enqueue(gep, next_off)) {
+                  reject = true;
+                  break;
+                }
+              } else {
+                reject = true;
+                break;
+              }
+            } else if (llvm::isa<llvm::BitCastOperator>(U) || llvm::isa<llvm::AddrSpaceCastOperator>(U)) {
+              if (!enqueue(U, st.off)) {
+                reject = true;
+                break;
+              }
+            } else if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(U)) {
+              if (u.getOperandNo() == 0 || !enqueue(sel, st.off)) {
+                reject = true;
+                break;
+              }
+            } else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(U)) {
+              if (!enqueue(phi, st.off)) {
+                reject = true;
+                break;
+              }
+            } else {
+              // Fail closed on `ICmpInst`, `ReturnInst`, or any other escaping/identity-sensitive user.
+              reject = true;
+              break;
+            }
+          }
+        }
+        if (reject) continue;
+
+        // Read contiguous `MemoryMutability::Constant` bytes starting at `va`.
+        // For `call_arg_escape`, probe `kMaxEmbedSliceBytes + 1` bytes so regions > 64KB fail closed
+        // instead of silently truncating.
+        const size_t limit = call_arg_escape ? (kMaxEmbedSliceBytes + 1u) : static_cast<size_t>(max_end);
+        if (limit == 0) continue;
+        std::vector<uint8_t> bytes;
+        bytes.reserve(std::min<size_t>(limit, 4096u));
+        for (size_t k = 0; k < limit; ++k) {
+          if (k > 0 && va > std::numeric_limits<VA>::max() - k) break;
+          MemoryMutability mut = MemoryMutability::Mutable;
+          auto b = embed_const_overlay->read_byte(va + k, &mut);
+          if (!b.has_value() || mut != MemoryMutability::Constant) break;
+          bytes.push_back(*b);
+        }
+        if (bytes.empty()) continue;
+        if (call_arg_escape && bytes.size() > kMaxEmbedSliceBytes) continue;
+        if (max_end > 0 && bytes.size() < max_end) continue;
+
+        auto* init = llvm::ConstantDataArray::get(c, bytes);
+        std::ostringstream pss;
+        pss << "__karyo_const_" << std::hex << va;
+        auto* priv_gv = new llvm::GlobalVariable(*cloned, init->getType(), /*isConstant=*/true,
+                                                 llvm::GlobalValue::PrivateLinkage, init, pss.str());
+        priv_gv->setDSOLocal(true);
+        const uint64_t low_bit = (va == 0) ? 16ULL : (va & (~va + 1ULL));
+        priv_gv->setAlignment(llvm::Align(std::min<uint64_t>(low_bit, 16ULL)));
+        embedded_gvs.insert(gv);
+        gv->replaceAllUsesWith(priv_gv);
+        gv->eraseFromParent();
+      }
+    }
+    // Roll back any pre-pass `ConstantInt` symbolization whose global was rejected or skipped so
+    // non-reloc call arguments never leak undefined external `@__karyo_va_<hex>` symbols.
+    for (const auto& [gv, rewrites] : prepass_rewrites) {
+      if (embedded_gvs.contains(gv)) continue;
+      for (const PrepassRewrite& rw : rewrites) {
+        rw.inst->setOperand(rw.op_idx, rw.orig);
+      }
+      if (prepass_new_gvs.contains(gv)) {
+        gv->removeDeadConstantUsers();
+        if (gv->use_empty()) gv->eraseFromParent();
+      }
     }
   }
 

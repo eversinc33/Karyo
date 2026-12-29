@@ -342,9 +342,21 @@ uint32_t fold_overlay_constants_in_func(llvm::Function& F, Arch arch, const Over
                   itp_wrapper ? (choice->hasOneUse() && itp_wrapper->hasOneUse()) : choice->hasOneUse();
               const bool same_bb_single_user = choice_single_user && (choice->getParent() == li->getParent());
               if (!same_bb_single_user && !llvm::isGuaranteedNotToBeUndef(cond, /*AC=*/nullptr, li, &ensure_dt())) {
-                continue;
+                // Correlate directly on `%choice` via `icmp eq %choice, true_arm` when both arms
+                // are concrete distinct constants (guaranteed distinct since `c_true != c_false`),
+                // preserving exact pointer-value correlation even if `%cond` is `undef`.
+                auto* t_const = llvm::dyn_cast<llvm::Constant>(choice->getTrueValue());
+                auto* f_const = llvm::dyn_cast<llvm::Constant>(choice->getFalseValue());
+                if (!t_const || !f_const || !llvm::isGuaranteedNotToBeUndefOrPoison(t_const) ||
+                    !llvm::isGuaranteedNotToBeUndefOrPoison(f_const) || t_const == f_const) {
+                  continue;
+                }
+                llvm::IRBuilder<> B(li);
+                llvm::Value* is_t = B.CreateICmpEQ(choice, t_const);
+                li->replaceAllUsesWith(B.CreateSelect(is_t, c_true, c_false));
+              } else {
+                li->replaceAllUsesWith(llvm::SelectInst::Create(cond, c_true, c_false, "", li->getIterator()));
               }
-              li->replaceAllUsesWith(llvm::SelectInst::Create(cond, c_true, c_false, "", li->getIterator()));
             }
             to_erase.push_back(li);
             ++folded;

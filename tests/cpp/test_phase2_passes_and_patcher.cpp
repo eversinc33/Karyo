@@ -5483,6 +5483,77 @@ entry:
     EXPECT_NE(out.find("select i1 %c, i32 287454020, i32 1432778632"), std::string::npos) << out;
   }
 
+  // 1b. Multi-use select (also passed to external call) with non-noundef `i1 %cond` in a loop
+  //     still folds cleanly under `trust_const=true` via correlated `icmp eq %addr, true_arm`.
+  {
+    const char* ir = R"(
+declare i64 @WriteFile(i64, i64, i64, i64, i64)
+define i8 @sel_in_loop_with_call(i1 %cond, i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i1, %loop ]
+  %addr = select i1 %cond, i64 5368717312, i64 5368717316
+  %ptr = inttoptr i64 %addr to ptr addrspace(1)
+  %v = load i8, ptr addrspace(1) %ptr, align 4
+  %w = call i64 @WriteFile(i64 1, i64 %addr, i64 1, i64 0, i64 0)
+  %i1 = add i32 %i, 1
+  %c = icmp ult i32 %i1, %n
+  br i1 %c, label %loop, label %exit
+exit:
+  ret i8 %v
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), karyo::Arch::X86_64, ov, /*trust_const=*/true), 1u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+    const std::string out = mod->to_ir_string();
+    EXPECT_EQ(out.find("load i8"), std::string::npos) << out;
+    EXPECT_NE(out.find("icmp eq i64 %addr, 5368717312"), std::string::npos) << out;
+  }
+
+  // 1c. Multi-use `select` of `ptr addrspace(1)` folds via `icmp eq`, while a potentially-poison
+  //     `getelementptr inbounds` ConstantExpr arm fails closed so `icmp eq` never introduces poison.
+  {
+    const char* ir_ptr = R"(
+declare void @use_ptr(ptr addrspace(1))
+define i8 @sel_ptr_multi_use(i1 %cond) {
+entry:
+  %p = select i1 %cond, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1)),
+                        ptr addrspace(1) inttoptr (i64 5368717316 to ptr addrspace(1))
+  %v = load i8, ptr addrspace(1) %p, align 1
+  call void @use_ptr(ptr addrspace(1) %p)
+  ret i8 %v
+}
+)";
+    auto mod_ptr = karyo::LiftedModule::from_ir(ir_ptr, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_ptr, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod_ptr->module(), karyo::Arch::X86_64, ov, /*trust_const=*/true),
+              1u);
+    std::string err;
+    ASSERT_TRUE(mod_ptr->verify(&err)) << err << "\n" << mod_ptr->to_ir_string();
+    EXPECT_EQ(mod_ptr->to_ir_string().find("load i8"), std::string::npos);
+
+    const char* ir_gep_poison = R"(
+declare void @use_ptr(ptr addrspace(1))
+define i8 @sel_gep_inbounds_poison(i1 %cond) {
+entry:
+  %p = select i1 %cond,
+      ptr addrspace(1) getelementptr inbounds (i8, ptr addrspace(1) inttoptr (i64 5368717300 to ptr addrspace(1)), i64 12),
+      ptr addrspace(1) inttoptr (i64 5368717316 to ptr addrspace(1))
+  %v = load i8, ptr addrspace(1) %p, align 1
+  call void @use_ptr(ptr addrspace(1) %p)
+  ret i8 %v
+}
+)";
+    auto mod_gep = karyo::LiftedModule::from_ir(ir_gep_poison, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_gep, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod_gep->module(), karyo::Arch::X86_64, ov, /*trust_const=*/true),
+              0u);
+  }
+
   // 2. Must NOT assert on >64-bit select integer arms (`i128` >= 2^64).
   {
     const char* ir = R"(
@@ -19915,9 +19986,18 @@ exit:
     auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mod, nullptr);
     bool cfg_changed = false;
-    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), karyo::Arch::X86_64, ov, false, &cfg_changed), 0u)
+    // The two 2-const loads fold soundly via correlated `icmp eq` on `%a` / `%p2` (never duplicating
+    // or loop-sinking potentially-`undef` `%c`), while the 1-const hoisted `%p1` load stays unfolded.
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), karyo::Arch::X86_64, ov, false, &cfg_changed), 2u)
         << mod->to_ir_string();
     EXPECT_FALSE(cfg_changed);
+    const std::string out = mod->to_ir_string();
+    EXPECT_EQ(out.find("select i1 %c, i32"), std::string::npos) << out;
+    EXPECT_NE(out.find("icmp eq i64 %a, 5368717312"), std::string::npos) << out;
+    EXPECT_NE(out.find("icmp eq ptr addrspace(1) %p2, inttoptr (i64 5368717312 to ptr addrspace(1))"),
+              std::string::npos)
+        << out;
+    EXPECT_NE(out.find("%v1 = load i32, ptr addrspace(1) %p1"), std::string::npos) << out;
   }
 
   // 4. Cross-iteration outer-loop `undef` carried through a PHI must NOT be vouched for by a

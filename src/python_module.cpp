@@ -2361,11 +2361,11 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("assume_isolated") = false, nb::arg("thread_private") = false, nb::arg("localize_arena_ints") = false)
       .def(
           "promote_symbolic_stack_window",
-          [](karyo::LiftedModule& mod, uint64_t max_window_bytes, uint32_t min_accesses) {
+          [](karyo::LiftedModule& mod, uint64_t max_window_bytes, uint32_t min_accesses, bool assume_disjoint_bases) {
             return karyo::passes::promote_symbolic_stack_window(mod.module(), mod.arch(), max_window_bytes,
-                                                                min_accesses);
+                                                                min_accesses, assume_disjoint_bases);
           },
-          nb::arg("max_window_bytes") = 4096, nb::arg("min_accesses") = 2)
+          nb::arg("max_window_bytes") = 4096, nb::arg("min_accesses") = 2, nb::arg("assume_disjoint_bases") = false)
       .def("cleanup_split_phis",
            [](karyo::LiftedModule& mod) { return karyo::passes::cleanup_split_phis(mod.module()); })
       .def("strip_dead_timing", [](karyo::LiftedModule& mod) { return karyo::passes::strip_dead_timing(mod.module()); })

@@ -197,7 +197,8 @@ void emit_coalesced_window_copy(llvm::IRBuilder<>& B, llvm::AllocaInst* win_allo
 
 }  // namespace
 
-uint32_t promote_symbolic_stack_window(llvm::Module& mod, Arch arch, uint64_t max_window_bytes, uint32_t min_accesses) {
+uint32_t promote_symbolic_stack_window(llvm::Module& mod, Arch arch, uint64_t max_window_bytes, uint32_t min_accesses,
+                                       bool assume_disjoint_bases) {
   if (max_window_bytes == 0 || min_accesses == 0) return 0;
   const llvm::DataLayout& dl = mod.getDataLayout();
   const unsigned ptr_bits = arch_ptr_size(arch) * 8u;
@@ -314,20 +315,31 @@ uint32_t promote_symbolic_stack_window(llvm::Module& mod, Arch arch, uint64_t ma
 
       // Fail-closed alias check against EVERY other reachable `addrspace(1)` memory operation.
       bool alias_unsafe = false;
-      auto check_other_as1 = [&](llvm::Value* ptr_op, uint64_t sz, bool is_write_or_ordered) {
+      auto check_other_as1 = [&](llvm::Value* ptr_op, uint64_t sz, bool is_write, bool is_volatile_or_atomic) {
         if (alias_unsafe) return;
+        // Volatile/atomic accesses impose cross-address ordering barriers: never reorder window
+        // entry init or exit writeback across them, even on disjoint bases.
+        if (is_volatile_or_atomic) {
+          alias_unsafe = true;
+          return;
+        }
         if (auto bo = resolve_target_ptr_base(ptr_op, F, dl, ptr_bits, has_p2i_alloca)) {
-          if (bo->base == base && sz > 0 && sz <= max_half_space) {
+          if (sz > 0 && sz <= max_half_space) {
             int64_t ohi = 0;
             if (checked_add_i64_mod(bo->off, static_cast<int64_t>(sz), ptr_bits, ohi) && ohi > bo->off) {
-              // Same base with non-overlapping signed constant intervals: disjoint iff `ohi <= win_lo || bo->off >=
-              // win_hi`.
-              if (ohi <= win_lo || bo->off >= win_hi) return;
+              if (bo->base == base) {
+                // Same base with non-overlapping signed constant intervals: disjoint iff `ohi <= win_lo || bo->off >=
+                // win_hi`.
+                if (ohi <= win_lo || bo->off >= win_hi) return;
+              } else if (assume_disjoint_bases && llvm::isa<llvm::Argument>(base) &&
+                         llvm::isa<llvm::Argument>(bo->base)) {
+                return;
+              }
             }
           }
         }
-        // Any other `addrspace(1)` access (different/unknown base or overlapping volatile/atomic) may alias.
-        if (is_write_or_ordered || has_store) alias_unsafe = true;
+        // Any other `addrspace(1)` access (different/unknown base or overlapping) may alias.
+        if (is_write || has_store) alias_unsafe = true;
       };
 
       for (llvm::BasicBlock* BB : reach_bbs) {
@@ -336,11 +348,12 @@ uint32_t promote_symbolic_stack_window(llvm::Module& mod, Arch arch, uint64_t ma
           if (matched_set.contains(&I)) continue;
           if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I); li && li->getPointerAddressSpace() == kTargetAS) {
             llvm::TypeSize tsz = dl.getTypeStoreSize(li->getType());
-            check_other_as1(li->getPointerOperand(), tsz.isScalable() ? 0 : tsz.getFixedValue(),
+            check_other_as1(li->getPointerOperand(), tsz.isScalable() ? 0 : tsz.getFixedValue(), /*is_write=*/false,
                             li->isVolatile() || li->isAtomic());
           } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I); si && si->getPointerAddressSpace() == kTargetAS) {
             llvm::TypeSize tsz = dl.getTypeStoreSize(si->getValueOperand()->getType());
-            check_other_as1(si->getPointerOperand(), tsz.isScalable() ? 0 : tsz.getFixedValue(), true);
+            check_other_as1(si->getPointerOperand(), tsz.isScalable() ? 0 : tsz.getFixedValue(), /*is_write=*/true,
+                            si->isVolatile() || si->isAtomic());
           } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I);
                      rmw && rmw->getPointerAddressSpace() == kTargetAS) {
             alias_unsafe = true;

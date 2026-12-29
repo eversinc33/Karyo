@@ -502,6 +502,14 @@ void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const OverlayMap* o
           if (v.getAsInteger(10, pass.max_window_bytes) || pass.max_window_bytes == 0) return false;
         } else if (k == "min_accesses") {
           if (v.getAsInteger(10, pass.min_accesses) || pass.min_accesses == 0) return false;
+        } else if (k == "assume_disjoint_bases") {
+          if (v == "1" || v == "true") {
+            pass.assume_disjoint_bases = true;
+          } else if (v == "0" || v == "false") {
+            pass.assume_disjoint_bases = false;
+          } else {
+            return false;
+          }
         } else {
           return false;
         }
