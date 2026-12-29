@@ -1069,6 +1069,13 @@ void EvalWalk::clobber_call_regs_and_record_return(uint32_t node_id, const EvalW
   }
 }
 
+static bool should_zero_volatiles(Arch arch, const CallEffect* eff, VolatileClobberPolicy default_policy) {
+  if (!eff) return false;
+  const bool abi_known =
+      is_call_effect_abi_resolved(arch, *eff) || (arch == Arch::X86 && eff->calling_conv == CallingConv::Cdecl);
+  return abi_known && eff->volatile_clobber_policy.value_or(default_policy) == VolatileClobberPolicy::Zero;
+}
+
 void EvalWalk::apply_external_call(uint32_t node_id, const CallEffect& eff, VA target_va, VA site_pc, VA call_next_va,
                                    bool is_call, EvalState& st, WalkPathMeta& meta,
                                    const std::map<ValueId, uint64_t>& known, const ValueFacts::Constraints& constraints,
@@ -1124,9 +1131,7 @@ void EvalWalk::apply_external_call(uint32_t node_id, const CallEffect& eff, VA t
   const std::optional<VA> pre_call_ret_va = capture_unclobbered_ret_va(env_, st, meta, sp_at_call, pb, ptr_args, &eff);
 
   clobber_call_memory(sp_at_call, ptr_args, &eff, st, meta, wcall);
-  const bool zero_vol = is_call_effect_abi_resolved(env_.arch(), eff) &&
-                        eff.volatile_clobber_policy.value_or(env_.opts().call_boundary.volatile_clobber_policy) ==
-                            VolatileClobberPolicy::Zero;
+  const bool zero_vol = should_zero_volatiles(env_.arch(), &eff, env_.opts().call_boundary.volatile_clobber_policy);
   clobber_call_regs_and_record_return(node_id, plan, eff.preserved_regs, st, meta, wcall, zero_vol);
 
   nodes_[node_id].call = std::move(wcall);
@@ -1194,9 +1199,8 @@ void EvalWalk::apply_indirect_call(uint32_t node_id, ValueId target_val, int ari
 
   clobber_call_memory(sp_at_call, ptr_args, eff_override, st, meta, wcall);
   static const std::vector<std::string> kNoPreserved;
-  const bool zero_vol = eff_override && is_call_effect_abi_resolved(env_.arch(), *eff_override) &&
-                        eff_override->volatile_clobber_policy.value_or(
-                            env_.opts().call_boundary.volatile_clobber_policy) == VolatileClobberPolicy::Zero;
+  const bool zero_vol =
+      should_zero_volatiles(env_.arch(), eff_override, env_.opts().call_boundary.volatile_clobber_policy);
   clobber_call_regs_and_record_return(node_id, plan, eff_override ? eff_override->preserved_regs : kNoPreserved, st,
                                       meta, wcall, zero_vol);
 

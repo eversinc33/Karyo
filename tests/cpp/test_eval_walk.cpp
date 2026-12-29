@@ -3387,6 +3387,60 @@ TEST(EvalWalkTest, SpeculativeIndirectCallHonorsCustomEffectAndBlockSiteEffect) 
   }
 }
 
+TEST(EvalWalkTest, X86ExplicitCdeclInferredArityHonorsZeroVolatileClobberPolicy) {
+  // x86-32: call callee; lahf; add eax, edx; ret
+  // Explicit `cdecl` (`arity = -1`) has a fixed volatile set (`EAX/ECX/EDX` + flags), so
+  // `volatile_clobber_policy = Zero` must zero dead volatiles instead of emitting `clobber_reg`,
+  // whereas `CallingConv::Auto` (`arity = -1`) must remain fail-closed opaque.
+  constexpr VA base = 0x00401000ULL;
+  constexpr VA callee_va = base + 0x20;
+  std::vector<uint8_t> text(0x40, 0xCC);
+  const int32_t rel = static_cast<int32_t>(callee_va - (base + 5));
+  const std::vector<uint8_t> code = {
+      0xE8,
+      static_cast<uint8_t>(rel & 0xFF),
+      static_cast<uint8_t>((rel >> 8) & 0xFF),
+      static_cast<uint8_t>((rel >> 16) & 0xFF),
+      static_cast<uint8_t>((rel >> 24) & 0xFF),
+      0x9F,  // lahf (reads status flags clobbered by callee)
+      0x01,
+      0xD0,  // add eax, edx (reads volatile EDX clobbered by callee)
+      0xC3,  // ret
+  };
+  std::memcpy(text.data(), code.data(), code.size());
+  text[0x20] = 0xC3;
+
+  auto run_case = [&](CallingConv cc) {
+    WalkHarness h(build_pe32(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.func_name = "x86_cdecl_zero_vol";
+    opts.call_boundary.entry_end_va = base + 0x10;
+    opts.call_boundary.volatile_clobber_policy = VolatileClobberPolicy::Zero;
+    CallEffect eff;
+    eff.symbol_name = "ext_cdecl_fn";
+    eff.arity = -1;
+    eff.calling_conv = cc;
+    opts.call_boundary.callee_effects[callee_va] = eff;
+    opts.post_opt.level = ConcolicOptLevel::Minimal;
+    return explorer.explore(h.ov, opts);
+  };
+
+  ConcolicReport rep_cdecl = run_case(CallingConv::Cdecl);
+  ASSERT_NE(rep_cdecl.module, nullptr);
+  std::string verr;
+  EXPECT_TRUE(rep_cdecl.module->verify(&verr)) << verr;
+  EXPECT_EQ(rep_cdecl.module->to_ir_string().find("karyo.intrinsic.clobber_reg"), std::string::npos)
+      << rep_cdecl.module->to_ir_string();
+
+  ConcolicReport rep_auto = run_case(CallingConv::Auto);
+  ASSERT_NE(rep_auto.module, nullptr);
+  EXPECT_TRUE(rep_auto.module->verify(&verr)) << verr;
+  EXPECT_NE(rep_auto.module->to_ir_string().find("karyo.intrinsic.clobber_reg"), std::string::npos)
+      << rep_auto.module->to_ir_string();
+}
+
 TEST(EvalWalkTest, X86X64OnlyAbiSigFailsClosedAndPreservesCoffDecoration) {
   auto sig = lookup_win32_api("NtOpenJobObjectToken");
   ASSERT_TRUE(sig.has_value());
