@@ -152,10 +152,15 @@ def test_cli_table_projection_is_read_only_and_errors_emit_no_partial_ir(tmp_pat
     assert path.read_bytes() == bad
 
 
-def test_arm_table_targets_do_not_bypass_unmodeled_isa_switching():
+def test_arm_table_targets_require_proven_same_isa():
     data = table_image(ARM_INTERWORK, '1c11000024110000', 40, 32)
+    text = read_elf(data, va=0x1100, count=11, mode='arm', lift=True)['llvm_ir']
+    for a, b, expected in [(0, 4, 0xfffffffc), (1, 4, 5), (3, 4, 7)]:
+        assert fold(text, a, b, 32) == expected
+    # Both entries normalize to listed boundaries, but one changes ISA.
+    changed_mode = table_image(ARM_INTERWORK, '1d11000024110000', 40, 32)
     with pytest.raises(ValueError, match='BRANCHIND'):
-        read_elf(data, va=0x1100, count=11, mode='arm', lift=True)
+        read_elf(changed_mode, va=0x1100, count=11, mode='arm', lift=True)
 
 
 @pytest.mark.parametrize('code,table,machine,bits,mode,count', CASES)

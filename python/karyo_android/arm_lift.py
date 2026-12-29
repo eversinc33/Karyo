@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from llvmlite import binding as llvm, ir
 
 from .arm_cfg import MAX_BLOCKS, Graph
+from .arm_constants import is_mode_effect
 from .arm_ops import DIV_OPS, SUPPORTED, lower
 
 
@@ -217,15 +218,16 @@ class _Block:
             raise ValueError('stores to global memory require an ELF overlay')
         raise ValueError('only fixed private stack slots and read-only global constants are supported')
 
-    def step(self, op, returns, call_site=False, load_values=()):
+    def step(self, op, returns, mode_effect=False, load_values=()):
         code = op.opcode.name
         if code == 'IMARK':
             self.state = {k: v for k, v in self.state.items() if not (isinstance(k, tuple) and k[0] == 'tmp')}
         elif code in ('LOAD', 'STORE'):
             self.memory(op, load_values)
         elif code == 'CALLOTHER':
-            # ISA changes at a return or at a direct Thumb call affect the caller, not the projected result.
-            if not (returns or call_site) or op.inputs[0].getUserDefinedOpName() != 'setISAMode':
+            # Return-mode changes affect the caller, not this integer projection.
+            # All other mode effects require the shared fixed-ISA proof.
+            if not is_mode_effect(op) or not (returns or mode_effect):
                 raise ValueError('unsupported processor-specific operation')
         elif code not in ('BRANCH', 'CBRANCH', 'BRANCHIND', 'RETURN'):
             if op.output is None or code not in SUPPORTED:
@@ -256,7 +258,7 @@ class _Block:
                     self.state[self.target.link] = _CallLink(start, sp)
                 else:
                     self.step(graph.ops[index], returns and graph.address[index] == graph.address[last],
-                              graph.ops[last].opcode.name == 'CALL', graph.loads.get(index, ()))
+                              index in graph.mode_effects, graph.loads.get(index, ()))
             except ValueError as exc:
                 raise ValueError(f'{graph.address[index]:#x}: {exc}') from exc
 

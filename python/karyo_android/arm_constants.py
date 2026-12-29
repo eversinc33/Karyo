@@ -15,6 +15,14 @@ _MAX_VALUES = 8
 class ConstantFacts:
     indirect: dict[int, tuple[int, ...]]
     loads: dict[int, tuple[tuple[int, int], ...]]
+    mode_effects: set[int]
+
+
+def is_mode_effect(op):
+    """Recognize only SLEIGH's argument-free, output-free ISA-mode effect."""
+    return (op.opcode.name == 'CALLOTHER' and op.output is None and len(op.inputs) == 1
+            and op.inputs[0].space.name == 'const'
+            and op.inputs[0].getUserDefinedOpName() == 'setISAMode')
 
 
 def direct_destination(ops, marks, index):
@@ -67,6 +75,8 @@ def _fold(op, args):
 
     if name == 'COPY' and len(args) == 1:
         return args[0]
+    if name in ('INT_EQUAL', 'INT_NOTEQUAL') and len(args) == 2:
+        return int(args[0] == args[1]) if name == 'INT_EQUAL' else int(args[0] != args[1])
     if name in ('INT_ADD', 'INT_SUB', 'INT_MULT', 'INT_AND', 'INT_OR', 'INT_XOR') and len(args) == 2:
         a, b = args
         return {'INT_ADD': a + b, 'INT_SUB': a - b, 'INT_MULT': a * b,
@@ -165,10 +175,10 @@ def _table_load(op, env, overlay):
     return tuple(entries), work
 
 
-def analyze_constants(ops, marks, *, overlay=None):
+def analyze_constants(ops, marks, *, overlay=None, isa_mode=None):
     """Union bounded alternatives on every incoming path, retaining discovered edges."""
-    facts = ConstantFacts({}, {})
-    if not any(op.opcode.name in ('BRANCHIND', 'CALLIND', 'LOAD') for op in ops):
+    facts = ConstantFacts({}, {}, set())
+    if not any(op.opcode.name in ('BRANCHIND', 'CALLIND', 'LOAD', 'CALLOTHER') for op in ops):
         return facts
     leaders = {0, len(ops)} | set(marks.values())
     for index, op in enumerate(ops):
@@ -204,7 +214,14 @@ def analyze_constants(ops, marks, *, overlay=None):
             if name == 'IMARK':
                 env = {key: value for key, value in env.items() if key[0] != 'unique'}
             elif name == 'CALLOTHER':
-                env.clear()
+                # A fixed-ISA listing may retain integers only if the implicit
+                # TB input proves this exact effect cannot change its mode.
+                facts.mode_effects.discard(index)
+                if (isa_mode is not None and isa_mode[1] in (0, 1) and is_mode_effect(op)
+                        and _read(env, isa_mode[0]) == frozenset({isa_mode[1]})):
+                    facts.mode_effects.add(index)
+                else:
+                    env.clear()
             elif name not in CONTROL:
                 if name == 'LOAD':
                     facts.loads.pop(index, None)

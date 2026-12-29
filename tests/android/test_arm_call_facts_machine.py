@@ -35,7 +35,7 @@ CASES = [
 A64_STALE_CONTINUATION = bytes.fromhex(
     'fd7bbfa9 022282d2 08000094 40001fd6 e00080d2 fd7bc1a8 '
     'c0035fd6 e00301aa fd7bc1a8 c0035fd6 822382d2 c0035fd6')
-REJECTED_CASES = [
+MODE_CASES = [
     pytest.param(ARM_DIRECT, 'arm', id='arm-call'),
     pytest.param(THUMB_DIRECT, 'thumb', id='thumb-call'),
 ]
@@ -98,13 +98,12 @@ def test_callee_dispatch_has_no_constant_without_its_caller(code, machine, bits,
                  count=1, inline_depth=1, lift=True)
 
 
-@pytest.mark.parametrize('code,mode', REJECTED_CASES)
-def test_isa_mode_effects_still_invalidate_caller_constants(code, mode):
-    # SLEIGH emits CALLOTHER setISAMode before ARM's helper BRANCHIND
-    # and before Thumb's CALL. Both effects must keep invalidating facts.
-    with pytest.raises(ValueError, match='BRANCHIND|processor-specific'):
-        read_elf(image(40, 32, code), va=0x1100, mode=mode,
-                 count=7, inline_depth=1, lift=True)
+@pytest.mark.parametrize('code,mode', MODE_CASES)
+def test_same_isa_mode_effects_preserve_caller_constants(code, mode):
+    # Both setISAMode effects have a proven TB equal to the fixed listing mode.
+    report = read_elf(image(40, 32, code), va=0x1100, mode=mode,
+                      count=7, inline_depth=1, lift=True)
+    assert fold(report['llvm_ir'], 17, 99, 32) == 99
 
 
 def test_symbolic_caller_target_still_fails_closed():

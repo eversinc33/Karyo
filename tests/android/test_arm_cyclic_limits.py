@@ -251,10 +251,15 @@ def test_one_invalid_candidate_is_not_truncated_in_cyclic_mode(bad):
         lift_case(SYMBOLIC4, table, unroll=2, path_split=True)
 
 
-def test_positive_unroll_does_not_model_unsupported_isa_switching():
+def test_positive_unroll_requires_proven_same_isa():
     data = table_image(ARM_INTERWORK, '1c11000024110000', 40, 32)
+    text = read_elf(data, va=0x1100, count=11, mode='arm',
+                    unroll=2, path_split=True)['llvm_ir']
+    assert fold(text, 0, 4, 32) == 0xfffffffc
+    assert fold(text, 3, 4, 32) == 7
+    changed_mode = table_image(ARM_INTERWORK, '1d11000024110000', 40, 32)
     with pytest.raises(ValueError, match='BRANCHIND'):
-        read_elf(data, va=0x1100, count=11, mode='arm', unroll=2, path_split=True)
+        read_elf(changed_mode, va=0x1100, count=11, mode='arm', unroll=2, path_split=True)
 
 
 @pytest.mark.parametrize('depth', [0, 1])

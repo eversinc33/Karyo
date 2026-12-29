@@ -63,9 +63,12 @@ class Graph:
             self.address.append(va)
         if self.marks.get(self.entry) != 0 or len(self.ops) > 100_000:
             raise ValueError('invalid or excessive SLEIGH translation')
-        facts = analyze_constants(self.ops, self.marks, overlay=overlay)
+        isa_mode = ((self.context.registers['TB'], int(listing[0]['mode'] == 'thumb'))
+                    if self.target.bits == 32 else None)
+        facts = analyze_constants(self.ops, self.marks, overlay=overlay, isa_mode=isa_mode)
         self.indirect = facts.indirect
         self.loads = facts.loads
+        self.mode_effects = facts.mode_effects
         self.edges = {}
         self.ends = {}
         self.predecessors = {}

@@ -19,6 +19,9 @@ class _Var:
     def getRegisterName(self):
         return self.name
 
+    def getUserDefinedOpName(self):
+        return self.name
+
 
 def var(space, offset, size=8, name=''):
     return _Var(SimpleNamespace(name=space), offset, size, name)

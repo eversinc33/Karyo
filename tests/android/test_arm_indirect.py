@@ -63,13 +63,22 @@ def test_static_cross_block_singleton_targets(machine, bits, mode, code, options
     (bytes.fromhex('08000090 08510491 01000014 e80300aa 00011fd6 e00301aa c0035fd6'), {}),
     # Knowing an indirect call target does not enable implicit inlining.
     (CALL, {}),
-    # AArch32 mode-switch effects remain unsupported, not silently ignored.
-    (bytes.fromhex('04208fe2 ffffffea 02f0a0e1 010080e0 1eff2fe1'), {'mode': 'arm'}),
 ])
 def test_static_indirect_fail_closed(code, options):
     machine, bits = (40, 32) if options.get('mode') == 'arm' else (183, 64)
     with pytest.raises(ValueError, match='BRANCHIND|CALLIND|processor-specific'):
         read_elf(image(machine, bits, code), va=0x1100, lift=True, **options)
+
+
+def test_arm_indirect_target_requires_proven_same_isa():
+    # The original even ADR target keeps ARM mode; an odd target requests Thumb.
+    code = bytes.fromhex('04208fe2 ffffffea 02f0a0e1 010080e0 1eff2fe1')
+    text = read_elf(image(40, 32, code), va=0x1100, mode='arm', lift=True)['llvm_ir']
+    assert fold(text, 3, 4, 32) == 7
+    assert fold(text, 0, 4, 32) == 4
+    changed_mode = b'\x05' + code[1:]
+    with pytest.raises(ValueError, match='BRANCHIND|processor-specific'):
+        read_elf(image(40, 32, changed_mode), va=0x1100, mode='arm', lift=True)
 
 
 def test_cross_block_indirect_cli_and_no_partial_output(tmp_path):
