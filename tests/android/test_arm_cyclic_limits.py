@@ -76,19 +76,51 @@ def test_shared_block_budget_includes_every_dispatch_chain_block(monkeypatch):
 
 def test_probe_work_is_shared_between_indirect_siblings(monkeypatch):
     probe = arm_lift._constant_value
+    specialize = arm_lift._edge_state
     charges = []
+    edge_charges = []
 
     def observe(block, value, remaining):
         result, left = probe(block, value, remaining)
         charges.append((remaining, left))
         return result, left
 
+    def observe_edge(state, selector, number, remaining, *, conditional):
+        result, left = specialize(state, selector, number, remaining, conditional=conditional)
+        charges.append((remaining, left))
+        edge_charges.append((remaining, left))
+        return result, left
+
     monkeypatch.setattr(arm_lift, '_constant_value', observe)
+    monkeypatch.setattr(arm_lift, '_edge_state', observe_edge)
     lift_case(SYMBOLIC4, TABLE4, unroll=2, path_split=True)
     assert len(charges) > 4
+    assert len(edge_charges) >= 4
     assert charges[0][0] == 500_000
     assert all(left < before for before, left in charges)
     assert all(current[0] == previous[1] for previous, current in zip(charges, charges[1:]))
+
+
+@pytest.mark.parametrize('conditional', [False, True], ids=['indirect', 'conditional'])
+def test_edge_fact_budget_has_an_exact_boundary_and_never_mutates_parent(conditional):
+    module = ir.Module(name='fact_budget')
+    function = ir.Function(module, ir.FunctionType(ir.IntType(64), [ir.IntType(64)]), name='facts')
+    builder = ir.IRBuilder(function.append_basic_block('entry'))
+    argument = function.args[0]
+    flag = builder.zext(builder.icmp_unsigned('==', argument, ir.Constant(argument.type, 7)), ir.IntType(8))
+    selector = builder.icmp_unsigned('!=', flag, ir.Constant(flag.type, 0)) if conditional else argument
+    state = {'x0': argument, 'flag': flag}
+    before = state.copy()
+    chosen = 1 if conditional else 7
+    specialized, remaining = arm_lift._edge_state(state, selector, chosen, 1000, conditional=conditional)
+    cost = 1000 - remaining
+    assert len(state) < cost < 1000
+    assert isinstance(specialized['x0'], ir.Constant) and specialized['x0'].constant == 7
+    exact, remaining = arm_lift._edge_state(state, selector, chosen, cost, conditional=conditional)
+    assert exact == specialized and remaining == 0
+    with pytest.raises(ValueError, match='edge fact budget exceeded'):
+        arm_lift._edge_state(state, selector, chosen, cost - 1, conditional=conditional)
+    assert state == before
 
 
 def test_probe_exact_remaining_boundary_and_failure_remove_temporary_return():

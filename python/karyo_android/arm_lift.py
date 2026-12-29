@@ -363,6 +363,62 @@ def _constant_value(block, value, remaining):
     return None, remaining
 
 
+def _edge_state(state, selector, number, remaining, *, conditional):
+    # Facts belong to this actual comparison edge, not the parent or a sibling.
+    pending = [(selector, number)]
+    known = {}
+    remaining -= len(state)
+    while pending:
+        remaining -= 1
+        if remaining < 0:
+            raise ValueError('ARM unroll edge fact budget exceeded')
+        value, number = pending.pop()
+        number &= (1 << value.type.width) - 1
+        if id(value) in known:
+            continue
+        known[id(value)] = ir.Constant(value.type, number)
+        if not conditional or not isinstance(value, ir.Instruction):
+            continue
+        if value.opname in ('zext', 'sext'):
+            pending.append((value.operands[0], number))
+        elif value.opname in ('icmp', 'xor'):
+            left, right = value.operands
+            if isinstance(left, ir.Constant):
+                left, right = right, left
+            if not isinstance(right, ir.Constant):
+                continue
+            constant = int(right.constant) & ((1 << right.type.width) - 1)
+            if value.opname == 'xor':
+                if value.type.width == 1:
+                    pending.append((left, number ^ constant))
+            elif value.op in ('eq', 'ne'):
+                equal = bool(number) == (value.op == 'eq')
+                if equal:
+                    pending.append((left, constant))
+                elif left.type.width == 1:
+                    pending.append((left, 1 ^ constant))
+                elif constant == 0:
+                    # A nonzero integer is not necessarily one. Only a chain
+                    # of boolean extensions has a single nonzero value.
+                    casts = []
+                    source = left
+                    while isinstance(source, ir.Instruction) and source.opname in ('zext', 'sext'):
+                        remaining -= 1
+                        if remaining < 0:
+                            raise ValueError('ARM unroll edge fact budget exceeded')
+                        casts.append(source)
+                        source = source.operands[0]
+                    if source.type.width == 1:
+                        truth = 1
+                        pending.append((source, truth))
+                        for cast in reversed(casts):
+                            width = cast.operands[0].type.width
+                            if cast.opname == 'sext' and truth & (1 << (width - 1)):
+                                truth |= ((1 << cast.type.width) - 1) ^ ((1 << width) - 1)
+                            pending.append((cast, truth))
+    return {key: known.get(id(value), value) for key, value in state.items()}, remaining
+
+
 def _unroll(graph, fn, initial, limit, overlay, path_split=False):
     # Bound every trace and repeated LLVM prefix processing independently of
     # visits. With path_split, symbolic selectors fork one trace per edge.
@@ -421,11 +477,10 @@ def _unroll(graph, fn, initial, limit, overlay, path_split=False):
         block.finish(graph, start, [child for _, child, _ in children])
         for index, (dest, child, child_placeholder) in enumerate(children):
             state = block.state.copy()
-            if len(edges) > 1 and indirect:
-                # SLEIGH may copy the target into PC before branching. Refine
-                # identical SSA values only, never infer a wider register view.
-                chosen = ir.Constant(selector.type, graph.address[graph.indirect[last][index]])
-                state = {key: chosen if item is selector else item for key, item in state.items()}
+            if len(edges) > 1:
+                chosen = graph.address[graph.indirect[last][index]] if indirect else int(index == 0)
+                state, remaining_probe_work = _edge_state(
+                    state, selector, chosen, remaining_probe_work, conditional=not indirect)
             work.append((dest, child, child_placeholder, state, visits.copy()))
 
 
