@@ -156,6 +156,10 @@ class LiftedModule {
   ///   "prove_loop_invariants<max_loop_blocks=N;max_iters=N>".
   IRMetrics run_passes(const std::string& pipeline, const OverlayMap* overlay = nullptr);
 
+  /// Attaches LLVM's native `range(iN lo, hi)` parameter attribute to integer argument `arg_index`
+  /// of the primary defined function (`lo != hi` with `lo, hi < 2^N`, half-open `[lo, hi)` mod `2^N`).
+  void set_param_range(uint32_t arg_index, uint64_t lo, uint64_t hi);
+
   IRMetrics metrics() const;
   bool verify(std::string* error_out = nullptr) const;
   bool verify_no_leaked_poison(std::string* error_out = nullptr) const;

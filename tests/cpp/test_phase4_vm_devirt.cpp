@@ -3048,6 +3048,103 @@ TEST(Phase4VMDevirtTest, CompatAncestorAllowsNodeKeyRegRecoveryAndBlocksOutOfRan
     ASSERT_NE(r2.module, nullptr);
     EXPECT_EQ(r2.jump_indirect_sites.size(), 1u);
   }
+
+  // Positive: widened loop-header ancestor at `0x140001080` whose immutable `key.base.reg_range_vals`
+  // lacks `rsi` (entered with symbolic `rsi = rcx` and widened by a self-loop on `r9`) MUST be pruned
+  // once `rsi = 0x140002008` (inside `hash_regs_in_ranges`) is recovered, allowing payload `rbx = 777`
+  // to be recovered on resume as well.
+  {
+    std::vector<uint8_t> text(0x180, 0xCC);
+    {
+      std::vector<uint8_t> entry;
+      auto emit = [&](std::initializer_list<uint8_t> b) { entry.insert(entry.end(), b); };
+      emit({0x48, 0x89, 0xCE});        // mov rsi, rcx  (symbolic rsi -> empty reg_range_vals at 0x140001080)
+      emit({0x48, 0x83, 0xCE, 0x01});  // or rsi, 1     (odd so rsi != 0x140002008 during initial loop)
+      emit({0x45, 0x31, 0xC9});        // xor r9d, r9d
+      emit({0x31, 0xDB});              // xor ebx, ebx
+      emit({0xE9, 0, 0, 0, 0});        // jmp 0x140001080
+      const int32_t rel = static_cast<int32_t>(0x80) - static_cast<int32_t>(entry.size());
+      std::memcpy(entry.data() + entry.size() - 4, &rel, 4);
+      std::copy(entry.begin(), entry.end(), text.begin());
+    }
+    {
+      std::vector<uint8_t> h;
+      auto emit = [&](std::initializer_list<uint8_t> b) { h.insert(h.end(), b); };
+      auto emit_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i)
+          h.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+      };
+      emit({0x49, 0xBB});  // movabs r11, 0x140002008
+      emit_u64(0x140002008ULL);
+      emit({0x4C, 0x39, 0xDE});  // cmp rsi, r11
+      emit({0x74, 0x00});        // je at_next
+      const size_t je_next = h.size() - 1;
+
+      // Self-loop to make 0x140001080 a widened loop header (`is_loop_header == true`, `revisit_count > 0`):
+      emit({0x49, 0xFF, 0xC1});  // inc r9
+      emit({0x4C, 0x39, 0xC9});  // cmp rcx, r9
+      emit({0x75, 0x00});        // jne back to 0x140001080
+      const size_t jne_loop = h.size() - 1;
+      h[jne_loop] = static_cast<uint8_t>(static_cast<int8_t>(-static_cast<int>(h.size())));
+
+      // After loop exits, opaque predicate hides constant `rsi = 0x140002008`, `rbx = 777` until post-opt:
+      emit({0x45, 0x31, 0xC0});  // xor r8d, r8d
+      emit_postwalk_opaque_zf1(h);
+      emit({0x74, 0x00});  // jz join_bb
+      const size_t jz_join = h.size() - 1;
+      emit({0x41, 0xB8, 0x10, 0x00, 0x00, 0x00});  // mov r8d, 16 (dead)
+      emit({0xEB, 0x00});                          // jmp join_bb
+      const size_t off_join = h.size();
+      h[jz_join] = static_cast<uint8_t>(off_join - (jz_join + 1));
+      emit({0xBB, 0x09, 0x03, 0x00, 0x00});  // mov ebx, 777
+      emit({0x4C, 0x01, 0xC3});              // add rbx, r8
+      emit({0x4C, 0x89, 0xDE});              // mov rsi, r11
+      emit({0x4C, 0x01, 0xC6});              // add rsi, r8
+      emit({0xFF, 0xE2});                    // jmp rdx
+
+      const size_t off_next = h.size();
+      h[je_next] = static_cast<uint8_t>(off_next - (je_next + 1));
+      emit({0x48, 0x81, 0xFB, 0x09, 0x03, 0x00, 0x00});  // cmp rbx, 777
+      emit({0x74, 0x06});                                // je ret_777
+      emit({0xB8, 0xE7, 0x03, 0x00, 0x00, 0xC3});        // mov eax, 999; ret
+      emit({0xB8, 0x09, 0x03, 0x00, 0x00, 0xC3});        // mov eax, 777; ret
+      ASSERT_LT(h.size(), 0x100u);
+      std::copy(h.begin(), h.end(), text.begin() + 0x80);
+    }
+    auto pe = build_vm_pe64(text, {0});
+    auto img = karyo::PEImage::load_bytes(pe, "widened_anc_prune.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "widened_anc_prune_fn";
+    opts.num_args = 2;
+    opts.budgets.max_node_splits = 0;
+    opts.node_key.hash_regs_in_ranges = {{0x140002000ULL, 0x140003000ULL}};
+    opts.indirect.max_rounds = 0;
+    opts.indirect.recover_regs = true;
+    opts.indirect.recover_rsp_on_resume = true;
+    opts.post_opt.level = karyo::ConcolicOptLevel::None;
+    opts.post_opt.keep_site_bundles = true;
+    auto r1 = ex.explore(ov, opts);
+    ASSERT_NE(r1.module, nullptr);
+    ASSERT_GT(r1.merge_widens, 0u);
+    ASSERT_EQ(r1.jump_indirect_sites.size(), 1u);
+    const uint64_t sid = r1.jump_indirect_sites[0].site_id;
+    ASSERT_GT(karyo::passes::fold_opaque_predicates(r1.module->module(), karyo::Arch::X86_64, &ov), 0u);
+    r1.module->run_passes("function(simplifycfg,instcombine<max-iterations=4>,adce)");
+    karyo::ConcolicResumeOptions ro;
+    ro.resume_module = std::move(r1.module);
+    ro.updated_options = opts;
+    ro.site_targets[sid] = {0x140001080ULL};
+    auto r2 = ex.resume(ov, r1.session, ro);
+    ASSERT_NE(r2.module, nullptr);
+    EXPECT_EQ(r2.jump_indirect_sites.size(), 0u);
+    r2.module->run_passes("function(instcombine<max-iterations=4>,simplifycfg,adce)");
+    const std::string ir2 = r2.module->to_ir_string();
+    EXPECT_NE(ir2.find("ret i64 777"), std::string::npos) << ir2;
+    EXPECT_EQ(ir2.find("ret i64 999"), std::string::npos) << ir2;
+  }
 }
 
 TEST(Phase4VMDevirtTest, UserArenaSymbolicStoreInvalidationAndMemBundleRecovery) {
@@ -3444,6 +3541,216 @@ TEST(ConcolicSoundnessTest, AssumeIsolatedArenaPreservedAcrossBoundedCallerStack
   // Even with `assume_isolated=true`, an arena physically overlapping the slack window must fail closed.
   run_case(defaults.stack_top + 0x280ULL, /*assume_isolated=*/true, /*expect_preserved=*/false,
            "overlapping_slack_fails_closed");
+}
+
+TEST(ConcolicSoundnessTest, AssumeIsolatedArenaPreservedAcrossMergePhiStackOffsetAndAdversarialNegatives) {
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
+
+  auto emit_u64 = [](std::vector<uint8_t>& c, uint64_t v) {
+    for (int i = 0; i < 8; ++i)
+      c.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+  };
+  auto run_prog = [&](const std::vector<uint8_t>& c, karyo::VA arena_va, bool assume_isolated, bool expect_preserved,
+                      const char* tag) {
+    auto pe = build_vm_pe64(c, std::vector<uint8_t>(0x1000, 0));
+    auto img = karyo::PEImage::load_bytes(pe, tag);
+    ASSERT_NE(img, nullptr) << tag;
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = tag;
+    opts.num_args = 2;
+    opts.fresh_stack = true;
+    opts.memory.arenas.push_back(karyo::MemoryArenaSpec{"vmctx", arena_va, 0x100, false, assume_isolated});
+    opts.post_opt.level = karyo::ConcolicOptLevel::None;
+    auto res = ex.explore(ov, opts);
+    ASSERT_NE(res.module, nullptr) << tag;
+    const std::string raw_ir = res.module->to_ir_string();
+    if (expect_preserved) {
+      EXPECT_NE(raw_ir.find("ret i64 21845"), std::string::npos) << tag << "\n" << raw_ir;
+    } else {
+      EXPECT_EQ(raw_ir.find("ret i64 21845"), std::string::npos) << tag << "\n" << raw_ir;
+    }
+  };
+
+  // 1. Positive (`itoa`-style loop writing `buf[--pos] = digit` where `pos` widens to a `MergePhi`):
+  //    sub rsp, 0x40; movabs rbx, arena_va; mov qword [rbx+0x10], 0x5555; mov r8, 0x30;
+  //    loop: dec r8; mov byte [rsp + r8], 0x37; dec rcx; jnz loop;
+  //    mov rax, [rbx+0x10]; add rsp, 0x40; ret
+  {
+    auto build_itoa_loop = [&](karyo::VA arena_va) {
+      std::vector<uint8_t> c;
+      auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+      emit({0x48, 0x83, 0xEC, 0x40});  // sub rsp, 0x40
+      emit({0x48, 0xBB});              // movabs rbx, arena_va
+      emit_u64(c, arena_va);
+      emit({0x48, 0xC7, 0x43, 0x10, 0x55, 0x55, 0x00, 0x00});  // mov qword [rbx+0x10], 0x5555
+      emit({0x49, 0xC7, 0xC0, 0x30, 0x00, 0x00, 0x00});        // mov r8, 0x30
+      // loop (offset 27):
+      emit({0x49, 0xFF, 0xC8});              // dec r8
+      emit({0x42, 0xC6, 0x04, 0x04, 0x37});  // mov byte [rsp + r8], 0x37
+      emit({0x48, 0xFF, 0xC9});              // dec rcx
+      emit({0x75, 0xF3});                    // jnz -13 (back to dec r8)
+      emit({0x48, 0x8B, 0x43, 0x10});        // mov rax, [rbx+0x10]
+      emit({0x48, 0x83, 0xC4, 0x40, 0xC3});  // add rsp, 0x40; ret
+      return c;
+    };
+    karyo::ConcolicOptions defaults;
+    run_prog(build_itoa_loop(0x140002000ULL), 0x140002000ULL, /*assume_isolated=*/true, /*expect_preserved=*/true,
+             "itoa_merge_phi_isolated_preserved");
+    run_prog(build_itoa_loop(0x140002000ULL), 0x140002000ULL, /*assume_isolated=*/false, /*expect_preserved=*/false,
+             "itoa_merge_phi_non_isolated_fails_closed");
+    run_prog(build_itoa_loop(defaults.stack_top + 0x280ULL), defaults.stack_top + 0x280ULL, /*assume_isolated=*/true,
+             /*expect_preserved=*/false, "itoa_merge_phi_overlap_slack_fails_closed");
+  }
+
+  // 2. Adversarial negative: `StackBase` cancellation via `rsp + ((rcx*2) - rsp)` (`neg_sb == 1`
+  //    with non-affine `rcx*2` so neither ValueGraph nor the single-root affine check can bypass it)
+  //    must fail closed!
+  {
+    std::vector<uint8_t> c;
+    auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+    emit({0x48, 0xBB});
+    emit_u64(c, 0x140002000ULL);
+    emit({0x48, 0xC7, 0x43, 0x10, 0x55, 0x55, 0x00, 0x00});  // mov qword [rbx+0x10], 0x5555
+    emit({0x48, 0x8D, 0x04, 0x09});                          // lea rax, [rcx + rcx] (2*rcx)
+    emit({0x48, 0x29, 0xE0});                                // sub rax, rsp
+    emit({0x48, 0x01, 0xE0});                                // add rax, rsp  (cancels rsp -> 2*rcx!)
+    emit({0xC6, 0x00, 0x99});                                // mov byte [rax], 0x99
+    emit({0x48, 0x8B, 0x43, 0x10, 0xC3});                    // mov rax, [rbx+0x10]; ret
+    run_prog(c, 0x140002000ULL, /*assume_isolated=*/true, /*expect_preserved=*/false,
+             "stack_base_cancellation_fails_closed");
+  }
+
+  // 3. Adversarial negative: `StackBase` multiplicity +2 (`rsp + rsp + rcx`) must fail closed!
+  {
+    std::vector<uint8_t> c;
+    auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+    emit({0x48, 0xBB});
+    emit_u64(c, 0x140002000ULL);
+    emit({0x48, 0xC7, 0x43, 0x10, 0x55, 0x55, 0x00, 0x00});  // mov qword [rbx+0x10], 0x5555
+    emit({0x48, 0x8D, 0x04, 0x24});                          // lea rax, [rsp]
+    emit({0x48, 0x01, 0xE0});                                // add rax, rsp  (2*rsp)
+    emit({0x48, 0x01, 0xC8});                                // add rax, rcx
+    emit({0xC6, 0x00, 0x99});                                // mov byte [rax], 0x99
+    emit({0x48, 0x8B, 0x43, 0x10, 0xC3});                    // mov rax, [rbx+0x10]; ret
+    run_prog(c, 0x140002000ULL, /*assume_isolated=*/true, /*expect_preserved=*/false, "stack_base_mult2_fails_closed");
+  }
+
+  // 4. Adversarial negative: `-StackBase` hidden inside a `MergePhi` (`r8` derived from `0 - rsp` in a loop)
+  //    added to `rsp` must be caught by `stack_derived_values` and fail closed!
+  {
+    std::vector<uint8_t> c;
+    auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+    emit({0x48, 0xBB});
+    emit_u64(c, 0x140002000ULL);
+    emit({0x48, 0xC7, 0x43, 0x10, 0x55, 0x55, 0x00, 0x00});  // mov qword [rbx+0x10], 0x5555
+    emit({0x49, 0x89, 0xD0});                                // mov r8, rdx
+    emit({0x49, 0x29, 0xE0});                                // sub r8, rsp  (r8 = rdx - rsp, stack-derived!)
+    // loop:
+    emit({0x49, 0x83, 0xC0, 0x01});        // add r8, 1
+    emit({0x48, 0xFF, 0xC9});              // dec rcx
+    emit({0x75, 0xF7});                    // jnz -9
+    emit({0x42, 0xC6, 0x04, 0x04, 0x99});  // mov byte [rsp + r8], 0x99 (cancels rsp!)
+    emit({0x48, 0x8B, 0x43, 0x10, 0xC3});  // mov rax, [rbx+0x10]; ret
+    run_prog(c, 0x140002000ULL, /*assume_isolated=*/true, /*expect_preserved=*/false,
+             "stack_derived_merge_phi_cancellation_fails_closed");
+  }
+
+  // 5. Adversarial negative: `cmov` with constant arms conditioned on `test rsp, 0x1000` (both direct
+  //    and routed through a loop `MergePhi`) must propagate stack taint through `kSelect` condition
+  //    and fail closed!
+  for (bool with_loop : {false, true}) {
+    std::vector<uint8_t> c;
+    auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+    emit({0x48, 0xBB});
+    emit_u64(c, 0x140002000ULL);
+    emit({0x48, 0xC7, 0x43, 0x10, 0x55, 0x55, 0x00, 0x00});  // mov qword [rbx+0x10], 0x5555
+    emit({0x41, 0xB9, 0x01, 0x00, 0x00, 0x00});              // mov r9d, 1
+    emit({0x45, 0x31, 0xD2});                                // xor r10d, r10d
+    emit({0x48, 0xF7, 0xC4, 0x00, 0x10, 0x00, 0x00});        // test rsp, 0x1000
+    emit({0x4D, 0x0F, 0x45, 0xD1});                          // cmovnz r10, r9 (constant arms!)
+    emit({0x4D, 0x89, 0xD0});                                // mov r8, r10
+    emit({0x49, 0xF7, 0xD8});                                // neg r8
+    emit({0x49, 0x01, 0xD8});                                // add r8, rbx
+    if (with_loop) {
+      emit({0x49, 0x83, 0xC0, 0x01});  // add r8, 1
+      emit({0x48, 0xFF, 0xC9});        // dec rcx
+      emit({0x75, 0xF7});              // jnz -9
+    }
+    emit({0x42, 0xC6, 0x04, 0x04, 0x99});  // mov byte [rsp + r8], 0x99
+    emit({0x48, 0x8B, 0x43, 0x10, 0xC3});  // mov rax, [rbx+0x10]; ret
+    run_prog(c, 0x140002000ULL, /*assume_isolated=*/true, /*expect_preserved=*/false,
+             with_loop ? "cmov_cond_stack_taint_merge_phi_fails_closed" : "cmov_cond_stack_taint_direct_fails_closed");
+  }
+
+  // 6. Adversarial negative: 4-byte (`sz < ptr_bytes`) loads of an escaped stack pointer reassembled
+  //    into `-rsp` and widened across a loop `MergePhi` must stay stack-tainted and fail closed!
+  {
+    std::vector<uint8_t> c;
+    auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+    emit({0x48, 0xBB});
+    emit_u64(c, 0x140002000ULL);
+    emit({0x48, 0x89, 0x22});                                // mov qword [rdx], rsp
+    emit({0x8B, 0x02});                                      // mov eax, dword [rdx]
+    emit({0x8B, 0x72, 0x04});                                // mov esi, dword [rdx+4]
+    emit({0x48, 0xC1, 0xE6, 0x20});                          // shl rsi, 32
+    emit({0x48, 0x09, 0xF0});                                // or rax, rsi  (reconstructed rsp)
+    emit({0x4C, 0x8D, 0x43, 0x0F});                          // lea r8, [rbx+0x0f]
+    emit({0x49, 0x29, 0xC0});                                // sub r8, rax  ((arena+0x0f) - rsp)
+    emit({0x49, 0x83, 0xC0, 0x01});                          // add r8, 1
+    emit({0x48, 0xFF, 0xC9});                                // dec rcx
+    emit({0x75, 0xF7});                                      // jnz -9
+    emit({0x48, 0xC7, 0x43, 0x10, 0x55, 0x55, 0x00, 0x00});  // mov qword [rbx+0x10], 0x5555
+    emit({0x42, 0xC6, 0x04, 0x04, 0x99});                    // mov byte [rsp + r8], 0x99
+    emit({0x48, 0x8B, 0x43, 0x10, 0xC3});                    // mov rax, [rbx+0x10]; ret
+    run_prog(c, 0x140002000ULL, /*assume_isolated=*/true, /*expect_preserved=*/false,
+             "sub_ptr_escaped_load_merge_phi_fails_closed");
+  }
+
+  // 7. Adversarial negative: straight-line 128-bit `div rcx` (`EvalEffect::DivRem`) on `rsp`
+  //    with constant divisor 1 (zero loops, zero memory escape) must preserve stack taint and fail closed!
+  {
+    std::vector<uint8_t> c;
+    auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+    emit({0x48, 0xBB});
+    emit_u64(c, 0x140002000ULL);
+    emit({0x48, 0xC7, 0x43, 0x10, 0x55, 0x55, 0x00, 0x00});  // mov qword [rbx+0x10], 0x5555
+    emit({0x48, 0x89, 0xE0});                                // mov rax, rsp
+    emit({0x31, 0xD2});                                      // xor edx, edx
+    emit({0xB9, 0x01, 0x00, 0x00, 0x00});                    // mov ecx, 1
+    emit({0x48, 0xF7, 0xF1});                                // div rcx (128-bit EvalEffect::DivRem)
+    emit({0x4C, 0x8D, 0x43, 0x10});                          // lea r8, [rbx+0x10]
+    emit({0x49, 0x29, 0xC0});                                // sub r8, rax
+    emit({0x42, 0xC6, 0x04, 0x04, 0x99});                    // mov byte [rsp + r8], 0x99
+    emit({0x48, 0x8B, 0x43, 0x10, 0xC3});                    // mov rax, [rbx+0x10]; ret
+    run_prog(c, 0x140002000ULL, /*assume_isolated=*/true, /*expect_preserved=*/false,
+             "div_effect_result_stack_taint_fails_closed");
+  }
+
+  // 8. Adversarial negative: `lock xadd` (`EvalEffect::AtomicRmw`) loading escaped `rsp` into `rax`
+  //    and widening `-rsp` through a loop `MergePhi` must stay stack-tainted and fail closed!
+  {
+    std::vector<uint8_t> c;
+    auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+    emit({0x48, 0xBB});
+    emit_u64(c, 0x140002000ULL);
+    emit({0x48, 0x89, 0x22});                                // mov qword [rdx], rsp
+    emit({0x31, 0xC0});                                      // xor eax, eax
+    emit({0xF0, 0x48, 0x0F, 0xC1, 0x02});                    // lock xadd qword [rdx], rax
+    emit({0x4C, 0x8D, 0x43, 0x0F});                          // lea r8, [rbx+0x0f]
+    emit({0x49, 0x29, 0xC0});                                // sub r8, rax
+    emit({0x49, 0x83, 0xC0, 0x01});                          // add r8, 1
+    emit({0x48, 0xFF, 0xC9});                                // dec rcx
+    emit({0x75, 0xF7});                                      // jnz -9
+    emit({0x48, 0xC7, 0x43, 0x10, 0x55, 0x55, 0x00, 0x00});  // mov qword [rbx+0x10], 0x5555
+    emit({0x42, 0xC6, 0x04, 0x04, 0x99});                    // mov byte [rsp + r8], 0x99
+    emit({0x48, 0x8B, 0x43, 0x10, 0xC3});                    // mov rax, [rbx+0x10]; ret
+    run_prog(c, 0x140002000ULL, /*assume_isolated=*/true, /*expect_preserved=*/false,
+             "atomic_xadd_escaped_stack_merge_phi_fails_closed");
+  }
 }
 
 TEST(ConcolicSoundnessTest, CBranchFoldsOpaqueMbaAndCarryPredicatesInWalk) {

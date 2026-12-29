@@ -87,7 +87,7 @@ BlockEvaluator::EvalVal BlockEvaluator::coerce_val(const EvalVal& v, unsigned ds
   const ValueId src_id = materialize_for_symbolic(v);
   const ValueId coerced = ctx_.graph.op(static_cast<uint32_t>(ghidra::CPUI_INT_ZEXT), src_id, 0, dst_bits);
   const bool keep_stk = v.is_stack_ptr && ctx_.env.opts().fresh_stack && dst_bits == ctx_.env.ptr_bits();
-  if (is_stack_derived(v) && dst_bits >= ctx_.env.ptr_bits()) mark_stack_derived(coerced);
+  if (is_stack_derived(v)) mark_stack_derived(coerced);
   std::optional<VA> keep_iat = (dst_bits == ctx_.env.ptr_bits()) ? v.iat_slot_va : std::nullopt;
   return EvalVal{coerced, keep_stk, keep_iat};
 }
@@ -479,6 +479,14 @@ BlockEvaluator::EvalVal BlockEvaluator::read_reg(uint32_t coff, uint32_t sz) {
           run * 8u, UnknownOrigin{UnknownOrigin::Kind::OpaqueReg, ctx_.node_id, 0, 0, coff + i, run, csid});
       // Memoize back into `state_` so repeated reads within this path share the same SSA value (`sub rax, rax == 0`).
       state_.write_reg(ctx_.graph, coff + i, run, u);
+      if (ctx_.env.opts().fresh_stack) {
+        for (uint32_t b = 0; b < run; ++b) {
+          if (meta_.reg_stack_taint.contains(coff + i + b)) {
+            mark_stack_derived(u);
+            break;
+          }
+        }
+      }
       for (uint32_t b = 0; b < run; ++b) {
         buf[i + b] = EvalCell{u, static_cast<uint8_t>(b), 0, EvalCell::Part};
       }
@@ -583,7 +591,7 @@ void BlockEvaluator::write_reg(uint32_t coff, uint32_t sz, const EvalVal& raw_v)
       meta_.reg_stack_ptr[coff] = sz;
       for (uint32_t i = 0; i < sz; ++i)
         meta_.reg_stack_taint.insert(coff + i);
-    } else if (!ctx_.graph.constant_of(store_id) && sz > 1 && is_stack_derived(EvalVal{store_id, v.is_stack_ptr})) {
+    } else if (!ctx_.graph.constant_of(store_id) && is_stack_derived(EvalVal{store_id, v.is_stack_ptr})) {
       mark_stack_derived(store_id);
       for (uint32_t i = 0; i < sz; ++i)
         meta_.reg_stack_taint.insert(coff + i);
@@ -947,18 +955,19 @@ bool BlockEvaluator::try_eval_pure_forward_skip(const std::vector<PCodeOp>& ops,
     auto fv = read_arm_reg(fall_state, fall_meta, off, sz, fall_stk);
     erase_u32_range(meta_.reg_stack_ptr, off, sz);
     erase_iat_u32(meta_.reg_iat_slot, off, sz, pb);
+    const bool cond_stk = ctx_.env.opts().fresh_stack && is_stack_derived(EvalVal{cond_id, false});
     if (!sv || !fv) {
       for (uint32_t b = 0; b < sz; ++b) {
         state_.set_reg_cell(off + b, EvalCell::bulk_opaque());
       }
-      if (ctx_.env.opts().fresh_stack && (skip_stk || fall_stk)) {
+      if (ctx_.env.opts().fresh_stack && (skip_stk || fall_stk || cond_stk)) {
         for (uint32_t k = 0; k < sz; ++k)
           meta_.reg_stack_taint.insert(off + k);
       }
     } else {
       const ValueId sel = ctx_.graph.select(cond_id, *sv, *fv);
       state_.write_reg(ctx_.graph, off, sz, sel);
-      if (ctx_.env.opts().fresh_stack && (skip_stk || fall_stk)) {
+      if (ctx_.env.opts().fresh_stack && (skip_stk || fall_stk || cond_stk)) {
         mark_stack_derived(sel);
         for (uint32_t k = 0; k < sz; ++k)
           meta_.reg_stack_taint.insert(off + k);
@@ -1030,6 +1039,11 @@ bool BlockEvaluator::try_eval_pure_forward_skip(const std::vector<PCodeOp>& ops,
       auto fv = EvalState::value_of(ctx_.graph, &fc0, 1);
       if (sv && fv) {
         const ValueId sel = ctx_.graph.select(cond_id, *sv, *fv);
+        if (ctx_.env.opts().fresh_stack &&
+            (is_stack_derived(EvalVal{*sv, false}) || is_stack_derived(EvalVal{*fv, false}) ||
+             is_stack_derived(EvalVal{cond_id, false}))) {
+          mark_stack_derived(sel);
+        }
         uniques_[off] = EvalCell{sel, 0, 0, EvalCell::Part};
       }
       erase_u64_pair_range(unique_stack_ptr, off, 1);
@@ -1258,6 +1272,10 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
               };
               const ValueId old_v = alloc_unknown(
                   abits, UnknownOrigin{UnknownOrigin::Kind::EffectResult, ctx_.node_id, eff_idx, 0, 0, abytes, 0});
+              const bool old_may_be_stk =
+                  ctx_.env.opts().fresh_stack && (meta_.stack_addr_escaped || meta_.sym_stack_ptr_spilled ||
+                                                  (!meta_.mem_stack_ptr.empty() && may_alias_local_stack(addr)));
+              if (old_may_be_stk) mark_stack_derived(old_v);
               if (plan.kind == LockedAtomicKind::Rmw) {
                 const EvalVal rhs_v = coerce_val(read_vn_with_uprov(plan.rmw_rhs), abits);
                 const ValueId rhs_mat = materialize_for_symbolic(rhs_v);
@@ -1507,9 +1525,11 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
             const uint64_t b_m = mask_bits(*cb, out_bits);
             provably_safe = is_signed ? (b_m != 0 && b_m != all_ones) : (b_m != 0);
           }
+          const bool div_stk = ctx_.env.opts().fresh_stack && (is_stack_derived(a) || is_stack_derived(b));
           if (provably_safe) {
             const ValueId res =
                 ctx_.graph.op(op.opcode, materialize_for_symbolic(a), ctx_.graph.constant(*cb, out_bits), out_bits);
+            if (div_stk) mark_stack_derived(res);
             write_vn_with_uprov(*op.output, EvalVal{res});
             break;
           }
@@ -1517,6 +1537,7 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
           const uint32_t eff_idx = static_cast<uint32_t>(effects_.size());
           const ValueId res = alloc_unknown(out_bits, UnknownOrigin{UnknownOrigin::Kind::EffectResult, ctx_.node_id,
                                                                     eff_idx, 0, 0, op.output->size, 0});
+          if (div_stk) mark_stack_derived(res);
           EvalEffect eff;
           eff.kind = EvalEffect::Kind::DivRem;
           eff.insn_va = insn_va;
@@ -1831,11 +1852,21 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
           for (unsigned ai = 0; pure_widths_ok && ai < pure_arity; ++ai) {
             if (ctx_.graph.bits(uargs[ai]) != op.output->size * 8u) pure_widths_ok = false;
           }
+          bool any_uarg_stk = false;
+          if (ctx_.env.opts().fresh_stack) {
+            for (ValueId ua : uargs) {
+              if (is_stack_derived(EvalVal{ua, false})) {
+                any_uarg_stk = true;
+                break;
+              }
+            }
+          }
           if (pure_widths_ok) {
             const uint32_t eff_idx = static_cast<uint32_t>(effects_.size());
             const ValueId res = alloc_unknown(
                 op.output->size * 8u,
                 UnknownOrigin{UnknownOrigin::Kind::EffectResult, ctx_.node_id, eff_idx, 0, 0, op.output->size, 0});
+            if (any_uarg_stk) mark_stack_derived(res);
             EvalEffect eff;
             eff.kind = EvalEffect::Kind::PureUserop;
             eff.insn_va = insn_va;
@@ -1847,6 +1878,10 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
             write_vn_with_uprov(*op.output, EvalVal{res});
             break;
           }
+          const bool opaque_res_stk =
+              ctx_.env.opts().fresh_stack &&
+              (any_uarg_stk || meta_.stack_addr_escaped || meta_.sym_stack_ptr_spilled ||
+               !meta_.mem_stack_ptr.empty() || !meta_.reg_stack_taint.empty() || !meta_.reg_stack_ptr.empty());
           const uint32_t eff_idx = static_cast<uint32_t>(effects_.size());
           EvalEffect eff;
           eff.kind = EvalEffect::Kind::OpaqueUserop;
@@ -1858,6 +1893,7 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
             eff.result = alloc_unknown(
                 op.output->size * 8u,
                 UnknownOrigin{UnknownOrigin::Kind::EffectResult, ctx_.node_id, eff_idx, 0, 0, op.output->size, 0});
+            if (opaque_res_stk) mark_stack_derived(eff.result);
           }
           invalidate_opaque_insn_side_effects(cinsn, /*always_invalidate_mem=*/!op.output.has_value(),
                                               eff.clobbered_regs);

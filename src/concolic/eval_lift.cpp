@@ -1266,6 +1266,7 @@ class DirectSsaLifter {
       }
     }
 
+    unsigned post_narrow_stk_args = 0;
     for (uint32_t nid : post_nodes) {
       if (walk_.is_pending(nid)) return true;
       const WalkNode& n = nodes[nid];
@@ -1277,7 +1278,10 @@ class DirectSsaLifter {
         const WalkCall& wc = *n.call;
         for (size_t a = 0; a < wc.arguments.size(); ++a) {
           const bool arg_stk = (a < wc.arg_is_stack_ptr.size() && wc.arg_is_stack_ptr[a]);
-          if (val_may_observe(wc.arguments[a], arg_stk)) return true;
+          if (val_may_observe(wc.arguments[a], arg_stk)) {
+            if (!arg_stk && is_narrow_loaded_scalar(walk_, wc.arguments[a]) && ++post_narrow_stk_args <= 1) continue;
+            return true;
+          }
         }
         for (const auto& [clo, chi] : wc.clobber_ranges) {
           if (clo < shi && chi > slo) return true;

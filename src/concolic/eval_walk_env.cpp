@@ -151,6 +151,34 @@ bool is_stack_derived_value(const ValueGraph& g, const std::unordered_set<ValueI
   return false;
 }
 
+bool is_narrow_loaded_scalar(const EvalWalk& walk, ValueId v) {
+  if (walk.env().opts().stack_base < 0x10000ULL) return false;
+  const ValueGraph& g = walk.graph();
+  const auto& origins = walk.unknown_origins();
+  const auto& nodes = walk.nodes();
+  for (unsigned d = 0; d < 6 && v != 0 && v < g.size(); ++d) {
+    const ValueGraph::Node& n = g.node(v);
+    if (n.kind == ValueGraph::Kind::Unknown) {
+      if (g.bits(v) > 16u) return false;
+      auto oit = origins.find(v);
+      if (oit == origins.end() || oit->second.kind != UnknownOrigin::Kind::EffectResult) return false;
+      const UnknownOrigin& o = oit->second;
+      return o.node_id < nodes.size() && o.index < nodes[o.node_id].effects.size() &&
+             nodes[o.node_id].effects[o.index].kind == EvalEffect::Kind::Load;
+    }
+    if (n.kind != ValueGraph::Kind::Op) return false;
+    const auto opc = static_cast<ghidra::OpCode>(n.opcode);
+    if ((opc == ghidra::CPUI_INT_ZEXT || (opc == ghidra::CPUI_SUBPIECE && n.imm == 0)) && n.a != 0) {
+      v = n.a;
+    } else if (opc == ghidra::CPUI_PIECE && n.a != 0 && n.b != 0 && g.constant_of(n.a) == 0ULL) {
+      v = n.b;
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
 ValueId materialize_local_stack_ptr(ValueGraph& g, ValueId stack_base_val, VA va, VA stack_base, unsigned ptr_bits) {
   if (stack_base_val == 0) return g.constant(va, ptr_bits);
   const uint64_t rel = va - stack_base;

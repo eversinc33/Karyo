@@ -1625,8 +1625,7 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
       if (anc_id >= nodes.size() || nodes[anc_id].dead) continue;
       const WalkNode& anc = nodes[anc_id];
       if (anc.addr != target_va) continue;
-      const bool anc_unwidened = (!anc.is_loop_header && anc.revisit_count == 0);
-      if (target_vpc != 0 && anc.key.base.vpc != target_vpc && (anc.key.base.vpc != 0 || anc_unwidened)) {
+      if (target_vpc != 0 && anc.key.base.vpc != target_vpc) {
         continue;
       }
       bool conflict = false;
@@ -1641,14 +1640,8 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
           const bool in_anc_key = std::any_of(anc.key.base.reg_range_vals.begin(), anc.key.base.reg_range_vals.end(),
                                               [&](const auto& p) { return p.first == rcoff && p.second == mv; });
           if (!in_anc_key) {
-            if (anc_unwidened) {
-              conflict = true;
-              break;
-            }
-            if (auto av = anc.entry_state.read_known_reg(rcoff, pb); av && (*av & ptr_mask) != mv) {
-              conflict = true;
-              break;
-            }
+            conflict = true;
+            break;
           }
         }
       }
@@ -1659,7 +1652,7 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
             break;
           }
         }
-        if (!conflict && anc_unwidened) {
+        if (!conflict) {
           for (uint32_t kidx = 0; kidx < base_key_vals.size(); ++kidx) {
             if (!base_key_vals[kidx].has_value()) continue;
             const bool in_anc_key =
@@ -1704,78 +1697,50 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
     return true;
   };
 
-  auto is_distinct_node_key_reg = [&](const std::vector<uint32_t>& compat_ancs, uint32_t coff, VA val) -> bool {
+  // Returns true iff `(coff, masked_val)` is a full-width `ConcolicNodeKey` register slot
+  // (`vpc_expr`, `key_exprs`, or `hash_regs_in_ranges` with `masked_val` inside the range):
+  // for every ancestor `anc`, recovering `(coff, masked_val)` either matches `anc`'s immutable
+  // key value (invariant) or produces a strictly distinct successor `WalkNodeKey` (cannot cycle).
+  auto is_safe_node_key_reg = [&](uint32_t coff, VA val) -> bool {
     const VA masked_val = val & ptr_mask;
     const auto& nk = env.opts().node_key;
-    const auto& nodes = walk.nodes();
-    if (vpc_reg_coff.has_value() && coff == *vpc_reg_coff && masked_val != 0 &&
-        std::all_of(compat_ancs.begin(), compat_ancs.end(),
-                    [&](uint32_t anc_id) { return nodes[anc_id].key.base.vpc != masked_val; })) {
+    if (vpc_reg_coff.has_value() && coff == *vpc_reg_coff && masked_val != 0) {
       return true;
     }
-    if (auto kit = key_expr_reg_indices.find(coff); kit != key_expr_reg_indices.end()) {
-      const bool all_distinct = std::all_of(compat_ancs.begin(), compat_ancs.end(), [&](uint32_t anc_id) {
-        const auto& akv = nodes[anc_id].key.base.key_expr_vals;
-        return std::any_of(kit->second.begin(), kit->second.end(), [&](uint32_t kidx) {
-          return std::none_of(akv.begin(), akv.end(),
-                              [&](const auto& p) { return p.first == kidx && p.second == masked_val; });
-        });
-      });
-      if (all_distinct) return true;
+    if (key_expr_reg_indices.contains(coff)) {
+      return true;
     }
     if (!nk.hash_regs_in_ranges.empty() && coff != sp_off && in_va_ranges(masked_val, nk.hash_regs_in_ranges)) {
-      const bool all_distinct = std::all_of(compat_ancs.begin(), compat_ancs.end(), [&](uint32_t anc_id) {
-        const auto& rrv = nodes[anc_id].key.base.reg_range_vals;
-        return std::none_of(rrv.begin(), rrv.end(),
-                            [&](const auto& p) { return p.first == coff && p.second == masked_val; });
-      });
-      if (all_distinct) return true;
+      return true;
     }
     return false;
   };
 
   auto allows_compat_anc_reg_recovery = [&](const std::vector<uint32_t>& compat_ancs, uint32_t coff, VA val) -> bool {
     if (matches_compat_anc_invariant_reg(compat_ancs, coff, val)) return true;
-    // Allow full-width `ConcolicNodeKey` registers (`vpc_expr`, `key_exprs`, `hash_regs_in_ranges`)
-    // only when `masked_val` differs from every compatible ancestor on that key slot, guaranteeing
-    // a distinct successor `NodeKey` instead of closing a cycle back to any ancestor.
-    return is_distinct_node_key_reg(compat_ancs, coff, val);
+    return is_safe_node_key_reg(coff, val);
   };
 
-  // Returns true iff `anc_id` cannot match a successor carrying `(coff, masked_val)` as a concrete
-  // `ConcolicNodeKey` slot: either `anc_id` holds a strictly contradicting concrete key value, or
-  // `anc_id` is a non-widened (`!is_loop_header && revisit_count == 0`) ancestor whose immutable
-  // `WalkNodeKey` lacks `(coff, masked_val)` (while keeping widened loop headers fail-closed).
+  // Returns true iff `anc_id`'s immutable `WalkNodeKey` cannot match a successor carrying
+  // `(coff, masked_val)` on a concrete `ConcolicNodeKey` slot.
   auto anc_has_conflicting_concrete_key = [&](uint32_t anc_id, uint32_t coff, VA masked_val) -> bool {
     const WalkNode& anc = walk.nodes()[anc_id];
     const auto& nk = env.opts().node_key;
-    const bool anc_unwidened = (!anc.is_loop_header && anc.revisit_count == 0);
-    if (vpc_reg_coff.has_value() && coff == *vpc_reg_coff && masked_val != 0 && anc.key.base.vpc != masked_val &&
-        (anc.key.base.vpc != 0 || anc_unwidened)) {
+    if (vpc_reg_coff.has_value() && coff == *vpc_reg_coff && masked_val != 0 && anc.key.base.vpc != masked_val) {
       return true;
     }
     if (auto kit = key_expr_reg_indices.find(coff); kit != key_expr_reg_indices.end()) {
       const auto& akv = anc.key.base.key_expr_vals;
       for (uint32_t kidx : kit->second) {
-        bool found_same = false;
-        for (const auto& [ak, av] : akv) {
-          if (ak == kidx) {
-            if (av != masked_val) return true;
-            found_same = true;
-          }
-        }
-        if (anc_unwidened && !found_same) return true;
+        const bool found_same = std::any_of(akv.begin(), akv.end(),
+                                            [&](const auto& p) { return p.first == kidx && p.second == masked_val; });
+        if (!found_same) return true;
       }
     }
     if (!nk.hash_regs_in_ranges.empty() && coff != sp_off && in_va_ranges(masked_val, nk.hash_regs_in_ranges)) {
-      bool found_same = false;
-      for (const auto& [rcoff, rval] : anc.key.base.reg_range_vals) {
-        if (rcoff == coff) {
-          if (rval != masked_val) return true;
-          found_same = true;
-        }
-      }
-      if (anc_unwidened && !found_same) return true;
+      const bool found_same = std::any_of(anc.key.base.reg_range_vals.begin(), anc.key.base.reg_range_vals.end(),
+                                          [&](const auto& p) { return p.first == coff && p.second == masked_val; });
+      if (!found_same) return true;
       if (auto known_v = anc.entry_state.read_known_reg(coff, pb); known_v && (*known_v & ptr_mask) != masked_val) {
         return true;
       }
@@ -1864,18 +1829,20 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
         }
       }
     }
-    // Pass 1: recover distinct full-width `NodeKey` registers first and prune any ancestor whose
-    // concrete `NodeKey` strictly contradicts a recovered key register (so distinct VM instructions
-    // sharing a native handler do not block `RSP`, rolling keys, or memory recovery).
+    // Pass 1: recover safe full-width `NodeKey` registers first and prune any ancestor whose
+    // immutable `NodeKey` contradicts a recovered or already-known safe key register (so distinct
+    // VM instructions sharing a native handler do not block `RSP`, rolling keys, or memory recovery).
     std::vector<std::pair<uint32_t, VA>> rec_keys;
     if (any_target_compat) {
       if (auto rit = valid_site_regs.find(sid); rit != valid_site_regs.end()) {
         for (const auto& [coff, pr] : rit->second) {
-          if (!is_distinct_node_key_reg(all_compat_ancs, coff, pr.first)) continue;
-          if (!sn->term.open_site->state_snapshot.read_known_reg(coff, pb).has_value()) {
-            if (walk.recover_site_reg(sid, coff, pr.first, pr.second)) {
+          if (!is_safe_node_key_reg(coff, pr.first)) continue;
+          if (auto known = sn->term.open_site->state_snapshot.read_known_reg(coff, pb)) {
+            if (((*known) & ptr_mask) == (pr.first & ptr_mask)) {
               rec_keys.emplace_back(coff, pr.first & ptr_mask);
             }
+          } else if (walk.recover_site_reg(sid, coff, pr.first, pr.second)) {
+            rec_keys.emplace_back(coff, pr.first & ptr_mask);
           }
         }
       }
@@ -1924,7 +1891,7 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
     if (!compat.empty()) {
       std::vector<std::pair<uint32_t, VA>> case_keys;
       for (const auto& [coff, pr] : case_regs_vec) {
-        if (!is_distinct_node_key_reg(compat, coff, pr.first)) continue;
+        if (!is_safe_node_key_reg(coff, pr.first)) continue;
         if (!sn->term.open_site->state_snapshot.read_known_reg(coff, pb).has_value()) {
           if (walk.recover_site_case_reg(sid, target_va, coff, pr.first, pr.second)) {
             case_keys.emplace_back(coff, pr.first & ptr_mask);

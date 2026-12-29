@@ -321,8 +321,7 @@ void erase_iat_va(std::map<VA, VA>& m, VA start, uint64_t sz, uint32_t ptr_bytes
 /// Fail-closed stack derivation test over `ValueGraph` (returns `true` if BFS budget is exceeded).
 bool is_stack_derived_value(const ValueGraph& g, const std::unordered_set<ValueId>& stack_derived, ValueId id);
 
-/// Materializes a concrete local-stack VA as `stack_base_val + (va - stack_base)` so symbolic ops
-/// never embed synthetic stack address literals in `ValueGraph`.
+/// Materializes a concrete local-stack VA as `stack_base_val + (va - stack_base)`.
 ValueId materialize_local_stack_ptr(ValueGraph& g, ValueId stack_base_val, VA va, VA stack_base, unsigned ptr_bits);
 
 /// Materializes a concrete local-stack or caller-stack VA against its own runtime base
@@ -1102,6 +1101,7 @@ class EvalWalk {
   std::unordered_map<VA, std::vector<VA>> resolved_indirect_;
 };
 
+bool is_narrow_loaded_scalar(const EvalWalk& walk, ValueId v);
 ConcolicWalkProfile build_walk_profile(const EvalWalk& walk, const EvalWalkEnv& env, const ConcolicReport& rep,
                                        const std::vector<uint8_t>& reachable, bool hit_refine_block_cap);
 

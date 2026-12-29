@@ -8,6 +8,7 @@
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DiagnosticHandler.h>
 #include <llvm/IR/DiagnosticInfo.h>
@@ -1034,34 +1035,84 @@ uint32_t LiftedModule::stub_open_sites_for_preview(bool zero_clobber_regs) {
   return count;
 }
 
+namespace {
+
+llvm::Function* find_primary_defined_function(llvm::Module& mod, const std::string& func_name) {
+  if (!func_name.empty()) {
+    if (llvm::Function* f = mod.getFunction(func_name); f && !f->isDeclaration() && !f->empty()) {
+      return f;
+    }
+  }
+  for (llvm::Function& f : mod) {
+    if (!f.isDeclaration() && !f.empty() && f.hasFnAttribute(intrinsics::kAttrEntryFunc)) {
+      return &f;
+    }
+  }
+  for (llvm::Function& f : mod) {
+    if (!f.isDeclaration() && !f.empty()) {
+      return &f;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+void LiftedModule::set_param_range(uint32_t arg_index, uint64_t lo, uint64_t hi) {
+  if (!mod_) {
+    throw std::runtime_error("LiftedModule::set_param_range: null llvm::Module");
+  }
+  llvm::Function* target_fn = find_primary_defined_function(*mod_, func_name_);
+  if (!target_fn) {
+    throw std::invalid_argument("LiftedModule::set_param_range: module has no non-empty defined function");
+  }
+  if (arg_index >= target_fn->arg_size()) {
+    throw std::invalid_argument("LiftedModule::set_param_range: arg_index " + std::to_string(arg_index) +
+                                " out of range (function has " + std::to_string(target_fn->arg_size()) + " args)");
+  }
+  auto* ity = llvm::dyn_cast<llvm::IntegerType>(target_fn->getArg(arg_index)->getType());
+  if (!ity || ity->getBitWidth() == 0 || ity->getBitWidth() > 64) {
+    throw std::invalid_argument("LiftedModule::set_param_range: parameter " + std::to_string(arg_index) +
+                                " must be an integer type of width 1..64");
+  }
+  const unsigned bits = ity->getBitWidth();
+  if (bits < 64) {
+    const uint64_t limit = uint64_t{1} << bits;
+    if (lo >= limit || hi >= limit) {
+      throw std::invalid_argument("LiftedModule::set_param_range: range bounds exceed i" + std::to_string(bits) +
+                                  " width");
+    }
+  }
+  const llvm::APInt lo_ap(bits, lo);
+  const llvm::APInt hi_ap(bits, hi);
+  if (lo_ap == hi_ap) {
+    throw std::invalid_argument("LiftedModule::set_param_range: range must be non-empty and non-full (lo != hi)");
+  }
+  const bool had_prev_range = target_fn->hasParamAttribute(arg_index, llvm::Attribute::Range);
+  llvm::Attribute prev_range;
+  if (had_prev_range) {
+    prev_range = target_fn->getAttributes().getParamAttr(arg_index, llvm::Attribute::Range);
+  }
+  target_fn->removeParamAttr(arg_index, llvm::Attribute::Range);
+  target_fn->addParamAttr(arg_index,
+                          llvm::Attribute::get(*ctx_, llvm::Attribute::Range, llvm::ConstantRange(lo_ap, hi_ap)));
+  std::string err;
+  if (!verify(&err)) {
+    target_fn->removeParamAttr(arg_index, llvm::Attribute::Range);
+    if (had_prev_range) {
+      target_fn->addParamAttr(arg_index, prev_range);
+    }
+    throw std::runtime_error("IR verification failed after set_param_range: " + err);
+  }
+}
+
 std::unique_ptr<LiftedModule> LiftedModule::extract_region(const std::vector<std::string>& block_names,
                                                            const std::string& entry_block,
                                                            bool capture_live_outs) const {
   if (!mod_) {
     throw std::runtime_error("LiftedModule::extract_region: null llvm::Module");
   }
-  const llvm::Function* target_fn = nullptr;
-  if (!func_name_.empty()) {
-    if (const llvm::Function* f = mod_->getFunction(func_name_); f && !f->isDeclaration() && !f->empty()) {
-      target_fn = f;
-    }
-  }
-  if (!target_fn) {
-    for (const llvm::Function& f : *mod_) {
-      if (!f.isDeclaration() && !f.empty() && f.hasFnAttribute(intrinsics::kAttrEntryFunc)) {
-        target_fn = &f;
-        break;
-      }
-    }
-  }
-  if (!target_fn) {
-    for (const llvm::Function& f : *mod_) {
-      if (!f.isDeclaration() && !f.empty()) {
-        target_fn = &f;
-        break;
-      }
-    }
-  }
+  const llvm::Function* target_fn = find_primary_defined_function(*mod_, func_name_);
   if (!target_fn) {
     throw std::invalid_argument("LiftedModule::extract_region: module has no non-empty defined function");
   }

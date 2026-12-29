@@ -2371,6 +2371,16 @@ NB_MODULE(_karyo_native, m) {
       .def("strip_dead_timing", [](karyo::LiftedModule& mod) { return karyo::passes::strip_dead_timing(mod.module()); })
       .def("strip_site_bundles",
            [](karyo::LiftedModule& mod) { return karyo::passes::strip_site_bundles(mod.module()); })
+      .def(
+          "set_param_range",
+          [](karyo::LiftedModule& mod, uint32_t arg_index, uint64_t lo, uint64_t hi) {
+            try {
+              mod.set_param_range(arg_index, lo, hi);
+            } catch (const std::invalid_argument& e) {
+              throw nb::value_error(e.what());
+            }
+          },
+          nb::arg("arg_index"), nb::arg("lo"), nb::arg("hi"))
       .def("stub_open_sites_for_preview", &karyo::LiftedModule::stub_open_sites_for_preview,
            nb::arg("zero_clobber_regs") = false)
       .def(

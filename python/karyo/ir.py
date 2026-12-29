@@ -687,6 +687,21 @@ class LiftedIR:
             self._sync_workspace()
         return count
 
+    def set_param_range(self, arg_index: int, lo: int, hi: int) -> None:
+        """Attach LLVM's native `range(iN lo, hi)` parameter attribute (half-open `[lo, hi)` mod `2^N`)
+        to integer argument `arg_index` of the primary defined function."""
+        if isinstance(arg_index, bool) or isinstance(lo, bool) or isinstance(hi, bool):
+            raise ValueError("set_param_range arguments must be integers, not bool")
+        ai = int(arg_index)
+        lo_i = int(lo)
+        hi_i = int(hi)
+        if ai < 0 or ai >= (1 << 32):
+            raise ValueError("set_param_range arg_index must be in [0, 2^32)")
+        if lo_i < 0 or lo_i >= (1 << 64) or hi_i < 0 or hi_i >= (1 << 64):
+            raise ValueError("set_param_range lo and hi must be in [0, 2^64)")
+        self._handle.set_param_range(ai, lo_i, hi_i)
+        self._sync_workspace()
+
     def stub_open_sites_for_preview(self, *, zero_clobber_regs: bool = False) -> int:
         """Replace open `@karyo.jump_indirect`/`@karyo.intrinsic.unexplored` sites (and optionally zero
         `@karyo.intrinsic.clobber_reg.*`) with preview-only external stubs and taint IR with `!karyo.preview_stubbed`."""

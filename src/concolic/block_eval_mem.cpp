@@ -572,6 +572,10 @@ bool BlockEvaluator::may_alias_local_stack(const EvalVal& addr) const {
       continue;
     }
     if (n.opcode == ValueGraph::kImageLoad) continue;
+    if (n.opcode == ValueGraph::kSelect && n.imm != 0) {
+      const ValueId cond = static_cast<ValueId>(n.imm);
+      if (vis.insert(cond).second) wl.push_back(cond);
+    }
     if (n.a != 0 && vis.insert(n.a).second) wl.push_back(n.a);
     if (n.b != 0 && vis.insert(n.b).second) wl.push_back(n.b);
   }
@@ -932,7 +936,7 @@ BlockEvaluator::EvalVal BlockEvaluator::mem_load(const EvalVal& addr, uint32_t s
         iat_slot = it->second;
       }
     }
-    if (ctx_.env.opts().fresh_stack && sz >= pb && (meta_.stack_addr_escaped || meta_.sym_stack_ptr_spilled)) {
+    if (ctx_.env.opts().fresh_stack && (meta_.stack_addr_escaped || meta_.sym_stack_ptr_spilled)) {
       mark_stack_derived(res);
     }
     return EvalVal{res, false, iat_slot};
@@ -988,9 +992,8 @@ BlockEvaluator::EvalVal BlockEvaluator::mem_load(const EvalVal& addr, uint32_t s
   eff.result = res;
   eff.addr_is_stack_ptr = is_stack_derived(addr);
   effects_.push_back(std::move(eff));
-  if (ctx_.env.opts().fresh_stack && sz >= pb &&
-      (meta_.stack_addr_escaped || meta_.sym_stack_ptr_spilled ||
-       (!meta_.mem_stack_ptr.empty() && may_alias_local_stack(addr)))) {
+  if (ctx_.env.opts().fresh_stack && (meta_.stack_addr_escaped || meta_.sym_stack_ptr_spilled ||
+                                      (!meta_.mem_stack_ptr.empty() && may_alias_local_stack(addr)))) {
     mark_stack_derived(res);
   }
   return EvalVal{res, false, std::nullopt};
@@ -1163,11 +1166,11 @@ void BlockEvaluator::invalidate_symbolic_store_mem(const EvalVal& addr, uint32_t
         }
       }
       if (opts.fresh_stack) {
+        const bool stk_hi_overflow = assume_isolated && (stk_guard_hi > pmask - kMaxStackBoundSpan);
         const VA stk_hi_bound =
-            assume_isolated
-                ? ((stk_guard_hi <= pmask - kMaxStackBoundSpan) ? (stk_guard_hi + kMaxStackBoundSpan) : pmask)
-                : stk_guard_hi;
-        if ((ar_hi <= stk_lo || ar_lo >= stk_hi_bound) && stk_hi_bound > stk_lo && stk_hi_bound - stk_lo >= sz) {
+            assume_isolated ? (stk_hi_overflow ? pmask : (stk_guard_hi + kMaxStackBoundSpan)) : stk_guard_hi;
+        const bool arena_disjoint = (ar_hi <= stk_lo) || (!stk_hi_overflow && ar_lo >= stk_hi_bound);
+        if (arena_disjoint && stk_hi_bound > stk_lo && stk_hi_bound - stk_lo >= sz) {
           std::vector<std::pair<VA, VA>> tmp;
           if (try_bound_stack_store_ranges(ctx_.graph, addr.id, sz, ctx_.stack_base_val, stk_lo,
                                            stk_hi_bound - (sz - 1), pbits, tmp)) {
@@ -1177,6 +1180,58 @@ void BlockEvaluator::invalidate_symbolic_store_mem(const EvalVal& addr, uint32_t
       }
     }
     if (!assume_isolated || ar_lo < 0x10000ULL) return true;
+    // For `assume_isolated` arenas disjoint from the local stack frame and caller-stack slack window,
+    // any store address of the exact linear form `StackBase + offset` (multiplicity +1 on `StackBase`,
+    // 0 on `-StackBase` and `CallerStackBase`, with no stack-derived provenance anywhere in `offset`)
+    // stays within the local stack object and cannot cancel runtime `StackBase` to hit the isolated arena.
+    const bool stk_hi_iso_overflow = (stk_guard_hi > pmask - kMaxStackBoundSpan);
+    const bool arena_disjoint_iso =
+        (ar_hi <= stk_lo) || (!stk_hi_iso_overflow && ar_lo >= stk_guard_hi + kMaxStackBoundSpan);
+    if (opts.fresh_stack && ctx_.stack_base_val != 0 && arena_disjoint_iso) {
+      unsigned pos_sb = 0;
+      unsigned neg_sb = 0;
+      bool linear_ok = true;
+      std::vector<ValueId> residuals;
+      std::vector<std::pair<ValueId, int>> lwl{{addr.id, 1}};
+      size_t steps = 0;
+      while (!lwl.empty() && linear_ok) {
+        const auto [cur, sign] = lwl.back();
+        lwl.pop_back();
+        if (++steps > 64u || cur == 0 || cur >= ctx_.graph.size()) {
+          linear_ok = false;
+          break;
+        }
+        if (cur == ctx_.stack_base_val) {
+          if (sign > 0) ++pos_sb;
+          else ++neg_sb;
+          if (pos_sb > 1 || neg_sb > 0) linear_ok = false;
+          continue;
+        }
+        if (ctx_.caller_stack_base_val != 0 && cur == ctx_.caller_stack_base_val) {
+          linear_ok = false;
+          break;
+        }
+        const ValueGraph::Node& n = ctx_.graph.node(cur);
+        const auto opc = static_cast<ghidra::OpCode>(n.opcode);
+        if (n.kind == ValueGraph::Kind::Op && n.bits == pbits &&
+            (opc == ghidra::CPUI_INT_ADD || opc == ghidra::CPUI_INT_SUB) && n.a != 0 && n.b != 0) {
+          lwl.emplace_back(n.a, sign);
+          lwl.emplace_back(n.b, (opc == ghidra::CPUI_INT_SUB) ? -sign : sign);
+          continue;
+        }
+        residuals.push_back(cur);
+      }
+      if (linear_ok && pos_sb == 1 && neg_sb == 0) {
+        bool residual_clean = true;
+        for (ValueId r : residuals) {
+          if (may_alias_local_stack(EvalVal{r, false})) {
+            residual_clean = false;
+            break;
+          }
+        }
+        if (residual_clean) return false;
+      }
+    }
     // For `assume_isolated` arenas, only skip invalidation when `addr` is a strictly affine
     // `ADD`/`SUB` offset from a single non-arena entry root (`StackBase`/`CallerStackBase`/
     // `EntryArg`/`EntryReg`) with small constant displacements (`|disp| < 0x10000`), failing
@@ -1400,6 +1455,9 @@ void BlockEvaluator::invalidate_opaque_insn_side_effects(const CachedInsn& cinsn
   const uint32_t eff_idx = static_cast<uint32_t>(effects_.size());
   const uint64_t flag_csid = ctx_.next_clobber_site_id++;
   const uint32_t pb = ctx_.env.ptr_bytes();
+  const bool may_leak_stk = ctx_.env.opts().fresh_stack &&
+                            (meta_.stack_addr_escaped || meta_.sym_stack_ptr_spilled || !meta_.mem_stack_ptr.empty() ||
+                             !meta_.reg_stack_taint.empty() || !meta_.reg_stack_ptr.empty());
 
   auto clobber_one_reg = [&](const std::string& raw_reg) {
     const std::string rname = to_upper_ascii(raw_reg);
@@ -1411,6 +1469,11 @@ void BlockEvaluator::invalidate_opaque_insn_side_effects(const CachedInsn& cinsn
         const ValueId u = alloc_unknown(fsz * 8u, UnknownOrigin{UnknownOrigin::Kind::OpaqueInsnClobberReg, ctx_.node_id,
                                                                 eff_idx, 0, foff, fsz, flag_csid});
         state_.write_reg(ctx_.graph, foff, fsz, u);
+        if (may_leak_stk) {
+          mark_stack_derived(u);
+          for (uint32_t i = 0; i < fsz; ++i)
+            meta_.reg_stack_taint.insert(foff + i);
+        }
         out_clobbers.push_back({foff, fsz, flag_csid, u});
       }
       return;
@@ -1428,6 +1491,12 @@ void BlockEvaluator::invalidate_opaque_insn_side_effects(const CachedInsn& cinsn
       for (uint32_t i = 0; i < 8; ++i)
         meta_.reg_stack_taint.erase(off + i);
       state_.write_reg(ctx_.graph, off, 8, ext64);
+      if (may_leak_stk) {
+        mark_stack_derived(lo32);
+        mark_stack_derived(ext64);
+        for (uint32_t i = 0; i < 4; ++i)
+          meta_.reg_stack_taint.insert(off + i);
+      }
       out_clobbers.push_back({off, 4, csid, lo32});
     } else {
       materialize_partial_reg_stack_ptrs(state_, meta_, off, sz);
@@ -1442,6 +1511,11 @@ void BlockEvaluator::invalidate_opaque_insn_side_effects(const CachedInsn& cinsn
         const ValueId u = alloc_unknown(chunk * 8u, UnknownOrigin{UnknownOrigin::Kind::OpaqueInsnClobberReg,
                                                                   ctx_.node_id, eff_idx, 0, off + cur, chunk, csid});
         state_.write_reg(ctx_.graph, off + cur, chunk, u);
+        if (may_leak_stk) {
+          mark_stack_derived(u);
+          for (uint32_t i = 0; i < chunk; ++i)
+            meta_.reg_stack_taint.insert(off + cur + i);
+        }
         out_clobbers.push_back({off + cur, chunk, csid, u});
         cur += chunk;
       }

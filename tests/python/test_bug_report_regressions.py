@@ -6,6 +6,8 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
+import pytest
+
 import karyo
 from karyo import CallBoundarySpec, ConcolicConfig, InputCase
 from test_concolic_soundness_and_effects import _build_pe64_with_load_config_cookie
@@ -314,3 +316,68 @@ def test_custom_key_fn_receives_from_va(tmp_path: Path) -> None:
     assert (0, base, base) in observed
     assert (base + 0x04, base + 0x20, base + 0x20) in observed
     assert (base + 0x10, base + 0x20, base + 0x20) in observed
+
+
+def test_set_param_range_folds_wraparound_compare_and_validates(tmp_path: Path) -> None:
+    """LiftedIR.set_param_range attaches native LLVM Attribute::Range so O3 folds non-wrapping checks."""
+    # Check whether `rdx - 8 <u rdx` (always true when rdx in [0x10000, 0x7FFFFFFF0000)):
+    #   lea rax, [rdx - 8]  (48 8D 42 F8)
+    #   cmp rax, rdx        (48 39 D0)
+    #   jb ok               (72 06)
+    #   mov eax, 0xdead     (B8 AD DE 00 00)
+    #   ret                 (C3)
+    # ok:
+    #   mov eax, 0x1234     (B8 34 12 00 00)
+    #   ret                 (C3)
+    code = bytes([
+        0x48, 0x8D, 0x42, 0xF8,
+        0x48, 0x39, 0xD0,
+        0x72, 0x06,
+        0xB8, 0xAD, 0xDE, 0x00, 0x00,
+        0xC3,
+        0xB8, 0x34, 0x12, 0x00, 0x00,
+        0xC3,
+    ])
+    pe_path = tmp_path / "param_range.exe"
+    pe_path.write_bytes(build_pe64(code))
+    proj = karyo.create(pe_path, tmp_path / "ws_pr")
+
+    ir_no_range = proj.func(proj.entry_point).lift()
+    ir_no_range.run_passes([karyo.passes.O3])
+    assert "57005" in ir_no_range.text  # 0xdead branch stays live without range info
+
+    ir_ranged = proj.func(proj.entry_point).lift()
+    ir_ranged.set_param_range(1, 0x10000, 0x7FFFFFFF0000)
+    assert "range(i64 65536, 140737488289792)" in ir_ranged.text
+    ir_ranged.run_passes([karyo.passes.O3])
+    assert "ret i64 4660" in ir_ranged.text
+    assert "57005" not in ir_ranged.text
+    assert ir_ranged.metrics.block_count == 1
+
+    # Validation checks: invalid lo == hi, out-of-range arg_index, negative/overflow/bool args.
+    with pytest.raises(ValueError):
+        ir_ranged.set_param_range(1, 0x1000, 0x1000)
+    with pytest.raises(ValueError):
+        ir_ranged.set_param_range(99, 0, 10)
+    with pytest.raises(ValueError):
+        ir_ranged.set_param_range(-1, 0, 10)
+    with pytest.raises(ValueError):
+        ir_ranged.set_param_range(1, -5, 10)
+    with pytest.raises(ValueError):
+        ir_ranged.set_param_range(1, 0, 1 << 64)
+    with pytest.raises(ValueError):
+        ir_ranged.set_param_range(True, 0, 10)  # type: ignore[arg-type]
+
+    # Overwriting an existing range, wrapping range (lo > hi), and i64 boundary [0, UINT64_MAX).
+    ir_ranged.set_param_range(1, 0x20000, 0)  # wrapping [0x20000, 0) mod 2^64
+    assert "range(i64 131072, 0)" in ir_ranged.text
+    ir_ranged.set_param_range(1, 0, (1 << 64) - 1)
+    assert "range(i64 0, -1)" in ir_ranged.text
+
+    ir32 = karyo.LiftedIR.from_ir("define i32 @f32(i32 %x, ptr %p) {\nentry:\n  ret i32 %x\n}\n", arch="x86")
+    ir32.set_param_range(0, 16, 4096)
+    assert "range(i32 16, 4096)" in ir32.text
+    with pytest.raises(ValueError):
+        ir32.set_param_range(0, 16, 1 << 32)
+    with pytest.raises(ValueError):
+        ir32.set_param_range(1, 0, 10)  # ptr arg rejected

@@ -672,6 +672,14 @@ void EvalWalk::marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPla
                                  EvalState& st, WalkPathMeta& meta, WalkCall& wcall,
                                  std::vector<CallPtrArg>& out_ptr_args, bool& out_has_sym_stack_arg) {
   out_has_sym_stack_arg = false;
+  unsigned narrow_stk_args = 0;
+  auto note_sym_stk_arg = [&](ValueId av) {
+    wcall.escaped_stack_arg = true;
+    meta.stack_addr_escaped = true;
+    if (!(is_narrow_loaded_scalar(*this, av) && ++narrow_stk_args <= 1)) {
+      out_has_sym_stack_arg = true;
+    }
+  };
   const auto& opts = env_.opts();
   const auto& layout = env_.layout();
   const uint32_t pb = env_.ptr_bytes();
@@ -704,14 +712,10 @@ void EvalWalk::marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPla
             }
           } else if (opts.fresh_stack &&
                      (meta.reg_stack_taint.contains(slot->first) || is_stack_derived_val(av, false))) {
-            wcall.escaped_stack_arg = true;
-            meta.stack_addr_escaped = true;
-            out_has_sym_stack_arg = true;
+            note_sym_stk_arg(av);
           }
         } else if (opts.fresh_stack && is_stack_derived_val(av, false)) {
-          wcall.escaped_stack_arg = true;
-          meta.stack_addr_escaped = true;
-          out_has_sym_stack_arg = true;
+          note_sym_stk_arg(av);
         }
       } else {
         av = (bits <= 64u) ? graph_.constant(0, bits) : graph_.wide_constant({0, 0}, bits);
@@ -742,11 +746,7 @@ void EvalWalk::marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPla
       if (av == 0) {
         if (auto sv = st.read_mem(graph_, slot_va, sz)) {
           av = *sv;
-          if (opts.fresh_stack && is_stack_derived_val(av, false)) {
-            wcall.escaped_stack_arg = true;
-            meta.stack_addr_escaped = true;
-            out_has_sym_stack_arg = true;
-          }
+          if (opts.fresh_stack && is_stack_derived_val(av, false)) note_sym_stk_arg(av);
         } else {
           const uint32_t eff_idx = static_cast<uint32_t>(nodes_[node_id].effects.size());
           av = alloc_unknown(bits, UnknownOrigin{UnknownOrigin::Kind::EffectResult, node_id, eff_idx, 0, 0, sz, 0});
@@ -811,11 +811,12 @@ void EvalWalk::maybe_mark_dead_call_ret_push(uint32_t node_id, size_t pre_call_e
   for (const auto& pa : ptr_args) {
     if (env_.find_arena_index(pa.va, 1) == sidx && pa.va < sp_end) return;
   }
+  unsigned narrow_stk_args = 0;
   for (ValueId av : wcall.arguments) {
     if (auto cv = graph_.constant_of(av)) {
       if (env_.find_arena_index(*cv, 1) == sidx && *cv < sp_end) return;
     } else if (is_stack_derived_val(av, false)) {
-      return;
+      if (!(is_narrow_loaded_scalar(*this, av) && ++narrow_stk_args <= 1)) return;
     }
   }
   if (eff_ptr != nullptr) {
@@ -947,7 +948,13 @@ void EvalWalk::clobber_call_regs_and_record_return(uint32_t node_id, const EvalW
     for (uint32_t i = 0; i < sz; ++i)
       meta.reg_stack_taint.erase(off + i);
   };
-  auto clobber_reg_range = [&](uint32_t off, uint32_t sz, bool may_carry_stk) {
+  auto mark_escaped_stk = [&](ValueId v, uint32_t off, uint32_t sz) {
+    if (!opts.fresh_stack || !meta.stack_addr_escaped) return;
+    stack_derived_values_.insert(v);
+    for (uint32_t i = 0; i < sz; ++i)
+      meta.reg_stack_taint.insert(off + i);
+  };
+  auto clobber_reg_range = [&](uint32_t off, uint32_t sz) {
     if (sz == 0) return;
     clear_reg_meta(off, sz);
     if (zero_volatiles) {
@@ -962,16 +969,12 @@ void EvalWalk::clobber_call_regs_and_record_return(uint32_t node_id, const EvalW
       const ValueId u = alloc_unknown(
           chunk * 8u, UnknownOrigin{UnknownOrigin::Kind::CallClobberReg, node_id, 0, 0, off + cur, chunk, clob_sid});
       st.write_reg(graph_, off + cur, chunk, u);
-      if (opts.fresh_stack && may_carry_stk && meta.stack_addr_escaped) {
-        stack_derived_values_.insert(u);
-        for (uint32_t i = 0; i < chunk; ++i)
-          meta.reg_stack_taint.insert(off + cur + i);
-      }
+      mark_escaped_stk(u, off + cur, chunk);
       wcall.clobbered_regs.push_back(WalkCall::ClobberedReg{off + cur, chunk, clob_sid, u});
     }
   };
-  auto clobber_reg_name = [&](const char* rname, bool may_carry_stk) {
-    if (auto slot = layout.find_reg(rname)) clobber_reg_range(slot->first, slot->second, may_carry_stk);
+  auto clobber_reg_name = [&](const char* rname) {
+    if (auto slot = layout.find_reg(rname)) clobber_reg_range(slot->first, slot->second);
   };
 
   std::unordered_set<std::string> keep;
@@ -980,43 +983,42 @@ void EvalWalk::clobber_call_regs_and_record_return(uint32_t node_id, const EvalW
       keep.insert(to_upper_ascii(pr));
     keep.insert(layout.sp_name());
     for (const char* r : state_gpr_order(env_.arch())) {
-      if (!keep.contains(r)) clobber_reg_name(r, true);
+      if (!keep.contains(r)) clobber_reg_name(r);
     }
   } else {
     for (const char* vr : volatile_gprs(env_.arch()))
-      clobber_reg_name(vr, true);
+      clobber_reg_name(vr);
   }
   const bool keep_all_flags = std::any_of(kX86FlagsGroupNames.begin(), kX86FlagsGroupNames.end(),
                                           [&](const char* nm) { return keep.contains(nm); });
   for (const char* fl : kX86CoreStatusFlags) {
-    if (!keep_all_flags && !keep.contains(fl)) clobber_reg_name(fl, false);
+    if (!keep_all_flags && !keep.contains(fl)) clobber_reg_name(fl);
   }
 
+  auto find_vec_reg = [&](uint32_t idx) -> std::optional<std::pair<uint32_t, uint32_t>> {
+    const std::string num = std::to_string(idx);
+    if (auto s = layout.find_reg("ZMM" + num)) return s;
+    if (auto s = layout.find_reg("YMM" + num)) return s;
+    return layout.find_reg("XMM" + num);
+  };
   const uint32_t vol_vecs = X86SimdLayout::volatile_vec_count(env_.arch());
   const uint32_t max_vecs = X86SimdLayout::max_vec_regs(env_.arch());
   bool xmm0_kept = false;
   for (uint32_t i = 0; i < max_vecs; ++i) {
-    const std::string num = std::to_string(i);
-    const std::string zmm = "ZMM" + num;
-    const std::string ymm = "YMM" + num;
-    const std::string xmm = "XMM" + num;
-    std::optional<std::pair<uint32_t, uint32_t>> vreg;
-    if (auto s = layout.find_reg(zmm)) vreg = s;
-    else if (auto s = layout.find_reg(ymm)) vreg = s;
-    else if (auto s = layout.find_reg(xmm)) vreg = s;
+    auto vreg = find_vec_reg(i);
     if (!vreg) continue;
-    const bool keep_full = keep.contains(zmm) || keep.contains(ymm);
-    const bool keep_low = keep_full || keep.contains(xmm);
+    const std::string num = std::to_string(i);
+    const bool keep_full = keep.contains(std::string("ZMM") + num) || keep.contains(std::string("YMM") + num);
+    const bool keep_low = keep_full || keep.contains(std::string("XMM") + num);
     if (i == 0) xmm0_kept = keep_low;
     if (i < vol_vecs || i >= 16) {
-      if (!keep_low) clobber_reg_range(vreg->first, vreg->second, false);
+      if (!keep_low) clobber_reg_range(vreg->first, vreg->second);
     } else if (!keep_full && vreg->second > X86SimdLayout::kXmmWidthBytes) {
-      clobber_reg_range(vreg->first + X86SimdLayout::kXmmWidthBytes, vreg->second - X86SimdLayout::kXmmWidthBytes,
-                        false);
+      clobber_reg_range(vreg->first + X86SimdLayout::kXmmWidthBytes, vreg->second - X86SimdLayout::kXmmWidthBytes);
     }
   }
   for (const char* sr : kX87StackRegs) {
-    if (!keep.contains(sr)) clobber_reg_name(sr, false);
+    if (!keep.contains(sr)) clobber_reg_name(sr);
   }
 
   // Record return register(s) according to `plan.ret_kind`.
@@ -1025,18 +1027,15 @@ void EvalWalk::clobber_call_regs_and_record_return(uint32_t node_id, const EvalW
   if (is_xmm_abi_kind(plan.ret_kind)) {
     const uint32_t rbytes = abi_val_kind_bytes(env_.arch(), plan.ret_kind);
     const unsigned rbits = rbytes * 8u;
-    std::optional<std::pair<uint32_t, uint32_t>> vreg0;
-    if (auto s = layout.find_reg("ZMM0")) vreg0 = s;
-    else if (auto s = layout.find_reg("YMM0")) vreg0 = s;
-    else if (auto s = layout.find_reg("XMM0")) vreg0 = s;
-    if (vreg0) {
+    if (auto vreg0 = find_vec_reg(0)) {
       const ValueId ret_lo =
           alloc_unknown(rbits, UnknownOrigin{UnknownOrigin::Kind::CallResult, node_id, 0, 0, vreg0->first, rbytes, 0});
       wcall.result_lo = ret_lo;
       clear_reg_meta(vreg0->first, vreg0->second);
       st.write_reg(graph_, vreg0->first, rbytes, ret_lo);
+      mark_escaped_stk(ret_lo, vreg0->first, rbytes);
       if (vreg0->second > rbytes && xmm0_kept) {
-        clobber_reg_range(vreg0->first + rbytes, vreg0->second - rbytes, false);
+        clobber_reg_range(vreg0->first + rbytes, vreg0->second - rbytes);
       }
     }
     return;
@@ -1052,11 +1051,7 @@ void EvalWalk::clobber_call_regs_and_record_return(uint32_t node_id, const EvalW
     wcall.result_lo = ret_lo;
     clear_reg_meta(layout.ret_off(), pb);
     st.write_reg(graph_, layout.ret_off(), pb, ret_lo);
-    if (opts.fresh_stack && meta.stack_addr_escaped) {
-      stack_derived_values_.insert(ret_lo);
-      for (uint32_t i = 0; i < pb; ++i)
-        meta.reg_stack_taint.insert(layout.ret_off() + i);
-    }
+    mark_escaped_stk(ret_lo, layout.ret_off(), pb);
   }
 
   if (env_.arch() == Arch::X86 && plan.ret_kind == AbiValKind::Gpr64) {
@@ -1066,11 +1061,7 @@ void EvalWalk::clobber_call_regs_and_record_return(uint32_t node_id, const EvalW
       wcall.result_hi = ret_hi;
       clear_reg_meta(edx->first, pb);
       st.write_reg(graph_, edx->first, pb, ret_hi);
-      if (opts.fresh_stack && meta.stack_addr_escaped) {
-        stack_derived_values_.insert(ret_hi);
-        for (uint32_t i = 0; i < pb; ++i)
-          meta.reg_stack_taint.insert(edx->first + i);
-      }
+      mark_escaped_stk(ret_hi, edx->first, pb);
     }
   }
 }
