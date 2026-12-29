@@ -15,6 +15,14 @@ JOIN = bytes.fromhex('600000b4 88000010 02000014 48000010 00011fd6 e00301aa c003
 CALL = bytes.fromhex('fd7bbfa9 a8000010 01000014 00013fd6 fd7bc1a8 c0035fd6 0000018b c0035fd6')
 CHAIN = bytes.fromhex('68000010 69000010 00011fd6 20011fd6 0000018b c0035fd6')
 THUMB = bytes.fromhex('0ff20402 ffe7 9746 0844 7047')
+MULTI = bytes.fromhex('600000b4 88000010 02000014 88000010 00011fd6 '
+                      'e00301aa c0035fd6 c0035fd6')
+
+
+def test_two_target_join_uses_the_actual_target_value():
+    report = read_elf(image(183, 64, MULTI), va=0x1100, lift=True)
+    for a, b in [(0, 4), (3, 4), (7, 0), ((1 << 64) - 1, 31)]:
+        assert fold(report['llvm_ir'], a, b) == (b if a else 0)
 
 
 def test_indirect_target_requires_definition_on_every_incoming_path():
@@ -46,8 +54,8 @@ def test_static_cross_block_singleton_targets(machine, bits, mode, code, options
 
 
 @pytest.mark.parametrize('code,options', [
-    # Two reachable paths define different targets. Do not select one of them.
-    (bytes.fromhex('600000b4 88000010 02000014 88000010 00011fd6 '
+    # One alternative lies outside the listing. Never discard it and use the local one.
+    (bytes.fromhex('600000b4 88000010 02000014 08010010 00011fd6 '
                    'e00301aa c0035fd6 c0035fd6'), {}),
     # The only address definition is bypassed by the entry branch.
     (bytes.fromhex('02000014 48000010 00011fd6 e00301aa c0035fd6'), {}),

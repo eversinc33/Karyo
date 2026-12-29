@@ -8,6 +8,9 @@ import pypcode
 from .arm_constants import CONTROL, direct_destination, resolve_indirect
 
 
+MAX_BLOCKS = 1024
+
+
 @dataclass(frozen=True)
 class Target:
     language: str
@@ -71,12 +74,15 @@ class Graph:
         except CycleError as exc:
             if not allow_cycles:
                 raise ValueError('loops are not supported in the ARM integer projection') from exc
+            if any(len(edges) > 1 and self.ops[self.ends[start] - 1].opcode.name == 'BRANCHIND'
+                   for start, edges in self.edges.items()):
+                raise ValueError('multi-target ARM indirect jumps require an acyclic graph') from exc
             self.order = None
 
-    def _destination(self, index):
+    def _destinations(self, index):
         if self.ops[index].opcode.name in ('BRANCHIND', 'CALLIND'):
-            return self.indirect.get(index)
-        return direct_destination(self.ops, self.marks, index)
+            return self.indirect.get(index, ())
+        return (direct_destination(self.ops, self.marks, index),)
 
     def _build(self, inline_depth):
         leaders = {0}
@@ -85,9 +91,9 @@ class Graph:
             if name in CONTROL:
                 leaders.add(i + 1)
             if name in ('BRANCH', 'CBRANCH', 'BRANCHIND') or (inline_depth and name in ('CALL', 'CALLIND')):
-                dest = self._destination(i)
-                if dest is not None and 0 <= dest < len(self.ops):
-                    leaders.add(dest)
+                for dest in self._destinations(i):
+                    if dest is not None and 0 <= dest < len(self.ops):
+                        leaders.add(dest)
         cuts = sorted(leaders | {len(self.ops)})
         ends = dict(zip(cuts, cuts[1:]))
         # Clone a callee's reachable blocks per call site. A physical RET must not
@@ -98,7 +104,7 @@ class Graph:
         def node(offset, stack):
             key = offset, stack
             if key not in contexts:
-                if len(contexts) >= 1024:
+                if len(contexts) >= MAX_BLOCKS:
                     raise ValueError('ARM block budget exceeded')
                 # Keep the original P-Code indices for the root function.
                 index = len(self.ops) + len(contexts) if stack else offset
@@ -135,7 +141,7 @@ class Graph:
                         or continuation.opcode.name != 'IMARK'
                         or self.marks.get(continuation.inputs[0].offset) != end):
                     raise ValueError(f'{va:#x}: expected a direct call with a local continuation')
-                targets = (self._destination(end - 1),)
+                targets = self._destinations(end - 1)
                 stack += (start,)
             elif name == 'CALLIND' and inline_depth:
                 if len(stack) >= inline_depth:
@@ -144,20 +150,18 @@ class Graph:
                 if (continuation is None or continuation.opcode.name != 'IMARK'
                         or self.marks.get(continuation.inputs[0].offset) != end):
                     raise ValueError(f'{va:#x}: expected a direct call with a local continuation')
-                dest = self._destination(end - 1)
-                if dest is None:
-                    raise ValueError(f'{va:#x}: CALLIND requires a constant local target')
-                targets = (dest,)
+                targets = self._destinations(end - 1)
+                if len(targets) != 1:
+                    raise ValueError(f'{va:#x}: CALLIND requires a singleton local target')
                 stack += (start,)
             elif name == 'BRANCHIND':
-                dest = self._destination(end - 1)
-                if dest is None:
-                    raise ValueError(f'{va:#x}: BRANCHIND requires a constant local target')
-                targets = (dest,)
+                targets = self._destinations(end - 1)
+                if not targets:
+                    raise ValueError(f'{va:#x}: BRANCHIND requires a proven finite local target set')
             elif name == 'BRANCH':
-                targets = (self._destination(end - 1),)
+                targets = self._destinations(end - 1)
             elif name == 'CBRANCH':
-                targets = (self._destination(end - 1), end)
+                targets = (*self._destinations(end - 1), end)
             elif name in CONTROL:
                 raise ValueError(f'{va:#x}: unsupported {name}')
             else:

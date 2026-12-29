@@ -44,7 +44,7 @@ U = var('unique', 0)
 
 
 @pytest.mark.parametrize('alternative', [None, 160, 170])
-def test_join_requires_same_constant_on_every_path(alternative):
+def test_join_requires_a_finite_definition_on_every_path(alternative):
     right = [] if alternative is None else [op('COPY', var('const', alternative), output=R)]
     ops, marks = program([
         (100, [op('CBRANCH', var('ram', 130), UNKNOWN)]),
@@ -56,7 +56,7 @@ def test_join_requires_same_constant_on_every_path(alternative):
         (170, [op('RETURN', UNKNOWN)]),
     ])
     index = marks[140] + 1
-    expected = {index: marks[160]} if alternative == 160 else {}
+    expected = {} if alternative is None else {index: tuple(sorted({marks[160], marks[alternative]}))}
     assert resolve_indirect(ops, marks) == expected
 
 
@@ -76,7 +76,7 @@ def test_invariant_constant_survives_a_backedge():
         (140, [op('CBRANCH', var('ram', 120), UNKNOWN)]),
         (160, [op('RETURN', UNKNOWN)]),
     ])
-    assert resolve_indirect(ops, marks) == {marks[120] + 1: marks[140]}
+    assert resolve_indirect(ops, marks) == {marks[120] + 1: (marks[140],)}
 
 
 def test_unreachable_listing_definitions_do_not_supply_a_target():
@@ -108,7 +108,7 @@ def test_read_a_narrow_view_from_a_complete_constant():
                op('INT_ZEXT', var('register', 4, 4), output=S), op('BRANCHIND', S)]),
         (160, [op('RETURN', UNKNOWN)]),
     ])
-    assert resolve_indirect(ops, marks) == {marks[100] + 3: marks[160]}
+    assert resolve_indirect(ops, marks) == {marks[100] + 3: (marks[160],)}
 
 
 @pytest.mark.parametrize('mutation', [
@@ -143,7 +143,7 @@ def test_calls_invalidate_callee_and_continuation(indirect):
         (160, [op('RETURN', UNKNOWN)]),
         (180, [op('BRANCHIND', R)]),
     ])
-    expected = {marks[100] + 3: marks[180]} if indirect else {}
+    expected = {marks[100] + 3: (marks[180],)} if indirect else {}
     assert resolve_indirect(ops, marks) == expected
 
 
@@ -154,7 +154,7 @@ def test_zero_register_reads_zero_and_ignores_writes():
         (0, [op('RETURN', UNKNOWN)]),
         (160, [op('RETURN', UNKNOWN)]),
     ])
-    assert resolve_indirect(ops, marks) == {marks[100] + 2: marks[0]}
+    assert resolve_indirect(ops, marks) == {marks[100] + 2: (marks[0],)}
 
 
 @pytest.mark.parametrize('name,values,sizes,result', [
@@ -185,7 +185,7 @@ def test_existing_address_constant_subset(name, values, sizes, result):
         (100, [op(name, *inputs, output=out), op('BRANCHIND', out)]),
         (result, [op('RETURN', UNKNOWN)]),
     ])
-    assert resolve_indirect(ops, marks) == {marks[100] + 2: marks[result]}
+    assert resolve_indirect(ops, marks) == {marks[100] + 2: (marks[result],)}
 
 
 def test_direct_relative_destination_and_missing_target():

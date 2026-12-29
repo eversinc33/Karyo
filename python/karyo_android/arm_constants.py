@@ -1,11 +1,13 @@
 """Bounded constant facts for static ARM indirect control-flow targets."""
 
 from collections import deque
+from itertools import product
 
 
 CONTROL = frozenset({'RETURN', 'BRANCH', 'CBRANCH', 'BRANCHIND', 'CALL', 'CALLIND'})
 _MAX_BLOCKS = 8192
 _MAX_WORK = 500_000
+_MAX_VALUES = 8
 
 
 def direct_destination(ops, marks, index):
@@ -24,24 +26,25 @@ def _zero(var):
 
 def _read(env, var):
     if var.space.name == 'const':
-        return int(var.offset) & ((1 << (8 * var.size)) - 1)
+        return frozenset({int(var.offset) & ((1 << (8 * var.size)) - 1)})
     if _zero(var):
-        return 0
-    for (space, offset, size), number in env.items():
+        return frozenset({0})
+    for (space, offset, size), values in env.items():
         if space == var.space.name and offset <= var.offset and var.offset + var.size <= offset + size:
-            return (number >> (8 * (var.offset - offset))) & ((1 << (8 * var.size)) - 1)
+            return frozenset((number >> (8 * (var.offset - offset))) & ((1 << (8 * var.size)) - 1)
+                             for number in values)
     return None
 
 
-def _assign(env, var, number):
+def _assign(env, var, values):
     if var is None or var.space.name not in ('register', 'unique') or _zero(var):
         return
     for key in list(env):
         space, offset, size = key
         if space == var.space.name and offset < var.offset + var.size and var.offset < offset + size:
             del env[key]
-    if number is not None:
-        env[var.space.name, var.offset, var.size] = number & ((1 << (var.size * 8)) - 1)
+    if values is not None:
+        env[var.space.name, var.offset, var.size] = values
 
 
 def _fold(op, args):
@@ -81,8 +84,37 @@ def _fold(op, args):
     return None
 
 
+def _evaluate(op, args):
+    if op.output is None or not args or len(args) > 2 or any(arg is None for arg in args):
+        return None, 0
+    values, work = set(), 0
+    mask = (1 << (op.output.size * 8)) - 1
+    for combination in product(*args):
+        work += 1
+        number = _fold(op, combination)
+        if number is None:
+            return None, work
+        values.add(number & mask)
+        if len(values) > _MAX_VALUES:
+            return None, work
+    return frozenset(values), work
+
+
+def _weight(env):
+    return sum(1 + len(values) for values in env.values())
+
+
+def _merge(current, outgoing):
+    merged = {}
+    for key in current.keys() & outgoing.keys():
+        values = current[key] | outgoing[key]
+        if len(values) <= _MAX_VALUES:
+            merged[key] = values
+    return merged
+
+
 def resolve_indirect(ops, marks):
-    """Meet constant facts over reachable edges, retaining all discovered edges."""
+    """Union bounded alternatives on every incoming path, retaining discovered edges."""
     if not any(op.opcode.name in ('BRANCHIND', 'CALLIND') for op in ops):
         return {}
     leaders = {0, len(ops)} | set(marks.values())
@@ -111,7 +143,7 @@ def resolve_indirect(ops, marks):
         env = incoming[start].copy()
         end = ends[start]
         for index in range(start, end):
-            remaining -= 1 + len(env)
+            remaining -= 1 + _weight(env)
             if remaining < 0:
                 raise ValueError('ARM indirect target analysis budget exceeded')
             op = ops[index]
@@ -121,21 +153,25 @@ def resolve_indirect(ops, marks):
             elif name == 'CALLOTHER':
                 env.clear()
             elif name not in CONTROL:
-                _assign(env, op.output, _fold(op, [_read(env, var) for var in op.inputs]))
+                values, work = _evaluate(op, [_read(env, var) for var in op.inputs])
+                remaining -= work
+                if remaining < 0:
+                    raise ValueError('ARM indirect target analysis budget exceeded')
+                _assign(env, op.output, values)
 
         index = end - 1
         op = ops[index]
         name = op.opcode.name
         if name in ('BRANCHIND', 'CALLIND'):
             # Once discovered, an edge can only add incoming states. Removing a
-            # stale edge could incorrectly restore a constant at a later join.
+            # stale edge could incorrectly restore finite facts at a later join.
             edges = discovered.setdefault(start, set())
-            target = _read(env, op.inputs[0])
-            dest = marks.get(target)
+            values = _read(env, op.inputs[0])
+            destinations = {marks.get(value) for value in values} if values is not None else set()
             targets.pop(index, None)
-            if dest is not None:
-                edges.add(dest)
-                targets[index] = dest
+            edges.update(dest for dest in destinations if dest is not None)
+            if destinations and None not in destinations:
+                targets[index] = tuple(sorted(destinations))
             successors = set(edges)
             if name == 'CALLIND':
                 successors.add(end)
@@ -153,11 +189,10 @@ def resolve_indirect(ops, marks):
         outgoing = {} if name in ('CALL', 'CALLIND') else env
         for dest in sorted(s for s in successors if s in ends):
             current = incoming.get(dest)
-            remaining -= len(outgoing) + (len(current) if current is not None else 0)
+            remaining -= _weight(outgoing) + (_weight(current) if current is not None else 0)
             if remaining < 0:
                 raise ValueError('ARM indirect target analysis budget exceeded')
-            merged = outgoing.copy() if current is None else {
-                key: number for key, number in current.items() if outgoing.get(key) == number}
+            merged = outgoing.copy() if current is None else _merge(current, outgoing)
             if current is None or merged != current:
                 incoming[dest] = merged
                 if dest not in queued:

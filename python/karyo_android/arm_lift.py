@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from llvmlite import binding as llvm, ir
 
-from .arm_cfg import Graph
+from .arm_cfg import MAX_BLOCKS, Graph
 from .arm_ops import DIV_OPS, SUPPORTED, lower
 
 
@@ -255,9 +255,30 @@ class _Block:
                 raise ValueError(f'{graph.address[last]:#x}: changed local return address')
             if self.state.get('sp') != link.stack:
                 raise ValueError(f'{graph.address[last]:#x}: unbalanced stack at local return')
-        term = self._terminate(graph.ops[last], successors)
         va = ir.Constant(ir.IntType(64), graph.address[last])
-        term.set_metadata('karyo.va', self.builder.module.add_metadata([va]))
+        metadata = self.builder.module.add_metadata([va])
+        if len(successors) > 1 and graph.ops[last].opcode.name == 'BRANCHIND':
+            return self._dispatch(graph, last, successors, metadata)
+        term = self._terminate(graph.ops[last], successors)
+        term.set_metadata('karyo.va', metadata)
+        return (self.builder.block,) * len(successors)
+
+    def _dispatch(self, graph, last, successors, metadata):
+        builder = self.builder
+        if len(builder.function.blocks) + len(successors) - 2 > MAX_BLOCKS:
+            raise ValueError('ARM indirect dispatch block budget exceeded')
+        target = _integer(self.read(graph.ops[last].inputs[0]), 'indirect target')
+        predecessors = []
+        for index, (dest, successor) in enumerate(zip(graph.indirect[last][:-1], successors[:-1])):
+            final = index == len(successors) - 2
+            otherwise = successors[-1] if final else builder.append_basic_block(f'indirect_{last}_{index}')
+            address = ir.Constant(target.type, graph.address[dest])
+            condition = builder.icmp_unsigned('==', target, address)
+            predecessors.append(builder.block)
+            builder.cbranch(condition, successor, otherwise).set_metadata('karyo.va', metadata)
+            if not final:
+                builder.position_at_end(otherwise)
+        return (*predecessors, builder.block)
 
     def _terminate(self, op, successors):
         if not successors:
@@ -269,6 +290,8 @@ class _Block:
             return self.builder.ret(result)
         if len(successors) == 1:
             return self.builder.branch(successors[0])
+        if op.opcode.name != 'CBRANCH':
+            raise ValueError(f'unsupported multi-edge {op.opcode.name}')
         return self.builder.cbranch(self.condition(op), *successors)
 
 
@@ -353,7 +376,7 @@ def _unroll(graph, fn, initial, limit, overlay, path_split=False):
         if visits[start] > limit:
             raise ValueError(f'{graph.address[graph.starts[start]]:#x}: ARM unroll visit limit exceeded')
         remaining_ops -= graph.ends[start] - graph.starts[start]
-        if remaining_ops < 0 or len(fn.blocks) > 1024:
+        if remaining_ops < 0 or len(fn.blocks) > MAX_BLOCKS:
             raise ValueError('ARM unroll global budget exceeded')
         block.translate(graph, start)
         edges = graph.edges[start]
@@ -365,7 +388,7 @@ def _unroll(graph, fn, initial, limit, overlay, path_split=False):
             edge, remaining_probe_work = _constant_edge(
                 block, op, remaining_probe_work, allow_symbolic=path_split)
             if edge is None:
-                if len(fn.blocks) + 2 > 1024:
+                if len(fn.blocks) + 2 > MAX_BLOCKS:
                     raise ValueError('ARM unroll global budget exceeded')
                 left, right = new_block(edges[0]), new_block(edges[1])
                 block.finish(graph, start, [left[1], right[1]])
@@ -375,7 +398,7 @@ def _unroll(graph, fn, initial, limit, overlay, path_split=False):
             dest = edges[edge]
         else:
             dest, = edges
-        if len(fn.blocks) + 1 > 1024:
+        if len(fn.blocks) + 1 > MAX_BLOCKS:
             raise ValueError('ARM unroll global budget exceeded')
         dest, successor, successor_placeholder = new_block(dest)
         block.finish(graph, start, [successor])
@@ -418,11 +441,13 @@ def lift_arm(data: bytes, abi: str, instructions: list[dict], *, unroll=0, inlin
 
 def _acyclic(graph, fn, initial, overlay):
     blocks = {i: fn.append_basic_block(f'va_{graph.address[graph.starts[i]]:x}_{i}') for i in graph.order}
-    ends = {}
+    ends, tails = {}, {}
     for start in graph.order:
         builder = ir.IRBuilder(blocks[start])
-        incoming = [(blocks[p], ends[p]) for p in graph.predecessors[start]]
+        incoming = [(tails[p, start], ends[p]) for p in graph.predecessors[start]]
         block = _Block(builder, _join(builder, incoming) if incoming else initial, graph.target, overlay)
         block.translate(graph, start)
-        block.finish(graph, start, [blocks[i] for i in graph.edges[start]])
+        predecessors = block.finish(graph, start, [blocks[i] for i in graph.edges[start]])
+        for dest, tail in zip(graph.edges[start], predecessors):
+            tails[start, dest] = tail
         ends[start] = block.state

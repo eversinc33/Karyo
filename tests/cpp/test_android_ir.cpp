@@ -113,6 +113,62 @@ right:
   EXPECT_LT(report.after.insn_count, report.before.insn_count);
 }
 
+TEST(AndroidProjectionTest, KeepsMultiTargetCleanupInScalarBranchSubset) {
+  const auto input = module_ir(kA64, R"(
+define i64 @dispatch(i64 %a, i64 %b) {
+entry:
+  %zero = icmp eq i64 %a, 0
+  br i1 %zero, label %left, label %classify
+left:
+  br label %join
+classify:
+  %one = icmp eq i64 %a, 1
+  br i1 %one, label %middle, label %right
+middle:
+  br label %join
+right:
+  br label %join
+join:
+  %is_one = phi i1 [false, %left], [true, %middle], [false, %right]
+  %value = phi i64 [2, %left], [10, %middle], [20, %right]
+  br i1 %zero, label %adjust, label %nonzero
+adjust:
+  %adjusted = add i64 %value, %b
+  br label %sum
+nonzero:
+  br i1 %is_one, label %sum, label %difference
+sum:
+  %base = phi i64 [%value, %nonzero], [%adjusted, %adjust]
+  %s = add i64 %base, %b
+  ret i64 %s
+difference:
+  %d = sub i64 %value, %b
+  ret i64 %d
+})");
+  const auto report = analyze_projection(input);
+  EXPECT_EQ(report.before.block_count, 10u);
+  EXPECT_EQ(report.llvm_ir.find("switch "), std::string::npos);
+  EXPECT_NO_THROW(analyze_projection(report.llvm_ir));
+  const auto obj = emit_object(input);
+  ASSERT_GE(obj.size(), 20u);
+  EXPECT_EQ(obj[0], 0x7fu);
+  EXPECT_EQ(obj[18], 0xb7u);
+}
+
+TEST(AndroidProjectionTest, RejectsCallerSuppliedSwitches) {
+  const auto input = module_ir(kA64, R"(
+define i64 @dispatch(i64 %a, i64 %b) {
+entry:
+  switch i64 %a, label %other [i64 0, label %zero]
+zero:
+  ret i64 %b
+other:
+  ret i64 %a
+})");
+  EXPECT_THROW(analyze_projection(input), std::invalid_argument);
+  EXPECT_THROW(emit_object(input), std::invalid_argument);
+}
+
 TEST(AndroidProjectionTest, RejectsWrongTripleOrSignature) {
   EXPECT_THROW(analyze_projection(module_ir("x86_64-linux-android", kAdd64)), std::invalid_argument);
   EXPECT_THROW(analyze_projection(module_ir(kArm, kAdd64)), std::invalid_argument);

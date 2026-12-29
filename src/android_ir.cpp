@@ -22,6 +22,7 @@
 #include <llvm/Transforms/Scalar/SCCP.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #include <llvm/Transforms/Utils/Cloning.h>
+#include <llvm/Transforms/Utils/LowerSwitch.h>
 
 #include <mutex>
 #include <optional>
@@ -87,7 +88,9 @@ const llvm::Function& validate(const llvm::Module& mod) {
   if (reachable != fn->size()) throw std::invalid_argument("Unreachable Android projection block");
   for (const auto& block : *fn) {
     for (const auto& inst : block) {
-      if (!pure_scalar(inst)) throw std::invalid_argument("Unsupported Android projection instruction");
+      if (!pure_scalar(inst)) {
+        throw std::invalid_argument("Unsupported Android projection instruction: " + std::string(inst.getOpcodeName()));
+      }
       for (const auto& operand : inst.operands()) {
         const auto* v = operand.get();
         if (llvm::isa<llvm::BasicBlock>(v) || (llvm::isa<llvm::IntrinsicInst>(inst) && llvm::isa<llvm::Function>(v))) {
@@ -120,6 +123,8 @@ void simplify(llvm::Module& mod) {
   llvm::FunctionPassManager pipeline;
   pipeline.addPass(llvm::SCCPPass());
   pipeline.addPass(llvm::SimplifyCFGPass());
+  // CFG cleanup can form switches. Keep the validated output in the scalar branch subset.
+  pipeline.addPass(llvm::LowerSwitchPass());
   pipeline.addPass(llvm::DCEPass());
   for (auto& fn : mod) {
     if (!fn.isDeclaration()) pipeline.run(fn, functions);
