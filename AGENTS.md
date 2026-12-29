@@ -15,20 +15,23 @@ Agent config & usage guides stay in their standard discovery locations:
 Follow [docs/CFAE.md](docs/CFAE.md) for all non-trivial engineering work:
 1. **Check the spec first:** Every new subsystem or public API must align with `docs/spec/SPEC.md`. If design realities force a change, update `docs/spec/SPEC.md` in the same commit.
 2. **Small, verified commits:** Keep git history clean with atomic, passing commits (`feat:`, `fix:`, `docs:`, `test:`, `refactor:`). Never commit failing builds or failing tests.
-3. **Verify end-to-end:** Always run both C++ tests (`ctest --test-dir build --output-on-failure`) and Python tests (`PYTHONPATH=build/python:python pytest tests/python -v`) before committing.
+3. **Verify end-to-end:** Always run C++ tests (`ctest --test-dir build --output-on-failure`), Python static checks (`ruff check python tests/python`, `mypy python/karyo --ignore-missing-imports`, `python3 -m compileall -q python tests/python`), and Python tests (`PYTHONPATH=build/python:python pytest tests/python -v`) before committing.
 4. **Commit-message drift guard (`.githooks/`):** Enable with `git config core.hooksPath .githooks`. Every commit message must include `[CONFIRMING: DOCS UPDATED OR NO CHANGES NEEDED]` after checking `README.md`, `docs/spec/SPEC.md`, and `skills/karyo/SKILL.md`.
 5. **Independent Adversarial Review Before Committing Non-Trivial Changes:** Before committing any non-trivial change, run an independent read-only review against this 5-point checklist:
    - *Sibling Propagation Audit:* Verify every invariant fix (poison flags, 32-bit masking, metadata lookup, ABI rule, IAT handling) propagated to all sibling consumers across the repo.
    - *Duplication Audit:* Verify duplicate evaluators, VA extractors, and CFG rewriters strictly decreased and zero new helper copies were introduced.
    - *Adversarial Soundness Counterexample Audit:* Attempt to construct concrete x86 or LLVM IR counterexamples breaking the new code (poison/freeze, x86-32 wrap, multi-function modules, multi-edge PHIs, unreachable cycles, ASLR).
    - *No-Shim / Dead-Code Audit:* Confirm deprecated paths were deleted cleanly with no compatibility wrappers or stale spec/skill claims.
-   - *Mechanical Gate Audit:* Run `.githooks/karyo-guard check-tree`, `.githooks/karyo-guard diff`, CMake DAG build, `ctest`, `pytest`, and (on core/lifter/SMT changes) `karyo-fuzzer`. Skip local ASan+UBSan builds/runs unless explicitly requested (they run in CI).
+   - *Mechanical Gate Audit:* Run `.githooks/karyo-guard check-tree`, `.githooks/karyo-guard diff`, CMake DAG build, `ctest`, `ruff check python tests/python`, `mypy python/karyo --ignore-missing-imports`, `python3 -m compileall -q python tests/python`, `pytest`, and (on core/lifter/SMT changes) `karyo-fuzzer`. Skip local ASan+UBSan builds/runs unless explicitly requested (they run in CI).
 
 ## Build & Test Commands
 ```bash
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure
+ruff check python tests/python
+mypy python/karyo --ignore-missing-imports
+python3 -m compileall -q python tests/python
 PYTHONPATH=build/python:python pytest tests/python -v
 ```
 
