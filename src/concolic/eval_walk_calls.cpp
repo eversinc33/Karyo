@@ -487,25 +487,30 @@ void EvalWalk::handle_control_transfer(uint32_t node_id, VA site_pc, VA call_nex
           site_eff = sit->second;
         }
       }
-      if (!site_eff && is_call) {
+      if (!site_eff) {
         if (auto sit2 = opts.call_boundary.site_effects.find(block_va); sit2 != opts.call_boundary.site_effects.end()) {
           site_eff = sit2->second;
-        } else if (opts.call_boundary.custom_call_effect_fn) {
+        }
+      }
+      auto query_custom_indirect_effect = [&]() {
+        if (!site_eff && !has_target && opts.call_boundary.custom_call_effect_fn) {
           EvalStateView view(st, meta, env_.overlay(), env_.layout(), opts, env_.arenas(), site_pc, nullptr, {},
                              site_pc);
           site_eff = opts.call_boundary.custom_call_effect_fn(view, 0);
         }
-      }
+      };
+      if (is_call) query_custom_indirect_effect();
       const bool try_tail_call =
           !is_call && sp_opt.has_value() &&
           (site_eff.has_value() || (opts.call_boundary.speculative_indirect_tail_calls && !in_disp));
       if (is_call || try_tail_call) {
-        if (is_call && site_eff && !site_eff->symbol_name.empty()) {
+        auto emit_named_site_call = [&]() -> bool {
+          if (!site_eff || site_eff->symbol_name.empty()) return false;
           apply_default_win32_abi_to_explicit_effect(env_.arch(), *site_eff);
-          apply_external_call(node_id, *site_eff, target, site_pc, call_next_va, /*is_call=*/true, st, meta, known,
-                              constraints);
-          return;
-        }
+          apply_external_call(node_id, *site_eff, target, site_pc, call_next_va, is_call, st, meta, known, constraints);
+          return true;
+        };
+        if (is_call && emit_named_site_call()) return;
         std::optional<VA> call_ret_va;
         if (sp_opt) {
           call_ret_va = env_.read_concrete_mem_u64(st, meta, *sp_opt, pb);
@@ -519,11 +524,9 @@ void EvalWalk::handle_control_transfer(uint32_t node_id, VA site_pc, VA call_nex
           const bool ret_in_image =
               ret_va >= env_.image_lo() && ret_va < env_.image_hi() && env_.overlay().is_mapped(ret_va, 1);
           if (is_tail_sentinel || ret_in_image) {
-            if (!is_call && site_eff && !site_eff->symbol_name.empty()) {
-              apply_default_win32_abi_to_explicit_effect(env_.arch(), *site_eff);
-              apply_external_call(node_id, *site_eff, target, site_pc, call_next_va, /*is_call=*/false, st, meta, known,
-                                  constraints);
-              return;
+            if (!is_call) {
+              query_custom_indirect_effect();
+              if (emit_named_site_call()) return;
             }
             const int ind_arity =
                 (env_.arch() == Arch::X86)

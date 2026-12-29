@@ -3198,6 +3198,195 @@ TEST(EvalWalkTest, IndirectTailCallSiteEffectsAndStackArityBound) {
   }
 }
 
+TEST(EvalWalkTest, SpeculativeIndirectCallHonorsCustomEffectAndBlockSiteEffect) {
+  // x86-32 `ret`-emulated virtual `thiscall`:
+  //   0x00: push ebp           (55)
+  //   0x01: mov ebp, esp       (89 E5)
+  //   0x03: mov eax, [ecx]     (8B 01)
+  //   0x05: push 1             (6A 01)
+  //   0x07: push ret_va        (68 xx xx xx xx)
+  //   0x0C: push [eax+8]       (FF 70 08)
+  //   0x0F: ret                (C3)  -- non-call indirect transfer; [esp] == ret_va
+  //   0x10 (ret_va):
+  //         add eax, 7         (83 C0 07)
+  //         pop ebp            (5D)  -- relies on exact stdcall_pop_bytes == 4!
+  //         ret                (C3)
+  constexpr VA base = 0x00401000ULL;
+  constexpr VA ret_insn_va = base + 0x0F;
+  constexpr VA ret_va = base + 0x10;
+  std::vector<uint8_t> text(0x40, 0xCC);
+  const std::vector<uint8_t> code = {
+      0x55,
+      0x89,
+      0xE5,
+      0x8B,
+      0x01,
+      0x6A,
+      0x01,
+      0x68,
+      static_cast<uint8_t>(ret_va & 0xFF),
+      static_cast<uint8_t>((ret_va >> 8) & 0xFF),
+      static_cast<uint8_t>((ret_va >> 16) & 0xFF),
+      static_cast<uint8_t>((ret_va >> 24) & 0xFF),
+      0xFF,
+      0x70,
+      0x08,
+      0xC3,
+      0x83,
+      0xC0,
+      0x07,
+      0x5D,
+      0xC3,
+  };
+  std::memcpy(text.data(), code.data(), code.size());
+
+  auto make_thiscall_eff = [](std::string sym) {
+    CallEffect eff;
+    eff.symbol_name = std::move(sym);
+    eff.arity = 2;
+    eff.stdcall_pop_bytes = 4;
+    eff.calling_conv = CallingConv::ThisCall;
+    return eff;
+  };
+
+  // a. Promoted `!is_call` via `speculative_indirect_tail_calls` invokes `custom_call_effect_fn(view, 0)`
+  //    and lowers with the returned `thiscall` ABI + exact 4-byte stack pop.
+  {
+    WalkHarness h(build_pe32(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.func_name = "spec_ind_custom_thiscall";
+    opts.symbolic_regs = {"ECX"};
+    opts.call_boundary.speculative_indirect_tail_calls = true;
+    opts.post_opt.level = ConcolicOptLevel::Minimal;
+    int cb_hits = 0;
+    VA cb_pc = 0;
+    opts.call_boundary.custom_call_effect_fn = [&](const ConcolicStateView& view, VA tgt) -> std::optional<CallEffect> {
+      if (tgt == 0) {
+        ++cb_hits;
+        cb_pc = view.pc();
+        return make_thiscall_eff("");
+      }
+      return std::nullopt;
+    };
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string verr;
+    EXPECT_TRUE(rep.module->verify(&verr)) << verr;
+    EXPECT_EQ(cb_hits, 1);
+    EXPECT_EQ(cb_pc, ret_insn_va);
+    EXPECT_EQ(rep.vm_exits, 1u) << rep.module->to_ir_string();
+    EXPECT_TRUE(rep.jump_indirect_sites.empty()) << rep.module->to_ir_string();
+    const llvm::Function* fn = rep.module->module().getFunction(opts.func_name);
+    ASSERT_NE(fn, nullptr);
+    const llvm::CallInst* ind_ci = nullptr;
+    for (const llvm::BasicBlock& bb : *fn) {
+      for (const llvm::Instruction& inst : bb) {
+        if (const auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+          if (ci->getCalledFunction() == nullptr && !ci->isInlineAsm()) ind_ci = ci;
+        }
+      }
+    }
+    ASSERT_NE(ind_ci, nullptr) << rep.module->to_ir_string();
+    EXPECT_EQ(ind_ci->getCallingConv(), llvm::CallingConv::X86_ThisCall) << rep.module->to_ir_string();
+    EXPECT_EQ(ind_ci->arg_size(), 2u) << rep.module->to_ir_string();
+  }
+
+  // b. `site_effects` keyed by block start VA promotes `!is_call` even when `speculative_indirect_tail_calls` is
+  //    false and honors the specified `thiscall` ABI.
+  {
+    WalkHarness h(build_pe32(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.func_name = "block_site_eff_thiscall";
+    opts.symbolic_regs = {"ECX"};
+    opts.call_boundary.speculative_indirect_tail_calls = false;
+    opts.call_boundary.site_effects[base] = make_thiscall_eff("");
+    opts.post_opt.level = ConcolicOptLevel::Minimal;
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string verr;
+    EXPECT_TRUE(rep.module->verify(&verr)) << verr;
+    EXPECT_EQ(rep.vm_exits, 1u) << rep.module->to_ir_string();
+    EXPECT_TRUE(rep.jump_indirect_sites.empty()) << rep.module->to_ir_string();
+    const llvm::Function* fn = rep.module->module().getFunction(opts.func_name);
+    ASSERT_NE(fn, nullptr);
+    const llvm::CallInst* ind_ci = nullptr;
+    for (const llvm::BasicBlock& bb : *fn) {
+      for (const llvm::Instruction& inst : bb) {
+        if (const auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+          if (ci->getCalledFunction() == nullptr && !ci->isInlineAsm()) ind_ci = ci;
+        }
+      }
+    }
+    ASSERT_NE(ind_ci, nullptr) << rep.module->to_ir_string();
+    EXPECT_EQ(ind_ci->getCallingConv(), llvm::CallingConv::X86_ThisCall) << rep.module->to_ir_string();
+    EXPECT_EQ(ind_ci->arg_size(), 2u) << rep.module->to_ir_string();
+  }
+
+  // c. Promoted `!is_call` with named `CallEffect` from `custom_call_effect_fn` lowers as direct external call.
+  {
+    WalkHarness h(build_pe32(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.func_name = "spec_ind_custom_named";
+    opts.symbolic_regs = {"ECX"};
+    opts.call_boundary.speculative_indirect_tail_calls = true;
+    opts.post_opt.level = ConcolicOptLevel::Minimal;
+    opts.call_boundary.custom_call_effect_fn = [&](const ConcolicStateView&, VA tgt) -> std::optional<CallEffect> {
+      return (tgt == 0) ? std::optional<CallEffect>(make_thiscall_eff("vdestructor")) : std::nullopt;
+    };
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string verr;
+    EXPECT_TRUE(rep.module->verify(&verr)) << verr;
+    EXPECT_EQ(rep.vm_exits, 1u) << rep.module->to_ir_string();
+    EXPECT_TRUE(rep.jump_indirect_sites.empty()) << rep.module->to_ir_string();
+    const llvm::Function* fn = rep.module->module().getFunction(opts.func_name);
+    ASSERT_NE(fn, nullptr);
+    const llvm::CallInst* ext_ci = nullptr;
+    for (const llvm::BasicBlock& bb : *fn) {
+      for (const llvm::Instruction& inst : bb) {
+        if (const auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+          if (ci->getCalledFunction() && ci->getCalledFunction()->getName() == "vdestructor") ext_ci = ci;
+        }
+      }
+    }
+    ASSERT_NE(ext_ci, nullptr) << rep.module->to_ir_string();
+    EXPECT_EQ(ext_ci->getCallingConv(), llvm::CallingConv::X86_ThisCall) << rep.module->to_ir_string();
+    EXPECT_EQ(ext_ci->arg_size(), 2u) << rep.module->to_ir_string();
+  }
+
+  // d. Negative guard: with `speculative_indirect_tail_calls = false` and no `site_effects`,
+  //    `custom_call_effect_fn` is NOT invoked for non-call `ret` and the site remains `OpenIndirect`.
+  {
+    WalkHarness h(build_pe32(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.func_name = "spec_ind_disabled_guard";
+    opts.symbolic_regs = {"ECX"};
+    opts.call_boundary.speculative_indirect_tail_calls = false;
+    opts.post_opt.level = ConcolicOptLevel::Minimal;
+    int cb_hits = 0;
+    opts.call_boundary.custom_call_effect_fn = [&](const ConcolicStateView&, VA tgt) -> std::optional<CallEffect> {
+      if (tgt == 0) ++cb_hits;
+      return std::nullopt;
+    };
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    EXPECT_EQ(cb_hits, 0);
+    EXPECT_EQ(rep.vm_exits, 0u);
+    ASSERT_EQ(rep.jump_indirect_sites.size(), 1u);
+  }
+}
+
 TEST(EvalWalkTest, X86X64OnlyAbiSigFailsClosedAndPreservesCoffDecoration) {
   auto sig = lookup_win32_api("NtOpenJobObjectToken");
   ASSERT_TRUE(sig.has_value());

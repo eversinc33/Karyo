@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import struct
 import sys
 import time
 from pathlib import Path
@@ -33,17 +34,12 @@ MUTATION_JUNK_MNEMS = frozenset({
 
 def find_mutated_functions(proj: karyo.Project, limit: int) -> list[int]:
     """Heuristically locate mutated native function entries in executable sections."""
-    target_secs = [
+    prot_secs = _protected_sections(proj)
+    target_secs = prot_secs or [
         (s["va"], s["va"] + max(s["virtual_size"], s["raw_size"]))
         for s in proj.sections
-        if "x" in s.get("perm", "") and s["name"].lower() not in (".text", ".idata", ".karyo")
+        if "x" in s.get("perm", "")
     ]
-    if not target_secs:
-        target_secs = [
-            (s["va"], s["va"] + max(s["virtual_size"], s["raw_size"]))
-            for s in proj.sections
-            if "x" in s.get("perm", "")
-        ]
 
     candidates: list[int] = []
     if proj.arch == "x86_64" and proj.pdata_entries:
@@ -67,23 +63,80 @@ def find_mutated_functions(proj: karyo.Project, limit: int) -> list[int]:
             if junk >= 2:
                 candidates.append(p.start_va)
     else:
-        # x86-32: scan executable sections for mutated `push ebp; <junk>; mov ebp, esp` prologues.
-        for lo, hi in target_secs:
-            for mov_va in proj.find_bytes(b"\x8b\xec", va_range=(lo, hi)):
-                if proj.overlay.read(mov_va - 1, 1) == b"\x55":
-                    continue
-                window = proj.overlay.read(max(lo, mov_va - 24), mov_va - max(lo, mov_va - 24)) or b""
-                idx = window.rfind(b"\x55")
-                if idx < 0:
-                    continue
-                start_va = max(lo, mov_va - 24) + idx
-                insns = proj.disasm(start_va, max_insns=10)
-                if (
-                    len(insns) >= 3
-                    and insns[0]["text"] == "push ebp"
-                    and any(ins["text"] == "mov ebp, esp" for ins in insns[1:8])
-                ):
-                    candidates.append(start_va)
+        # x86-32: first look for `.text` function entries redirected via `jmp rel32` into
+        # secondary executable sections (common when mutated bodies are relocated out of `.text`).
+        text_sec = next((s for s in proj.sections if s["name"].lower() == ".text"), None)
+        if text_sec is not None and prot_secs:
+            t_lo = text_sec["va"]
+            t_hi = t_lo + max(text_sec["virtual_size"], text_sec["raw_size"])
+            tdata = proj.overlay.read(t_lo, t_hi - t_lo) or b""
+            call_targets: set[int] = set()
+            idx = 0
+            while True:
+                idx = tdata.find(b"\xe8", idx)
+                if idx < 0 or idx + 5 > len(tdata):
+                    break
+                rel = struct.unpack_from("<i", tdata, idx + 1)[0]
+                tgt = (t_lo + idx + 5 + rel) & 0xFFFFFFFF
+                if t_lo <= tgt < t_hi:
+                    call_targets.add(tgt)
+                idx += 1
+            rdata_ptrs: set[int] = set()
+            for s in proj.sections:
+                if s["name"].lower() == ".rdata":
+                    r_lo = s["va"]
+                    r_sz = max(s["virtual_size"], s["raw_size"])
+                    rdata = proj.overlay.read(r_lo, r_sz) or b""
+                    for off in range(0, len(rdata) - 3, 4):
+                        v = struct.unpack_from("<I", rdata, off)[0]
+                        if t_lo <= v < t_hi:
+                            rdata_ptrs.add(v)
+            idx = 0
+            while True:
+                idx = tdata.find(b"\xe9", idx)
+                if idx < 0 or idx + 5 > len(tdata):
+                    break
+                rel = struct.unpack_from("<i", tdata, idx + 1)[0]
+                va = t_lo + idx
+                tgt = (va + 5 + rel) & 0xFFFFFFFF
+                if any(lo <= tgt < hi for lo, hi in prot_secs):
+                    prev = tdata[idx - 1] if idx > 0 else 0xCC
+                    is_ret_n = idx >= 3 and tdata[idx - 3] == 0xC2 and tdata[idx - 1] == 0x00
+                    is_entry = (
+                        va in call_targets
+                        or va in rdata_ptrs
+                        or ((va & 0xF) == 0 and (prev in (0xCC, 0x90, 0xC3) or is_ret_n))
+                    )
+                    if is_entry:
+                        insns = proj.disasm(tgt, max_insns=6)
+                        is_vm_stub = (
+                            len(insns) >= 2
+                            and insns[0]["mnemonic"] == "push"
+                            and insns[1]["mnemonic"] == "call"
+                            and insns[0]["text"].startswith("push 0x")
+                        )
+                        if not is_vm_stub:
+                            candidates.append(va)
+                idx += 1
+
+        # Also scan executable sections for inline mutated `push ebp; <junk>; mov ebp, esp` prologues.
+        if not candidates:
+            for lo, hi in target_secs:
+                for mov_va in proj.find_bytes(b"\x8b\xec", va_range=(lo, hi)):
+                    if proj.overlay.read(mov_va - 1, 1) == b"\x55":
+                        continue
+                    window = proj.overlay.read(max(lo, mov_va - 24), mov_va - max(lo, mov_va - 24)) or b""
+                    idx = window.rfind(b"\x55")
+                    if idx < 0:
+                        continue
+                    start_va = max(lo, mov_va - 24) + idx
+                    insns = proj.disasm(start_va, max_insns=10)
+                    if (
+                        len(insns) >= 3
+                        and insns[0]["text"] == "push ebp"
+                        and any(ins["text"] == "mov ebp, esp" for ins in insns[1:8])
+                    ):
+                        candidates.append(start_va)
 
     return candidates[:limit] if limit > 0 else candidates
 
@@ -101,7 +154,6 @@ def _reads_ecx_before_write(insns: list[dict]) -> bool:
     for ins in insns:
         mnem = ins["mnemonic"]
         txt = ins["text"]
-        # Split "mnem dst, src" -> check src first, then dst.
         ops = txt[len(mnem):].strip().split(",")
         dst = ops[0].strip() if ops else ""
         src = ",".join(ops[1:]).strip() if len(ops) > 1 else ""
@@ -111,6 +163,8 @@ def _reads_ecx_before_write(insns: list[dict]) -> bool:
             return True
         if mnem in ("mov", "lea", "pop", "movzx", "movsx") and dst == "ecx":
             return False
+        if dst in ("ecx", "cx", "cl", "ch") and mnem not in ("xor",):
+            return True
         if mnem in ("call", "jmp", "ret"):
             break
     return False
@@ -133,8 +187,11 @@ def _unmutate_concolic(
     def is_mutated_cave(addr: int) -> bool:
         if in_prot(addr):
             return True
-        for ins in proj.disasm(addr, max_insns=10):
-            if ins["mnemonic"] in ("jmp", "call") and "0x" in ins["text"]:
+        for ins in proj.disasm(addr, max_insns=20):
+            mn = ins["mnemonic"]
+            if mn in ("ret", "int3", "ud2", "hlt"):
+                break
+            if mn.startswith("j") and "0x" in ins["text"]:
                 try:
                     if in_prot(int(ins["text"].split()[1], 16)):
                         return True
@@ -142,8 +199,90 @@ def _unmutate_concolic(
                     pass
         return False
 
-    def make_call_hook(discovered_caves: set[int]):
-        def on_call(_state, target_va: int):
+    def _caller_cleanup_bytes(ret_va: int) -> int | None:
+        """Return K if code at `ret_va` performs cdecl caller cleanup (`add esp, K` or `pop ecx`)."""
+        cur = ret_va
+        for _ in range(2):
+            insns = proj.disasm(cur, max_insns=8)
+            if not insns:
+                return None
+            if insns[0]["mnemonic"] == "jmp" and "0x" in insns[0]["text"]:
+                try:
+                    cur = int(insns[0]["text"].split()[1], 16)
+                    continue
+                except ValueError:
+                    return None
+            for i, ins in enumerate(insns):
+                mn = ins["mnemonic"]
+                txt = ins["text"]
+                if mn == "add" and txt.startswith("add esp, 0x"):
+                    # Avoid mistaking function epilogue `add esp, N; pop ebp; ret` for cdecl cleanup.
+                    nxt = insns[i + 1 : i + 3]
+                    if any(n["mnemonic"] == "ret" or n["text"] == "pop ebp" for n in nxt):
+                        return None
+                    try:
+                        k = int(txt.split(",")[1].strip(), 16)
+                        if 0 < k <= 0x40 and (k % 4) == 0:
+                            return k
+                    except ValueError:
+                        pass
+                    return None
+                if mn == "pop" and txt == "pop ecx":
+                    nxt = insns[i + 1 : i + 2]
+                    if nxt and nxt[0]["mnemonic"] == "ret":
+                        return None
+                    return 4
+                if mn in ("call", "ret", "jmp") or mn.startswith("j"):
+                    return None
+            return None
+        return None
+
+    stack_base = 0x50000000 if proj.arch == "x86" else 0x5000000F0000
+    stack_top = stack_base + 0x10000
+    sentinel_va = stack_top + 0xFFF
+
+    def make_call_hook(discovered_caves: set[int], unresolved_ind: list[bool]):
+        frame_sp: list[int | None] = [None]
+
+        def on_call(state, target_va: int):
+            if target_va == 0:
+                # Promoted indirect call / virtual call on x86-32: infer ABI conservatively.
+                if proj.arch != "x86":
+                    return None
+                esp = state.reg("esp")
+                if esp is None or not (stack_base <= esp <= stack_top):
+                    unresolved_ind[0] = True
+                    return None
+                ret_va = state.mem(esp, 4)
+                if ret_va is None or ret_va == sentinel_va:
+                    # Fail closed on leaf tail-calls / switch tables with unknown stack ABI.
+                    unresolved_ind[0] = True
+                    return None
+                cdecl_k = _caller_cleanup_bytes(ret_va)
+                if cdecl_k is not None:
+                    return karyo.CallEffect(
+                        symbol_name="",
+                        arity=cdecl_k // 4,
+                        stdcall_pop_bytes=0,
+                        calling_conv="cdecl",
+                        volatile_clobber_policy="zero",
+                    )
+                fsp = frame_sp[0]
+                if fsp is None:
+                    unresolved_ind[0] = True
+                    return None
+                pop = fsp - (esp + 4)
+                if not (0 <= pop <= 0x20 and (pop % 4) == 0):
+                    unresolved_ind[0] = True
+                    return None
+                return karyo.CallEffect(
+                    symbol_name="",
+                    arity=1 + (pop // 4),
+                    stdcall_pop_bytes=pop,
+                    calling_conv="thiscall",
+                    volatile_clobber_policy="zero",
+                )
+
             if in_prot(target_va):
                 return None
             if is_mutated_cave(target_va):
@@ -152,47 +291,59 @@ def _unmutate_concolic(
             if proj.arch != "x86":
                 return None
             if target_va in pop_cache:
-                return pop_cache[target_va]
-            try:
-                callee = proj.add_function(target_va, name=f"callee_{target_va:x}")
-                ccfg = callee.cfg()
-                pops: set[int] = set()
-                blks = list(ccfg.blocks.values()) if isinstance(ccfg.blocks, dict) else list(ccfg.blocks)
-                for b in blks:
-                    for ins in proj.disasm(b.start_va, max_insns=200):
-                        if ins["va"] >= b.end_va:
-                            break
-                        if ins["mnemonic"] == "ret":
-                            parts = ins["text"].split()
-                            if len(parts) == 1:
-                                pops.add(0)
-                            elif len(parts) == 2 and parts[1].startswith("0x"):
-                                pops.add(int(parts[1], 16))
-                if len(pops) == 1:
-                    n = next(iter(pops))
+                eff = pop_cache[target_va]
+            else:
+                eff = None
+                try:
                     first = proj.disasm(target_va, max_insns=10)
-                    is_this = _reads_ecx_before_write(first)
-                    cc = "thiscall" if is_this else ("stdcall" if n > 0 else "cdecl")
-                    arity = (n // 4) + (1 if is_this else 0)
-                    eff = karyo.CallEffect(
-                        symbol_name=f"__karyo_va_{target_va:x}",
-                        arity=max(arity, 1 if is_this else 0),
-                        stdcall_pop_bytes=n,
-                        calling_conv=cc,
-                        clobber_writable_image=False,
-                        volatile_clobber_policy="zero",
+                    # Skip MSVC __chkstk / _alloca_probe helpers (preserve ecx, adjust esp by eax).
+                    is_chkstk = (
+                        len(first) >= 3
+                        and first[0]["text"] == "push ecx"
+                        and first[1]["text"] == "lea ecx, [esp+0x04]"
+                        and first[2]["text"] == "sub ecx, eax"
                     )
-                    pop_cache[target_va] = eff
-                    return eff
-            except Exception:
-                pass
-            pop_cache[target_va] = None
-            return None
-        return on_call
+                    if not is_chkstk:
+                        callee = proj.add_function(target_va, name=f"callee_{target_va:x}")
+                        ccfg = callee.cfg()
+                        pops: set[int] = set()
+                        blks = list(ccfg.blocks.values()) if isinstance(ccfg.blocks, dict) else list(ccfg.blocks)
+                        for b in blks:
+                            for ins in proj.disasm(b.start_va, max_insns=200):
+                                if ins["va"] >= b.end_va:
+                                    break
+                                if ins["mnemonic"] == "ret":
+                                    parts = ins["text"].split()
+                                    if len(parts) == 1:
+                                        pops.add(0)
+                                    elif len(parts) == 2 and parts[1].startswith("0x"):
+                                        pops.add(int(parts[1], 16))
+                        if len(pops) == 1:
+                            n = next(iter(pops))
+                            is_this = _reads_ecx_before_write(first)
+                            cc = "thiscall" if is_this else ("stdcall" if n > 0 else "cdecl")
+                            arity = -1 if cc == "cdecl" else ((n // 4) + (1 if is_this else 0))
+                            eff = karyo.CallEffect(
+                                symbol_name=f"__karyo_va_{target_va:x}",
+                                arity=arity,
+                                stdcall_pop_bytes=n,
+                                calling_conv=cc,
+                                volatile_clobber_policy="zero",
+                            )
+                except Exception:
+                    eff = None
+                pop_cache[target_va] = eff
 
-    stack_base = 0x50000000 if proj.arch == "x86" else 0x5000000F0000
-    stack_top = stack_base + 0x10000
-    sentinel_va = stack_top + 0xFFF
+            # Track resting frame SP from resolved callee-cleanup calls (strictly inside stack).
+            if eff is not None and eff.calling_conv in ("thiscall", "stdcall"):
+                esp = state.reg("esp")
+                if esp is not None:
+                    post_sp = esp + 4 + eff.stdcall_pop_bytes
+                    if stack_base <= post_sp <= stack_top:
+                        if frame_sp[0] is None or post_sp < frame_sp[0]:
+                            frame_sp[0] = post_sp
+            return eff
+        return on_call
 
     extra_caves: set[int] = set()
     iranges: list[tuple[int, int]] = list(prot_secs)
@@ -200,8 +351,10 @@ def _unmutate_concolic(
         iranges.append((va, va + 0x20))
 
     dev = None
-    for _ in range(3):
+    unresolved_ind = [False]
+    for _ in range(5):
         discovered: set[int] = set()
+        unresolved_ind = [False]
         cfg = karyo.ConcolicConfig(
             entry_va=va,
             func_name=f"unmut_{va:x}",
@@ -215,7 +368,6 @@ def _unmutate_concolic(
             memory=karyo.ConcolicMemorySpec(
                 writable_image="unknown",
                 symbolic_store_invalidates_stack=False,
-                arenas=[karyo.MemoryArena("stack", stack_base, 0x10000, thread_private=True)],
             ),
             call_boundary=karyo.CallBoundarySpec(
                 internal_ranges=iranges,
@@ -224,10 +376,10 @@ def _unmutate_concolic(
                 auto_noop_security_cookie=True,
                 speculative_indirect_tail_calls=True,
                 volatile_clobber_policy="zero",
-                custom_call_fn=make_call_hook(discovered),
+                custom_call_fn=make_call_hook(discovered, unresolved_ind),
             ),
-            budgets=karyo.ConcolicBudgetSpec(max_nodes=10000, max_node_revisits=16, max_node_splits=64),
-            indirect=karyo.ConcolicIndirectSpec(finite_domain=True, max_rounds=16, use_smt=False),
+            budgets=karyo.ConcolicBudgetSpec(max_nodes=4000, max_node_revisits=8, max_node_splits=32),
+            indirect=karyo.ConcolicIndirectSpec(finite_domain=True, max_rounds=8, use_smt=False),
             post_opt=karyo.ConcolicPostOptSpec(level="full"),
         )
         dev = proj.explore_concolic(cfg)
@@ -236,7 +388,7 @@ def _unmutate_concolic(
             break
         extra_caves |= new_caves
         for c in sorted(new_caves):
-            iranges.append((c, c + 0x60))
+            iranges.append((c, c + 0x80))
 
     assert dev is not None
     ir = dev.ir
@@ -256,7 +408,7 @@ def _unmutate_concolic(
     ok, err = ir.verify()
     if not ok:
         raise RuntimeError(f"Concolic LLVM IR verification failed at {va:#x}: {err}")
-    if proj.arch == "x86" and any(
+    if proj.arch == "x86" and unresolved_ind[0] and any(
         "call i32 %" in line or "call void %" in line for line in ir.text.splitlines()
     ):
         raise RuntimeError(
@@ -404,10 +556,11 @@ def main() -> None:
     proj = karyo.create(binary_path, ws_path, discover_functions=False)
     print(f"    arch={proj.arch}, image_base={proj.image_base:#x}, imports={len(proj.imports)}")
 
-    target_vas = list(args.func) if args.func else find_mutated_functions(proj, args.auto or 10)
+    target_vas = list(args.func) if args.func else find_mutated_functions(proj, args.auto if args.auto is not None else 10)
     if not target_vas:
         print("Error: no mutated function candidates found.", file=sys.stderr)
         sys.exit(1)
+    print(f"[*] Processing {len(target_vas)} target function(s)...")
 
     base_pipeline = list(passes.DEOBF_SMT_PIPELINE if args.smt else passes.DEOBF_STANDARD_PIPELINE)
     pipeline = base_pipeline + [
