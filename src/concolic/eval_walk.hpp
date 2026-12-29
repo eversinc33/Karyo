@@ -960,12 +960,14 @@ class EvalWalk {
   void sync_way_phi_domain(WalkNode& node);
   void cleanup_dropped_successor(uint32_t seed_id);
   void drain_ready_queue();
+  enum class ReachResult : uint8_t { Yes, No, Unknown };
+  ReachResult can_reach_bounded(uint32_t src_id, uint32_t dst_id, size_t max_visit = 128) const;
   bool can_reach(uint32_t src_id, uint32_t dst_id, size_t max_visit = 512) const;
   bool can_reach_nontrivial(uint32_t src_id, uint32_t dst_id, size_t max_visit = 512) const;
   uint32_t compute_from_ancestors(uint32_t from_id, bool& out_has_ext_call) const;
   bool is_post_call_divergent_reentry(uint32_t cand_id, uint32_t from_id, const EvalState& st_cur,
-                                      const WalkPathMeta& meta_cur, uint32_t from_anc_gen = 0,
-                                      bool from_anc_has_ext_call = true) const;
+                                      const WalkPathMeta& meta_cur, uint32_t& from_anc_gen,
+                                      bool& from_anc_has_ext_call) const;
   bool agrees_on_code_ptr_regs(const EvalState& prev, const EvalState& cur) const;
   bool agrees_on_full_concrete_state(const EvalState& prev, const WalkPathMeta& prev_meta, const EvalState& cur,
                                      const WalkPathMeta& cur_meta) const;

@@ -1030,7 +1030,7 @@ bool BlockEvaluator::try_fork_setcc(const CachedInsn& cinsn, size_t insn_idx, Bl
   }
   const uint32_t coff = ctx_.env.layout().resolve_sleigh_off(last_op.output->offset, 1);
   const EvalVal dst = read_reg(coff, 1);
-  if (resolve_const(dst.id).has_value()) return false;
+  if (resolve_const(dst.id, /*allow_smt=*/true).has_value()) return false;
 
   const ValueId exp_dst = ctx_.expand_for_facts ? ctx_.expand_for_facts(dst.id) : dst.id;
   out_stop.kind = BlockEvalStop::Kind::MidBlockFork;
@@ -1546,7 +1546,7 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
 
         case ghidra::CPUI_CBRANCH: {
           const EvalVal cond_v = read_vn_with_uprov(op.inputs[1]);
-          if (auto cc = resolve_const(cond_v.id)) {
+          if (auto cc = resolve_const(cond_v.id, /*allow_smt=*/true)) {
             if (*cc == 0) break;
             if (op.inputs[0].space == VarnodeSpace::Const) {
               const int64_t tidx = static_cast<int64_t>(op_idx) + sext_pcode_rel(op.inputs[0]);

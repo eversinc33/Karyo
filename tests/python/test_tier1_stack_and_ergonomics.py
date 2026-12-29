@@ -277,9 +277,15 @@ def test_cycle_probe_guard_and_probe_resume_ir_state_opt_out(tmp_path: Path) -> 
     buf = bytearray(b"\xCC" * 0x120)
     entry = bytearray()
     entry += b"\x41\xBC\x34\x12\x00\x00"  # mov r12d, 0x1234
-    entry += b"\x48\x89\xC8"  # mov rax, rcx
-    entry += b"\x48\x0F\xAF\xC1"  # imul rax, rcx
-    entry += b"\xA8\x02"  # test al, 2
+    # Always-true (ZF=1) 8-bit `div` opaque predicate: `(2*a + 1) % a == 1` for `a in [128, 255]`
+    # survives EvalWalk and O3 so `smt_opaque_pred` + `resume()` recovery is exercised.
+    entry += b"\x0F\xB6\xC1"  # movzx eax, cl
+    entry += b"\x0C\x80"  # or al, 0x80
+    entry += b"\x41\x88\xC1"  # mov r9b, al
+    entry += b"\x66\x01\xC0"  # add ax, ax
+    entry += b"\x66\xFF\xC0"  # inc ax
+    entry += b"\x41\xF6\xF1"  # div r9b (al=2, ah=1)
+    entry += b"\xFE\xCC"  # dec ah (ZF=1 always)
     entry += b"\x74\x06"  # jz +6 -> join_bb (skips 4+2 bytes)
     entry += b"\x49\x83\xC4\x10"  # add r12, 0x10 (dead arm)
     entry += b"\xEB\x00"  # jmp join_bb

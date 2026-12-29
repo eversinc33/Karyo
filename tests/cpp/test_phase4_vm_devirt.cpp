@@ -1107,6 +1107,22 @@ TEST(Phase4VmDevirtTest, ConcreteTscAndCpuidOverrides) {
   }
 }
 
+// Emits an always-true (ZF=1) opaque predicate via `div` (`CPUI_INT_REM`, intentionally excluded
+// from pure-int in-walk SMT proving) so the branch survives initial `EvalWalk` exploration and
+// exercises post-walk `smt_opaque_pred` + `resume()` recovery guards. Preserves `rdx`/`rsp`.
+void emit_postwalk_opaque_zf1(std::vector<uint8_t>& out) {
+  const std::initializer_list<uint8_t> gadget = {
+      0x0F, 0xB6, 0xC1,  // movzx eax, cl   (0..255)
+      0x0C, 0x80,        // or al, 0x80     (a in [128, 255], 128 values > finite-domain cap)
+      0x41, 0x88, 0xC1,  // mov r9b, al
+      0x66, 0x01, 0xC0,  // add ax, ax      (2*a in [256, 510])
+      0x66, 0xFF, 0xC0,  // inc ax          (2*a + 1 in [257, 511]; defeats LLVM O3 urem fold)
+      0x41, 0xF6, 0xF1,  // div r9b         (al = 2, ah = (2*a + 1) % a == 1 always)
+      0xFE, 0xCC,        // dec ah          (ah == 0, ZF = 1 always)
+  };
+  out.insert(out.end(), gadget);
+}
+
 TEST(Phase4VMDevirtTest, KeepSiteBundlesAndLocalFrameProbeRecovery) {
   karyo::Disassembler dis64(karyo::Arch::X86_64);
   karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
@@ -1119,9 +1135,7 @@ TEST(Phase4VMDevirtTest, KeepSiteBundlesAndLocalFrameProbeRecovery) {
     //   sub rsp, 0x80
     //   mov r12, rsp
     //   mov qword ptr [r12 + 0x10], 0x42
-    //   mov rax, rcx
-    //   imul rax, rcx
-    //   test al, 2          ; (rcx * rcx) & 2 is always 0 (opaque to LLVM KnownBits, trivial for Bitwuzla)
+    //   <post-walk div opaque pred (ZF=1)>
     //   jz join_bb
     //   sub rsp, 0x10       ; dead arm shifting RSP and R12
     //   add r12, 0x20
@@ -1130,11 +1144,10 @@ TEST(Phase4VMDevirtTest, KeepSiteBundlesAndLocalFrameProbeRecovery) {
     emit({0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00});              // sub rsp, 0x80
     emit({0x49, 0x89, 0xE4});                                      // mov r12, rsp
     emit({0x49, 0xC7, 0x44, 0x24, 0x10, 0x42, 0x00, 0x00, 0x00});  // mov qword ptr [r12 + 0x10], 0x42
-    emit({0x48, 0x89, 0xC8});                                      // mov rax, rcx
-    emit({0x48, 0x0F, 0xAF, 0xC1});                                // imul rax, rcx
-    emit({0xA8, 0x02});                                            // test al, 2
-    emit({0x74, 0x00});                                            // jz join_bb
+    emit_postwalk_opaque_zf1(code);
+    emit({0x74, 0x00});  // jz join_bb
     const size_t jz_disp = code.size() - 1;
+    emit({0x0F, 0xAE, 0xF0});        // mfence (prevents O3 branch->select speculation so smt_opaque_pred folds br i1)
     emit({0x48, 0x83, 0xEC, 0x10});  // sub rsp, 0x10
     emit({0x49, 0x83, 0xC4, 0x20});  // add r12, 0x20
     emit({0xEB, 0x00});              // jmp join_bb (ends fallthrough basic block)
@@ -1175,6 +1188,7 @@ TEST(Phase4VMDevirtTest, KeepSiteBundlesAndLocalFrameProbeRecovery) {
   ASSERT_EQ(r1.jump_indirect_sites.size(), 1u);
 
   const std::string ir1 = r1.module->to_ir_string();
+  EXPECT_NE(ir1.find("br i1"), std::string::npos) << ir1;
   EXPECT_NE(ir1.find(std::string(karyo::intrinsics::kBundleSiteRsp)), std::string::npos) << ir1;
   EXPECT_NE(ir1.find(std::string(karyo::intrinsics::kBundleSiteRegs)), std::string::npos) << ir1;
 
@@ -1214,7 +1228,8 @@ TEST(Phase4VMDevirtTest, KeepSiteBundlesAndLocalFrameProbeRecovery) {
 
   // Fold the opaque predicate in `r1.module` so `RSP` and `R12` collapse onto `%karyo_cstack_frame`
   // with shifted `frame_lo`, then resume using `r1.module` as `resume_module`.
-  r1.module->run_passes("smt_opaque_pred,function(simplifycfg,instcombine<max-iterations=4>,adce)");
+  EXPECT_GT(karyo::passes::fold_opaque_predicates(r1.module->module(), karyo::Arch::X86_64, &ov), 0u);
+  r1.module->run_passes("function(simplifycfg,instcombine<max-iterations=4>,adce)");
 
   karyo::ConcolicResumeOptions ro;
   ro.resume_module = std::move(r1.module);
@@ -1288,11 +1303,10 @@ TEST(Phase4VMDevirtTest, ResumeRecoversShadowStackVmContextSlots) {
       if (advance_vpc) {
         emit({0x48, 0x83, 0xC6, 0x08});  // add rsi, 8
       }
-      emit({0x48, 0x89, 0xC8});        // mov rax, rcx
-      emit({0x48, 0x0F, 0xAF, 0xC1});  // imul rax, rcx
-      emit({0xA8, 0x02});              // test al, 2
-      emit({0x74, 0x00});              // jz join1
+      emit_postwalk_opaque_zf1(handler);
+      emit({0x74, 0x00});  // jz join1
       const size_t jz_disp = handler.size() - 1;
+      emit({0x0F, 0xAE, 0xF0});        // mfence (prevents O3 branch->select speculation)
       emit({0x49, 0x83, 0xC4, 0x20});  // add r12, 0x20 (dead arm)
       emit({0xEB, 0x00});              // jmp join1 (ends fallthrough basic block)
       const size_t join1_off = handler.size();
@@ -1368,11 +1382,10 @@ TEST(Phase4VMDevirtTest, ResumeRecoversShadowStackVmContextSlots) {
       // 0x140001000:
       emit({0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00});  // sub rsp, 0x80
       emit({0x49, 0x89, 0xE4});                          // mov r12, rsp
-      emit({0x48, 0x89, 0xC8});                          // mov rax, rcx
-      emit({0x48, 0x0F, 0xAF, 0xC1});                    // imul rax, rcx
-      emit({0xA8, 0x02});                                // test al, 2
-      emit({0x74, 0x00});                                // jz join_bb
+      emit_postwalk_opaque_zf1(entry);
+      emit({0x74, 0x00});  // jz join_bb
       const size_t jz_disp = entry.size() - 1;
+      emit({0x0F, 0xAE, 0xF0});        // mfence (prevents O3 branch->select speculation)
       emit({0x49, 0x83, 0xC4, 0x20});  // add r12, 0x20 (dead arm)
       emit({0xEB, 0x00});              // jmp join_bb (ends fallthrough basic block)
       const size_t join_off = entry.size();
@@ -2193,7 +2206,7 @@ TEST(Phase4VMDevirtTest, CycleProbeGuardRejectsIter0KeyConflictAndProbeOptOut) {
       //   mov eax, 777; ret
       // iter0:
       //   xor r8d, r8d
-      //   mov rax, rcx; imul rax, rcx; test al, 2; jz join_bb
+      //   <post-walk div opaque pred (ZF=1)>; jz join_bb
       //   mov r8d, 16; jmp join_bb
       // join_bb:               (both arms share identical NodeKey so they merge into 1 site!)
       //   mov ebx, 777; add rbx, r8
@@ -2213,11 +2226,9 @@ TEST(Phase4VMDevirtTest, CycleProbeGuardRejectsIter0KeyConflictAndProbeOptOut) {
       emit({0xC3});                          // ret
       const size_t off_iter0 = handler.size();
       handler[jz_iter0] = static_cast<uint8_t>(off_iter0 - (jz_iter0 + 1));
-      emit({0x45, 0x31, 0xC0});        // xor r8d, r8d
-      emit({0x48, 0x89, 0xC8});        // mov rax, rcx
-      emit({0x48, 0x0F, 0xAF, 0xC1});  // imul rax, rcx
-      emit({0xA8, 0x02});              // test al, 2
-      emit({0x74, 0x00});              // jz join_bb
+      emit({0x45, 0x31, 0xC0});  // xor r8d, r8d
+      emit_postwalk_opaque_zf1(handler);
+      emit({0x74, 0x00});  // jz join_bb
       const size_t jz_join = handler.size() - 1;
       emit({0x41, 0xB8, 0x10, 0x00, 0x00, 0x00});  // mov r8d, 16 (dead arm)
       emit({0xEB, 0x00});                          // jmp join_bb
@@ -2283,17 +2294,15 @@ TEST(Phase4VMDevirtTest, CycleProbeGuardRejectsIter0KeyConflictAndProbeOptOut) {
     {
       // 0x140001000:
       //   mov r12d, 0x1234
-      //   mov rax, rcx; imul rax, rcx; test al, 2; jz join_bb
+      //   <post-walk div opaque pred (ZF=1)>; jz join_bb
       //   add r12, 0x10; jmp join_bb
       // join_bb:
       //   jmp rdx
       std::vector<uint8_t> entry;
       auto emit = [&](std::initializer_list<uint8_t> b) { entry.insert(entry.end(), b); };
       emit({0x41, 0xBC, 0x34, 0x12, 0x00, 0x00});  // mov r12d, 0x1234
-      emit({0x48, 0x89, 0xC8});                    // mov rax, rcx
-      emit({0x48, 0x0F, 0xAF, 0xC1});              // imul rax, rcx
-      emit({0xA8, 0x02});                          // test al, 2
-      emit({0x74, 0x00});                          // jz join_bb
+      emit_postwalk_opaque_zf1(entry);
+      emit({0x74, 0x00});  // jz join_bb
       const size_t jz_disp = entry.size() - 1;
       emit({0x49, 0x83, 0xC4, 0x10});  // add r12, 0x10 (dead arm)
       emit({0xEB, 0x00});              // jmp join_bb
@@ -2409,7 +2418,7 @@ TEST(Phase4VMDevirtTest, CycleProbeGuardRejectsIter0KeyConflictAndProbeOptOut) {
       // iter0:
       //   mov qword ptr [rsp + 0x10], 1   ; KNOWN in site.state_snapshot!
       //   xor r8d, r8d
-      //   mov rax, rcx; imul rax, rcx; test al, 2; jz join_bb
+      //   <post-walk div opaque pred (ZF=1)>; jz join_bb
       //   mov r8d, 16; jmp join_bb
       // join_bb:
       //   add r12, r8                      ; symbolic in site.state_snapshot, folds to stack_top-0x80 in resume_ir!
@@ -2433,10 +2442,8 @@ TEST(Phase4VMDevirtTest, CycleProbeGuardRejectsIter0KeyConflictAndProbeOptOut) {
       handler[jz_iter0] = static_cast<uint8_t>(off_iter0 - (jz_iter0 + 1));
       emit({0x48, 0xC7, 0x44, 0x24, 0x10, 0x01, 0x00, 0x00, 0x00});  // mov qword ptr [rsp + 0x10], 1
       emit({0x45, 0x31, 0xC0});                                      // xor r8d, r8d
-      emit({0x48, 0x89, 0xC8});                                      // mov rax, rcx
-      emit({0x48, 0x0F, 0xAF, 0xC1});                                // imul rax, rcx
-      emit({0xA8, 0x02});                                            // test al, 2
-      emit({0x74, 0x00});                                            // jz join_bb
+      emit_postwalk_opaque_zf1(handler);
+      emit({0x74, 0x00});  // jz join_bb
       const size_t jz_join = handler.size() - 1;
       emit({0x41, 0xB8, 0x10, 0x00, 0x00, 0x00});  // mov r8d, 16 (dead arm)
       emit({0xEB, 0x00});                          // jmp join_bb
@@ -2787,7 +2794,7 @@ TEST(Phase4VMDevirtTest, CompatAncestorAllowsNodeKeyRegRecoveryAndBlocksOutOfRan
       //   cmp rsi, r11; je at_next
       //   // iter0: opaque predicate `(rcx*rcx) & 2` whose dead arm perturbs rsi & rbx
       //   xor r8d, r8d
-      //   mov rax, rcx; imul rax, rcx; test al, 2; jz join_bb
+      //   <post-walk div opaque pred (ZF=1)>; jz join_bb
       //   mov r8d, 16; jmp join_bb
       // join_bb:
       //   mov ebx, 777; add rbx, r8
@@ -2810,11 +2817,9 @@ TEST(Phase4VMDevirtTest, CompatAncestorAllowsNodeKeyRegRecoveryAndBlocksOutOfRan
       emit({0x74, 0x00});        // je at_next
       const size_t je_next = h.size() - 1;
 
-      emit({0x45, 0x31, 0xC0});        // xor r8d, r8d
-      emit({0x48, 0x89, 0xC8});        // mov rax, rcx
-      emit({0x48, 0x0F, 0xAF, 0xC1});  // imul rax, rcx
-      emit({0xA8, 0x02});              // test al, 2
-      emit({0x74, 0x00});              // jz join_bb
+      emit({0x45, 0x31, 0xC0});  // xor r8d, r8d
+      emit_postwalk_opaque_zf1(h);
+      emit({0x74, 0x00});  // jz join_bb
       const size_t jz_join = h.size() - 1;
       emit({0x41, 0xB8, 0x10, 0x00, 0x00, 0x00});  // mov r8d, 16 (dead arm)
       emit({0xEB, 0x00});                          // jmp join_bb
@@ -2918,11 +2923,9 @@ TEST(Phase4VMDevirtTest, CompatAncestorAllowsNodeKeyRegRecoveryAndBlocksOutOfRan
       emit({0x4C, 0x39, 0xDE});  // cmp rsi, r11
       emit({0x74, 0x00});        // je done
       const size_t je_done = h.size() - 1;
-      emit({0x45, 0x31, 0xC0});        // xor r8d, r8d
-      emit({0x48, 0x89, 0xC8});        // mov rax, rcx
-      emit({0x48, 0x0F, 0xAF, 0xC1});  // imul rax, rcx
-      emit({0xA8, 0x02});              // test al, 2
-      emit({0x74, 0x00});              // jz join_bb
+      emit({0x45, 0x31, 0xC0});  // xor r8d, r8d
+      emit_postwalk_opaque_zf1(h);
+      emit({0x74, 0x00});  // jz join_bb
       const size_t jz_join = h.size() - 1;
       emit({0x41, 0xB8, 0x10, 0x00, 0x00, 0x00});  // mov r8d, 16
       emit({0xEB, 0x00});                          // jmp join_bb
@@ -3129,14 +3132,12 @@ TEST(Phase4VMDevirtTest, UserArenaSymbolicStoreInvalidationAndMemBundleRecovery)
       };
       emit({0x48, 0xBB});  // movabs rbx, 0x140002000
       emit_u64(0x140002000ULL);
-      // Always-false 32-bit quadratic non-residue predicate: (ecx * ecx == 0xDEADBEEF).
-      // Exceeds ValueFacts finite domain so `rax = MergePhi(0, r8)` stays opaque in EvalWalk,
-      // producing exactly 1 open site with opaque `[vmctx + 0x200]`, then folds after SMT opaque-pred!
-      emit({0x89, 0xC8});                    // mov eax, ecx
-      emit({0x0F, 0xAF, 0xC1});              // imul eax, ecx
-      emit({0x3D, 0xEF, 0xBE, 0xAD, 0xDE});  // cmp eax, 0xDEADBEEF
+      // Always-true (ZF=1) `div`-based opaque predicate: survives pure-int `EvalWalk` SMT proving
+      // so `rax = MergePhi(0, r8)` stays opaque in `EvalWalk`, producing 1 open site with opaque
+      // `[vmctx + 0x200]`, then folds after LLVM `fold_opaque_predicates`!
+      emit_postwalk_opaque_zf1(entry);
       emit({0xB8, 0x00, 0x00, 0x00, 0x00});  // mov eax, 0 (preserves ZF!)
-      emit({0x75, 0x05});                    // jne +5 (skip `mov rax, r8; jmp +0`)
+      emit({0x74, 0x05});                    // jz +5 (skip `mov rax, r8; jmp +0`)
       emit({0x4C, 0x89, 0xC0});              // mov rax, r8
       emit({0xEB, 0x00});                    // jmp join (force separate merge block)
       emit(
@@ -3311,5 +3312,177 @@ TEST(Phase4VMDevirtTest, UserArenaSymbolicStoreInvalidationAndMemBundleRecovery)
       emit({0x48, 0x81, 0xC4, 0x00, 0x02, 0x00, 0x00, 0xC3});  // add rsp, 0x200; ret
       run_case(c, false, "stack_subpiece_unbounded");
     }
+  }
+}
+
+TEST(ConcolicSoundnessTest, AssumeIsolatedArenaPreservedAcrossBoundedCallerStackSlack) {
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
+
+  auto emit_u64 = [](std::vector<uint8_t>& c, uint64_t v) {
+    for (int i = 0; i < 8; ++i)
+      c.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+  };
+  auto run_case = [&](karyo::VA arena_va, bool assume_isolated, bool expect_preserved, const char* tag) {
+    // Store 0x4444 to [arena_va + 0x10], perform bounded byte write [rsp + zext(cl) + 0x200]
+    // (exceeds `stk_guard_hi = stack_top + 0x228` by 0xd7 bytes, inside `kMaxStackBoundSpan`),
+    // then reload [arena_va + 0x10].
+    std::vector<uint8_t> c;
+    auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+    emit({0x48, 0xBB});  // movabs rbx, arena_va
+    emit_u64(c, arena_va);
+    emit({0x48, 0xC7, 0x43, 0x10, 0x44, 0x44, 0x00, 0x00});  // mov qword [rbx+0x10], 0x4444
+    emit({0x48, 0x0F, 0xB6, 0xC1});                          // movzx rax, cl
+    emit({0xC6, 0x84, 0x04, 0x00, 0x02, 0x00, 0x00, 0x2A});  // mov byte [rsp+rax+0x200], 0x2a
+    emit({0x48, 0x8B, 0x43, 0x10});                          // mov rax, [rbx+0x10]
+    emit({0xC3});                                            // ret
+
+    auto pe = build_vm_pe64(c, std::vector<uint8_t>(0x1000, 0));
+    auto img = karyo::PEImage::load_bytes(pe, tag);
+    ASSERT_NE(img, nullptr) << tag;
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = tag;
+    opts.num_args = 1;
+    opts.fresh_stack = true;
+    opts.memory.arenas.push_back(karyo::MemoryArenaSpec{"vmctx", arena_va, 0x100, false, assume_isolated});
+    opts.post_opt.level = karyo::ConcolicOptLevel::None;
+
+    auto res = ex.explore(ov, opts);
+    ASSERT_NE(res.module, nullptr) << tag;
+    const std::string raw_ir = res.module->to_ir_string();
+    if (expect_preserved) {
+      EXPECT_NE(raw_ir.find("ret i64 17476"), std::string::npos) << tag << "\n" << raw_ir;
+    } else {
+      EXPECT_EQ(raw_ir.find("ret i64 17476"), std::string::npos) << tag << "\n" << raw_ir;
+    }
+  };
+
+  karyo::ConcolicOptions defaults;
+  run_case(0x140002000ULL, /*assume_isolated=*/true, /*expect_preserved=*/true, "isolated_caller_slack_preserved");
+  run_case(0x140002000ULL, /*assume_isolated=*/false, /*expect_preserved=*/false, "non_isolated_fails_closed");
+  // Even with `assume_isolated=true`, an arena physically overlapping the slack window must fail closed.
+  run_case(defaults.stack_top + 0x280ULL, /*assume_isolated=*/true, /*expect_preserved=*/false,
+           "overlapping_slack_fails_closed");
+}
+
+TEST(ConcolicSoundnessTest, CBranchFoldsOpaqueMbaAndCarryPredicatesInWalk) {
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
+
+  auto run_raw = [&](const std::vector<uint8_t>& code, const char* tag) -> std::string {
+    auto pe = build_vm_pe64(code, {0});
+    auto img = karyo::PEImage::load_bytes(pe, tag);
+    EXPECT_NE(img, nullptr) << tag;
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = tag;
+    opts.num_args = 2;
+    opts.post_opt.level = karyo::ConcolicOptLevel::None;
+    auto res = ex.explore(ov, opts);
+    EXPECT_NE(res.module, nullptr) << tag;
+    return res.module ? res.module->to_ir_string() : std::string();
+  };
+
+  // 1. Always-false carry: `add(~rcx, rcx)` never sets CF -> `jc dead` folds in-walk.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x89, 0xC8,              // mov rax, rcx
+        0x48, 0xF7, 0xD0,              // not rax
+        0x48, 0x01, 0xC8,              // add rax, rcx
+        0x72, 0x06,                    // jc +6 (dead)
+        0xB8, 0x34, 0x12, 0x00, 0x00,  // mov eax, 0x1234
+        0xC3,                          // ret
+        0xB8, 0xAD, 0xDE, 0x00, 0x00,  // mov eax, 0xdead
+        0xC3,                          // ret
+    };
+    const std::string ir = run_raw(code, "cbranch_opaque_carry");
+    EXPECT_NE(ir.find("ret i64 4660"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("57005"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("br i1"), std::string::npos) << ir;
+  }
+
+  // 2. Always-true MBA identity: `(rcx ^ rdx) + 2*(rcx & rdx) == rcx + rdx` -> `je live` folds in-walk.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x89, 0xC8,              // mov rax, rcx
+        0x48, 0x31, 0xD0,              // xor rax, rdx
+        0x49, 0x89, 0xC8,              // mov r8, rcx
+        0x49, 0x21, 0xD0,              // and r8, rdx
+        0x4D, 0x01, 0xC0,              // add r8, r8
+        0x4C, 0x01, 0xC0,              // add rax, r8
+        0x4C, 0x8D, 0x0C, 0x11,        // lea r9, [rcx + rdx]
+        0x4C, 0x39, 0xC8,              // cmp rax, r9
+        0x74, 0x06,                    // je +6 (always taken)
+        0xB8, 0xEF, 0xBE, 0x00, 0x00,  // mov eax, 0xbeef
+        0xC3,                          // ret
+        0xB8, 0x78, 0x56, 0x00, 0x00,  // mov eax, 0x5678
+        0xC3,                          // ret
+    };
+    const std::string ir = run_raw(code, "cbranch_opaque_mba_eq");
+    EXPECT_NE(ir.find("ret i64 22136"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("48879"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("br i1"), std::string::npos) << ir;
+  }
+
+  // 3. Adversarial negative: genuinely symbolic `cmp rcx, rdx; je` must keep both paths.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x39, 0xD1,              // cmp rcx, rdx
+        0x74, 0x06,                    // je +6
+        0xB8, 0x11, 0x11, 0x00, 0x00,  // mov eax, 0x1111
+        0xC3,                          // ret
+        0xB8, 0x22, 0x22, 0x00, 0x00,  // mov eax, 0x2222
+        0xC3,                          // ret
+    };
+    const std::string ir = run_raw(code, "cbranch_symbolic_preserved");
+    EXPECT_NE(ir.find("br i1"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("4369"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("8738"), std::string::npos) << ir;
+  }
+
+  // 4. `ForkTrigger::Setcc` sibling coverage: provably-constant opaque carry `setc al` must skip
+  //    `MidBlockFork` (no `br i1`), whereas genuinely symbolic `cmp rcx, rdx; sete al` still forks.
+  auto run_setcc = [&](const std::vector<uint8_t>& code, const char* tag) -> std::string {
+    auto pe = build_vm_pe64(code, {0});
+    auto img = karyo::PEImage::load_bytes(pe, tag);
+    EXPECT_NE(img, nullptr) << tag;
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = tag;
+    opts.num_args = 2;
+    opts.fork_policy.triggers = static_cast<uint8_t>(karyo::ConcolicOptions::ForkTrigger::Setcc);
+    opts.post_opt.level = karyo::ConcolicOptLevel::None;
+    auto res = ex.explore(ov, opts);
+    EXPECT_NE(res.module, nullptr) << tag;
+    return res.module ? res.module->to_ir_string() : std::string();
+  };
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x89, 0xC8,  // mov rax, rcx
+        0x48, 0xF7, 0xD0,  // not rax
+        0x48, 0x01, 0xC8,  // add rax, rcx (CF == 0 always)
+        0x0F, 0x92, 0xC0,  // setc al
+        0x0F, 0xB6, 0xC0,  // movzx eax, al
+        0xC3,              // ret
+    };
+    const std::string ir = run_setcc(code, "setcc_opaque_carry_no_fork");
+    EXPECT_EQ(ir.find("br i1"), std::string::npos) << ir;
+  }
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x39, 0xD1,  // cmp rcx, rdx
+        0x0F, 0x94, 0xC0,  // sete al
+        0x0F, 0xB6, 0xC0,  // movzx eax, al
+        0xC3,              // ret
+    };
+    const std::string ir = run_setcc(code, "setcc_symbolic_still_forks");
+    EXPECT_NE(ir.find("br i1"), std::string::npos) << ir;
   }
 }

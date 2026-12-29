@@ -1683,11 +1683,17 @@ void BlockEvaluator::invalidate_symbolic_store_mem(const EvalVal& addr, uint32_t
           }
         }
       }
-      if (opts.fresh_stack && (ar_hi <= stk_lo || ar_lo >= stk_guard_hi) && stk_guard_hi - stk_lo >= sz) {
-        std::vector<std::pair<VA, VA>> tmp;
-        if (try_bound_stack_store_ranges(ctx_.graph, addr.id, sz, ctx_.stack_base_val, stk_lo, stk_guard_hi - (sz - 1),
-                                         pbits, tmp)) {
-          return false;
+      if (opts.fresh_stack) {
+        const VA stk_hi_bound =
+            assume_isolated
+                ? ((stk_guard_hi <= pmask - kMaxStackBoundSpan) ? (stk_guard_hi + kMaxStackBoundSpan) : pmask)
+                : stk_guard_hi;
+        if ((ar_hi <= stk_lo || ar_lo >= stk_hi_bound) && stk_hi_bound > stk_lo && stk_hi_bound - stk_lo >= sz) {
+          std::vector<std::pair<VA, VA>> tmp;
+          if (try_bound_stack_store_ranges(ctx_.graph, addr.id, sz, ctx_.stack_base_val, stk_lo,
+                                           stk_hi_bound - (sz - 1), pbits, tmp)) {
+            return false;
+          }
         }
       }
     }

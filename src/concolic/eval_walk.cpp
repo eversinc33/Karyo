@@ -595,10 +595,13 @@ void EvalWalk::clear_outgoing_edges(uint32_t from_id) {
   }
 }
 
-bool EvalWalk::can_reach(uint32_t src_id, uint32_t dst_id, size_t max_visit) const {
-  if (src_id == dst_id) return true;
+EvalWalk::ReachResult EvalWalk::can_reach_bounded(uint32_t src_id, uint32_t dst_id, size_t max_visit) const {
   const size_t n_nodes = nodes_.size();
-  if (src_id >= n_nodes || dst_id >= n_nodes) return false;
+  if (src_id >= n_nodes || dst_id >= n_nodes || nodes_[src_id].dead || nodes_[dst_id].dead) {
+    return ReachResult::No;
+  }
+  if (src_id == dst_id) return ReachResult::Yes;
+  if (nodes_[src_id].outgoing.empty()) return ReachResult::No;
   if (reach_gen_.size() < n_nodes) reach_gen_.resize(n_nodes, 0);
   if (++reach_epoch_ == 0) {
     std::fill(reach_gen_.begin(), reach_gen_.end(), 0);
@@ -610,11 +613,11 @@ bool EvalWalk::can_reach(uint32_t src_id, uint32_t dst_id, size_t max_visit) con
   reach_gen_[src_id] = gen;
   size_t head = 0;
   size_t visited = 1;
-  while (head < reach_q_.size() && visited <= max_visit) {
+  while (head < reach_q_.size()) {
+    if (visited > max_visit) return ReachResult::Unknown;
     const uint32_t cur = reach_q_[head++];
-    if (nodes_[cur].dead) continue;
     for (uint32_t nxt : nodes_[cur].outgoing) {
-      if (nxt == dst_id) return true;
+      if (nxt == dst_id) return ReachResult::Yes;
       if (nxt < n_nodes && !nodes_[nxt].dead && reach_gen_[nxt] != gen) {
         reach_gen_[nxt] = gen;
         reach_q_.push_back(nxt);
@@ -622,7 +625,11 @@ bool EvalWalk::can_reach(uint32_t src_id, uint32_t dst_id, size_t max_visit) con
       }
     }
   }
-  return false;
+  return ReachResult::No;
+}
+
+bool EvalWalk::can_reach(uint32_t src_id, uint32_t dst_id, size_t max_visit) const {
+  return can_reach_bounded(src_id, dst_id, max_visit) == ReachResult::Yes;
 }
 
 bool EvalWalk::can_reach_nontrivial(uint32_t src_id, uint32_t dst_id, size_t max_visit) const {
@@ -688,9 +695,10 @@ uint32_t EvalWalk::compute_from_ancestors(uint32_t from_id, bool& out_has_ext_ca
 }
 
 bool EvalWalk::is_post_call_divergent_reentry(uint32_t cand_id, uint32_t from_id, const EvalState& st_cur,
-                                              const WalkPathMeta& meta_cur, uint32_t from_anc_gen,
-                                              bool from_anc_has_ext_call) const {
+                                              const WalkPathMeta& meta_cur, uint32_t& from_anc_gen,
+                                              bool& from_anc_has_ext_call) const {
   if (external_calls_ == 0 || cand_id == from_id) return false;
+  if (from_anc_gen != 0 && !from_anc_has_ext_call) return false;
   const size_t n_nodes = nodes_.size();
   if (cand_id >= n_nodes || from_id >= n_nodes) return false;
   const WalkNode& cn = nodes_[cand_id];
@@ -702,11 +710,13 @@ bool EvalWalk::is_post_call_divergent_reentry(uint32_t cand_id, uint32_t from_id
 
   // Only candidates that can reach `from_id` can form a cycle on merge.
   if (from_anc_gen != 0) {
+    if (cand_id >= from_anc_gen_.size() || from_anc_gen_[cand_id] != from_anc_gen) return false;
+  } else {
+    if (can_reach_bounded(cand_id, from_id, /*max_visit=*/128) == ReachResult::No) return false;
+    from_anc_gen = compute_from_ancestors(from_id, from_anc_has_ext_call);
     if (!from_anc_has_ext_call || cand_id >= from_anc_gen_.size() || from_anc_gen_[cand_id] != from_anc_gen) {
       return false;
     }
-  } else if (!can_reach(cand_id, from_id, n_nodes)) {
-    return false;
   }
 
   // Mark every live node that can reach `cand_id` (`rev_reach_gen_ == rev_gen`). Any external
@@ -1438,17 +1448,24 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
   const bool has_indirect_xfer = env_.get_or_lift_block(next_addr).has_indirect_transfer;
   const bool finite_indirect_on = opts.indirect.finite_domain;
 
-  // Lazily stamp all live ancestors of `from_id` once per `route_to_target` call so per-candidate
-  // cycle and post-call re-entry checks run in O(1).
+  // Fast-path reachability with a bounded forward BFS before falling back to lazily stamping all
+  // live ancestors of `from_id` once per `route_to_target` call.
   uint32_t from_anc_gen = 0;
   bool from_anc_has_ext_call = false;
-  auto can_reach_from = [&](uint32_t cand_id) -> bool {
+  auto ensure_from_ancestors = [&]() {
     if (from_anc_gen == 0) from_anc_gen = compute_from_ancestors(from_id, from_anc_has_ext_call);
+  };
+  auto can_reach_from = [&](uint32_t cand_id) -> bool {
+    if (from_anc_gen != 0) {
+      return cand_id < from_anc_gen_.size() && from_anc_gen_[cand_id] == from_anc_gen;
+    }
+    const ReachResult r = can_reach_bounded(cand_id, from_id, /*max_visit=*/128);
+    if (r == ReachResult::Yes) return true;
+    if (r == ReachResult::No) return false;
+    ensure_from_ancestors();
     return cand_id < from_anc_gen_.size() && from_anc_gen_[cand_id] == from_anc_gen;
   };
   auto check_post_call_reentry = [&](uint32_t cand_id) -> bool {
-    if (external_calls_ == 0 || cand_id == from_id) return false;
-    if (!can_reach_from(cand_id) || !from_anc_has_ext_call) return false;
     return is_post_call_divergent_reentry(cand_id, from_id, st_cur, meta_cur, from_anc_gen, from_anc_has_ext_call);
   };
 
