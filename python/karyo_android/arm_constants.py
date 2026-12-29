@@ -191,9 +191,22 @@ def analyze_constants(ops, marks, *, overlay=None, isa_mode=None, inline_depth=0
     facts = ConstantFacts({}, {}, set())
     if not any(op.opcode.name in ('BRANCHIND', 'CALLIND', 'LOAD', 'CALLOTHER') for op in ops):
         return facts
-    leaders = {0, len(ops)} | set(marks.values())
+    remaining = _MAX_WORK
+    instruction_marks = []
+    instruction = None
+    listed_starts = set(marks.values())
+    leaders = {0, len(ops)} | listed_starts
     for index, op in enumerate(ops):
         name = op.opcode.name
+        if inline_depth:
+            remaining -= 1
+            if remaining < 0:
+                raise ValueError('ARM indirect target analysis budget exceeded')
+            if name == 'IMARK':
+                instruction = index if marks.get(op.inputs[0].offset) == index else None
+            elif index in listed_starts:
+                instruction = None
+            instruction_marks.append(instruction)
         if name in CONTROL:
             leaders.add(index + 1)
         if name in ('BRANCH', 'CBRANCH', 'CALL'):
@@ -211,7 +224,6 @@ def analyze_constants(ops, marks, *, overlay=None, isa_mode=None, inline_depth=0
     queued = {0}
     discovered = {}
     targets = facts.indirect
-    remaining = _MAX_WORK
 
     while pending:
         start = pending.popleft()
@@ -233,6 +245,15 @@ def analyze_constants(ops, marks, *, overlay=None, isa_mode=None, inline_depth=0
                 if (isa_mode is not None and isa_mode[1] in (0, 1) and is_mode_effect(op)
                         and _read(env, isa_mode[0]) == frozenset({isa_mode[1]})):
                     facts.mode_effects.add(index)
+                elif (inline_depth and isa_mode is not None and isa_mode[1] in (0, 1)
+                      and is_mode_effect(op) and _read(env, isa_mode[0]) in (None, frozenset({0, 1}))
+                      and ops[end - 1].opcode.name == 'RETURN'
+                      and instruction_marks[index] is not None
+                      and instruction_marks[index] == instruction_marks[end - 1]
+                      and () not in contexts[start]):
+                    # A matched return forwards current callee integers. This
+                    # does not prove TB or authorize any fixed-ISA control edge.
+                    pass
                 else:
                     env.clear()
             elif name not in CONTROL:
@@ -295,7 +316,10 @@ def analyze_constants(ops, marks, *, overlay=None, isa_mode=None, inline_depth=0
             elif name == 'RETURN' and stack:
                 transfers = [(ends[stack[-1]], stack[:-1], env)]
             else:
-                transfers = [(dest, stack, {} if name in ('CALL', 'CALLIND') and dest == end else env)
+                # An unmodeled callee cannot return using an enclosing call's
+                # context. Its continuation still loses all integer facts.
+                transfers = [(dest, () if inline_depth and name in ('CALL', 'CALLIND') and dest != end else stack,
+                              {} if name in ('CALL', 'CALLIND') and dest == end else env)
                              for dest in sorted(s for s in successors if s in ends)]
             for dest, next_stack, outgoing in transfers:
                 current = incoming.get(dest)
