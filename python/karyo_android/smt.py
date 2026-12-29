@@ -274,6 +274,11 @@ def _encode(fn, z3, max_paths=64, inputs=None):
                     env[dest] = count
                 continue
             if opcode in _BIN:
+                flags = set()
+                if opcode == 'add':
+                    while rest.startswith(('nuw ', 'nsw ')):
+                        flag, rest = rest.split(None, 1)
+                        flags.add(flag)
                 typ, operands = rest.split(None, 1)
                 left, right = _split_args(operands)
                 width = _parse_type(typ)
@@ -286,7 +291,14 @@ def _encode(fn, z3, max_paths=64, inputs=None):
                     if opcode in ('sdiv', 'srem'):
                         defined.append((tuple(constraints), z3.Not(z3.And(a == (1 << (width - 1)), b == -1))))
                 fn_op = _BIN[opcode]
-                env[dest] = fn_op(z3, a, b) if opcode in _Z3_BIN else fn_op(a, b)
+                result = fn_op(z3, a, b) if opcode in _Z3_BIN else fn_op(a, b)
+                for flag in sorted(flags):
+                    extend = z3.ZeroExt if flag == 'nuw' else z3.SignExt
+                    # One extra bit represents the exact sum of either pair of
+                    # input ranges. Check promises before filtering return values.
+                    exact = fn_op(extend(1, a), extend(1, b))
+                    defined.append((tuple(constraints), exact == extend(1, result)))
+                env[dest] = result
                 continue
             raise ValueError(f'unsupported LLVM instruction: {line}')
         if terminated:

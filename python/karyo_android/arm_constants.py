@@ -91,8 +91,31 @@ def _fold(op, args):
     return None
 
 
+def _masked_values(masks, bits):
+    """Cover an unknown integer AND each proven mask without guessing a range."""
+    values, work = set(), 0
+    width_mask = (1 << bits) - 1
+    for number in sorted(masks):
+        mask = number & width_mask
+        candidate = mask
+        while True:
+            work += 1
+            values.add(candidate)
+            if len(values) > _MAX_VALUES:
+                return None, work
+            if candidate == 0:
+                break
+            candidate = (candidate - 1) & mask
+    return frozenset(values), work
+
+
 def _evaluate(op, args):
-    if op.output is None or not args or len(args) > 2 or any(arg is None for arg in args):
+    if op.output is None or not args or len(args) > 2:
+        return None, 0
+    if any(arg is None for arg in args):
+        if op.opcode.name == 'INT_AND' and len(args) == 2 and args.count(None) == 1:
+            masks = next(arg for arg in args if arg is not None)
+            return _masked_values(masks, op.output.size * 8)
         return None, 0
     values, work = set(), 0
     mask = (1 << (op.output.size * 8)) - 1

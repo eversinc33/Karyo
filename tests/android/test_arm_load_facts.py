@@ -81,12 +81,13 @@ def test_address_set_limit_is_checked_before_collapsing_duplicate_table_values(c
         assert facts.loads == {} and facts.indirect == {}
 
 
-def test_unknown_masked_arguments_do_not_become_guessed_table_indexes():
+def test_masked_addresses_are_not_rounded_to_assumed_table_entry_boundaries():
     ops, marks = program([(100, [op('INT_AND', UNKNOWN, var('const', 1), output=S),
                                 op('INT_ADD', S, var('const', 0x1000), output=S),
                                 load(), op('BRANCHIND', R)])])
     facts = analyze_constants(ops, marks, overlay=READ_ONLY)
-    assert facts.loads == {} and facts.indirect == {}
+    assert facts.loads == {3: ((0x1000, 160), (0x1001, 0xaa00000000000000))}
+    assert facts.indirect == {}
 
 
 def test_unknown_incoming_address_invalidates_an_otherwise_valid_table_load():
