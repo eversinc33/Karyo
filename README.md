@@ -56,6 +56,8 @@ or
 
 [examples](examples/) contains Karyo-script examples.
 
+### Showcase
+
 Devirtualized Tencent VM DriverEntry for ACE:
 
 ![](./docs/tvm.jpeg)
@@ -63,6 +65,10 @@ Devirtualized Tencent VM DriverEntry for ACE:
 VMP Ultimate 3.12 switch case with globals:
 
 ![](./docs/vmp.jpeg)
+
+VMP Un-mutation:
+
+![](./docs/mutate.png)
 
 ### Disclaimer
 
