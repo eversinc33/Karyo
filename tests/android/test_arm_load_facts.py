@@ -125,7 +125,7 @@ def test_a_late_valid_backedge_extends_load_and_indirect_alternatives_together()
 
 
 @pytest.mark.parametrize('indirect', [False, True])
-def test_calls_invalidate_table_pointer_facts_at_callee_and_continuation(indirect):
+def test_calls_preserve_callee_table_facts_but_invalidate_continuation(indirect):
     call = op('CALLIND', R) if indirect else op('CALL', var('ram', 180))
     ops, marks = program([
         (100, [op('COPY', var('const', 0x1000), output=S),
@@ -135,8 +135,9 @@ def test_calls_invalidate_table_pointer_facts_at_callee_and_continuation(indirec
         (180, [load(), op('BRANCHIND', R)]),
     ])
     facts = analyze_constants(ops, marks, overlay=READ_ONLY)
-    assert facts.loads == {}
+    assert facts.loads == {marks[180] + 1: ((0x1000, 160),)}
     expected = {marks[100] + 3: (marks[180],)} if indirect else {}
+    expected[marks[180] + 2] = (marks[160],)
     assert facts.indirect == expected
 
 

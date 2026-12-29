@@ -246,8 +246,10 @@ def analyze_constants(ops, marks, *, overlay=None):
         else:
             successors = {end}
 
-        outgoing = {} if name in ('CALL', 'CALLIND') else env
         for dest in sorted(s for s in successors if s in ends):
+            # Pass known inputs to the callee, never through an unmodeled return.
+            # A target that is also the continuation must remain unknown.
+            outgoing = {} if name in ('CALL', 'CALLIND') and dest == end else env
             current = incoming.get(dest)
             remaining -= _weight(outgoing) + (_weight(current) if current is not None else 0)
             if remaining < 0:

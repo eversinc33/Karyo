@@ -102,7 +102,7 @@ def test_operand_combinations_are_exhaustive_or_wholly_unknown(left, right, targ
 
 
 @pytest.mark.parametrize('call', [op('CALL', var('ram', 5000)), op('CALLIND', S)])
-def test_calls_kill_finite_facts_at_both_callee_and_continuation(call):
+def test_calls_pass_finite_facts_to_callee_not_continuation(call):
     ops, marks = program(_choices(1000, 2000, R, [4000, 4016]) + [
         (2000, [op('COPY', var('const', 5000), output=S), call]),
         (3000, [op('BRANCHIND', R)]),
@@ -111,6 +111,7 @@ def test_calls_kill_finite_facts_at_both_callee_and_continuation(call):
         (5000, [op('BRANCHIND', R)]),
     ])
     expected = {marks[2000] + 2: (marks[5000],)} if call.opcode.name == 'CALLIND' else {}
+    expected[marks[5000] + 1] = (marks[4000], marks[4016])
     assert analyze_constants(ops, marks).indirect == expected
 
 

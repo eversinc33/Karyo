@@ -160,7 +160,7 @@ def test_mask_derived_unique_values_live_only_within_the_current_instruction(cro
 
 
 @pytest.mark.parametrize('call_kind', ['CALL', 'CALLIND', 'CALLOTHER'])
-def test_calls_revoke_mask_derived_values_in_callee_and_continuation(call_kind):
+def test_call_edges_preserve_mask_facts_only_for_callees(call_kind):
     call = op(call_kind, S) if call_kind == 'CALLIND' else op(call_kind, var('ram', 180))
     ops, marks = program([
         (100, [op('INT_AND', UNKNOWN, var('const', 5), output=R),
@@ -169,6 +169,8 @@ def test_calls_revoke_mask_derived_values_in_callee_and_continuation(call_kind):
         (180, [op('BRANCHIND', R)]),
     ] + [(value, [op('RETURN', UNKNOWN)]) for value in (0, 1, 4, 5)])
     expected = {marks[100] + 3: (marks[180],)} if call_kind == 'CALLIND' else {}
+    if call_kind in ('CALL', 'CALLIND'):
+        expected[marks[180] + 1] = tuple(marks[value] for value in (0, 1, 4, 5))
     assert analyze_constants(ops, marks).indirect == expected
 
 

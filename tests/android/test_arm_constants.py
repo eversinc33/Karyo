@@ -134,7 +134,7 @@ def test_unique_temporaries_do_not_survive_an_instruction_boundary():
 
 
 @pytest.mark.parametrize('indirect', [False, True])
-def test_calls_invalidate_callee_and_continuation(indirect):
+def test_calls_preserve_callee_facts_but_invalidate_continuation(indirect):
     call = op('CALLIND', S) if indirect else op('CALL', var('ram', 180))
     ops, marks = program([
         (100, [op('COPY', var('const', 160), output=R),
@@ -144,6 +144,7 @@ def test_calls_invalidate_callee_and_continuation(indirect):
         (180, [op('BRANCHIND', R)]),
     ])
     expected = {marks[100] + 3: (marks[180],)} if indirect else {}
+    expected[marks[180] + 1] = (marks[160],)
     assert analyze_constants(ops, marks).indirect == expected
 
 
