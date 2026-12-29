@@ -563,6 +563,12 @@ class WalkHotVa:
     total_revisits: Final[int]
     max_splits: Final[int]
     is_loop_header: Final[bool]
+    dominant_key_dim: Final[str]
+    distinct_vpc: Final[int]
+    out_of_image_vpc_nodes: Final[int]
+    zero_vpc_nodes: Final[int]
+    key_dim_counts: Final[Dict[str, int]]
+    sample_vpcs: Final[Tuple[int, ...]]
 
 
 class WalkLoopHeaderInfo:
@@ -570,6 +576,7 @@ class WalkLoopHeaderInfo:
     revisit_count: Final[int]
     widened_regs: Final[List[str]]
     widened_stack_slots: Final[int]
+    candidate_vips: Final[List[str]]
 
 
 class WalkExternalCallSummary:

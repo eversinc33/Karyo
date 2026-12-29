@@ -797,6 +797,7 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
   // ConcolicBudgetSpec
   nb::object bud = cfg.attr("budgets");
   opts.budgets.max_nodes = nb::cast<uint32_t>(bud.attr("max_nodes"));
+  opts.budgets.max_nodes_per_va = nb::cast<uint32_t>(bud.attr("max_nodes_per_va"));
   opts.budgets.max_node_revisits = nb::cast<uint32_t>(bud.attr("max_node_revisits"));
   opts.budgets.max_node_splits = nb::cast<uint32_t>(bud.attr("max_node_splits"));
   opts.budgets.max_concrete_loop_iters = nb::cast<uint32_t>(bud.attr("max_concrete_loop_iters"));
@@ -1943,14 +1944,28 @@ NB_MODULE(_karyo_native, m) {
       .def_ro("node_count", &karyo::WalkHotVa::node_count)
       .def_ro("total_revisits", &karyo::WalkHotVa::total_revisits)
       .def_ro("max_splits", &karyo::WalkHotVa::max_splits)
-      .def_ro("is_loop_header", &karyo::WalkHotVa::is_loop_header);
+      .def_ro("is_loop_header", &karyo::WalkHotVa::is_loop_header)
+      .def_prop_ro("dominant_key_dim", [](const karyo::WalkHotVa& h) { return py_str_lossy(h.dominant_key_dim); })
+      .def_ro("distinct_vpc", &karyo::WalkHotVa::distinct_vpc)
+      .def_ro("out_of_image_vpc_nodes", &karyo::WalkHotVa::out_of_image_vpc_nodes)
+      .def_ro("zero_vpc_nodes", &karyo::WalkHotVa::zero_vpc_nodes)
+      .def_prop_ro("key_dim_counts",
+                   [](const karyo::WalkHotVa& h) {
+                     nb::dict d;
+                     for (const auto& [k, v] : h.key_dim_counts)
+                       d[py_str_lossy(k)] = v;
+                     return d;
+                   })
+      .def_prop_ro("sample_vpcs", [](const karyo::WalkHotVa& h) { return vec_to_tuple(h.sample_vpcs); });
 
   nb::class_<karyo::WalkLoopHeaderInfo>(m, "WalkLoopHeaderInfo")
       .def_ro("va", &karyo::WalkLoopHeaderInfo::va)
       .def_ro("revisit_count", &karyo::WalkLoopHeaderInfo::revisit_count)
       .def_prop_ro("widened_regs",
                    [](const karyo::WalkLoopHeaderInfo& h) { return vec_str_lossy_to_list(h.widened_regs); })
-      .def_ro("widened_stack_slots", &karyo::WalkLoopHeaderInfo::widened_stack_slots);
+      .def_ro("widened_stack_slots", &karyo::WalkLoopHeaderInfo::widened_stack_slots)
+      .def_prop_ro("candidate_vips",
+                   [](const karyo::WalkLoopHeaderInfo& h) { return vec_str_lossy_to_list(h.candidate_vips); });
 
   nb::class_<karyo::WalkExternalCallSummary>(m, "WalkExternalCallSummary")
       .def_ro("target_va", &karyo::WalkExternalCallSummary::target_va)

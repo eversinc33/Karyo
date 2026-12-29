@@ -922,6 +922,8 @@ class EvalWalk {
   uint32_t split_cap_hits() const { return split_cap_hits_; }
   uint32_t revisit_cap_hits() const { return revisit_cap_hits_; }
   uint32_t max_nodes_hits() const { return max_nodes_hits_; }
+  /// Re-enqueues live `max_nodes_per_va_cap` nodes if `budgets.max_nodes_per_va` was raised/disabled.
+  uint32_t reopen_per_va_capped();
   bool vip_symbolized() const { return vip_symbolized_; }
   VA first_vip_lost_va() const { return first_vip_lost_va_; }
   VA first_rsp_lost_va() const { return first_rsp_lost_va_; }
@@ -1084,6 +1086,7 @@ class EvalWalk {
   uint32_t split_cap_hits_ = 0;
   uint32_t revisit_cap_hits_ = 0;
   uint32_t max_nodes_hits_ = 0;
+  std::unordered_map<VA, uint32_t> nodes_per_va_;
   bool vip_symbolized_ = false;
   VA first_vip_lost_va_ = 0;
   VA first_rsp_lost_va_ = 0;
@@ -1091,5 +1094,8 @@ class EvalWalk {
   std::vector<ConcolicUnresolvedSite> max_nodes_unresolved_;
   std::unordered_map<VA, std::vector<VA>> resolved_indirect_;
 };
+
+ConcolicWalkProfile build_walk_profile(const EvalWalk& walk, const EvalWalkEnv& env, const ConcolicReport& rep,
+                                       const std::vector<uint8_t>& reachable, bool hit_refine_block_cap);
 
 }  // namespace karyo::concolic

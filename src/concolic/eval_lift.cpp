@@ -811,7 +811,7 @@ class DirectSsaLifter {
       bb_dom_depth_[bb] = static_cast<uint64_t>(node_dom_depth_.at(nid)) << 24;
       node_id_to_bname_[nid] = bb->getName().str();
 
-      if (walk_.is_pending(nid)) continue;
+      if (walk_.is_pending(nid) || (!n.evaluated && n.term.kind == WalkTerminator::Kind::Unexplored)) continue;
       llvm::IRBuilder<> pb(bb);
       for (const WalkMerge& m : n.merges) {
         const unsigned mbits = graph_.bits(m.phi_value);

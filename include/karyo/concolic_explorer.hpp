@@ -330,14 +330,13 @@ struct ConcolicMemorySpec {
   std::vector<MemoryArenaSpec> arenas;
 };
 
-/// Configures exploration node, revisit, and loop-split budgets.
+/// Exploration node, per-VA, revisit, and loop-split budgets.
 struct ConcolicBudgetSpec {
   uint32_t max_nodes = 25000;
+  uint32_t max_nodes_per_va = 0;  ///< Optional fail-fast per-VA block-entry node cap (0 = disabled).
   uint32_t max_node_revisits = 16;
   uint32_t max_node_splits = 64;
-  /// Separate split budget for loops whose incoming state has no symbolic registers/memory
-  /// (e.g., 500–2,000 iteration VM handler-table relocation loops).
-  uint32_t max_concrete_loop_iters = 2048;
+  uint32_t max_concrete_loop_iters = 2048;  ///< Separate split cap for fully concrete loops.
 };
 
 /// Configures indirect-target enumeration and RSP recovery.
@@ -370,33 +369,14 @@ struct ConcolicIndirectSpec {
   bool refine_fold_luts = false;
 };
 
-/// Configures post-exploration IR lowering, arena attachment, and LLVM optimization passes.
+/// Post-exploration IR lowering, arena attachment, and LLVM optimization passes.
 struct ConcolicPostOptSpec {
-  /// Optimization level: `Full` (default, 3-round SROA/GVN/MBA/O3), `Minimal` (fast arena promotion,
-  /// lightweight register SROA, stack localization, and single-pass cleanup or custom `pipeline`),
-  /// `RegsOnly` (lightweight `sroa,simplifycfg` on direct-SSA IR without algebraic/O3 passes), or
-  /// `None` (raw lifted IR).
-  ConcolicOptLevel level = ConcolicOptLevel::Full;
-  /// Optional custom Round-3 pass pipeline (empty = default
-  /// `cleanup_split_phis,default<O3>,mba_simplify,flag_compare_fold,branch_cond_prop,finite_set_prop,adce`).
-  std::string pipeline;
-  /// Runs Trail of Bits CoBRA MBA simplification during Round 2 optimization.
+  ConcolicOptLevel level = ConcolicOptLevel::Full;  ///< Full | Minimal | RegsOnly | None.
+  std::string pipeline;                             ///< Optional custom Round-3 pass pipeline (empty = default).
   bool run_cobra_mba = false;
-  /// Defers `instcombine` (using `instsimplify` in Round 1) until after arena unanchoring,
-  /// stack forwarding, dead-store elimination, and a pre-GVN `FoldLutsPass` (`fold_luts`) loop,
-  /// then runs `fold_luts` once more after Round-3 scalar `default<O3>` (when
-  /// `level == ConcolicOptLevel::Full`), preventing `instcombine` PHI-load sinking and GVN PRE
-  /// `phi ptr addrspace(1)` from obscuring constant-overlay LUT cones while avoiding scanning
-  /// unforwarded dead stack loads.
-  bool fold_luts_before_gvn = false;
-  /// Anchor arena allocas across Round-1 SROA and re-home dynamic arena-derived `addrspace(1)`
-  /// accesses (e.g. `rep stosb` or indexed stack buffers) onto their arena allocas.
-  bool attach_dynamic_arena_accesses = true;
-  /// When true, retain internal `"karyo.ret"` / `"karyo.rsp"` / `"karyo.regs"` / `"karyo.mem"`
-  /// operand bundles on open indirect transfer sites in the returned IR so caller-side optimization
-  /// passes can simplify predicates before passing the module back to `resume(resume_ir=...)`.
-  /// Strip them before final emission with `passes::strip_site_bundles` (`"strip_site_bundles"`).
-  bool keep_site_bundles = false;
+  bool fold_luts_before_gvn = false;          ///< Defer instcombine and run pre/post-GVN fold_luts.
+  bool attach_dynamic_arena_accesses = true;  ///< Re-home dynamic arena-derived addrspace(1) accesses.
+  bool keep_site_bundles = false;             ///< Retain internal site operand bundles for resume().
 };
 
 struct ConcolicOptions {
@@ -532,21 +512,28 @@ struct UnknownApiDiagnostic {
   std::string message;
 };
 
-/// Per-VA hot-spot summary collected from the concolic walk graph.
+/// Per-VA hot-spot and `NodeKey` cardinality breakdown collected from the concolic walk graph.
 struct WalkHotVa {
   VA va = 0;
   uint32_t node_count = 0;
   uint32_t total_revisits = 0;
   uint32_t max_splits = 0;
   bool is_loop_header = false;
+  std::string dominant_key_dim;
+  uint32_t distinct_vpc = 0;
+  uint32_t out_of_image_vpc_nodes = 0;
+  uint32_t zero_vpc_nodes = 0;
+  std::map<std::string, uint32_t> key_dim_counts;
+  std::vector<uint64_t> sample_vpcs;
 };
 
-/// Loop-header widening telemetry collected from the concolic walk graph.
+/// Loop-header widening telemetry and candidate second-VM VIP hints.
 struct WalkLoopHeaderInfo {
   VA va = 0;
   uint32_t revisit_count = 0;
   std::vector<std::string> widened_regs;
   uint32_t widened_stack_slots = 0;
+  std::vector<std::string> candidate_vips;
 };
 
 /// Summary of external callees reached during concolic exploration.
@@ -560,7 +547,7 @@ struct WalkExternalCallSummary {
 
 /// Read-only walk hot-spot, loop-header, budget, and external-call profile attached to `ConcolicReport`.
 struct ConcolicWalkProfile {
-  /// "" | "max_nodes" | "max_node_revisits" | "max_node_splits" | "max_refine_blocks"
+  /// "" | "max_nodes_per_va" | "max_nodes" | "max_node_revisits" | "max_node_splits" | "max_refine_blocks"
   std::string budget_hit;
   VA budget_hit_va = 0;
   uint32_t total_live_nodes = 0;

@@ -1951,6 +1951,9 @@ void EvalWalk::prune_unreachable_nodes() {
     if (n.dead) continue;
     if (!reachable[nid]) {
       record_torn_down_expanded_site(n);
+      if (n.evaluated && n.key.is_block_entry()) {
+        if (auto it = nodes_per_va_.find(n.addr); it != nodes_per_va_.end() && it->second > 0) --it->second;
+      }
       n.dead = true;
       unqueue_node(nid);
       key_to_node_.erase(n.key);

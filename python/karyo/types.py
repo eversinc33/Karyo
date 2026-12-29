@@ -195,6 +195,7 @@ class ConcolicMemorySpec:
 @dataclass
 class ConcolicBudgetSpec:
     max_nodes: int = 25000
+    max_nodes_per_va: int = 0
     max_node_revisits: int = 16
     max_node_splits: int = 64
     max_concrete_loop_iters: int = 2048
@@ -377,6 +378,7 @@ class ConcolicConfig:
             },
             "budgets": {
                 "max_nodes": int(self.budgets.max_nodes),
+                "max_nodes_per_va": int(self.budgets.max_nodes_per_va),
                 "max_node_revisits": int(self.budgets.max_node_revisits),
                 "max_node_splits": int(self.budgets.max_node_splits),
                 "max_concrete_loop_iters": int(self.budgets.max_concrete_loop_iters),
@@ -491,6 +493,47 @@ class ConcolicResult:
     ) -> list[IndirectSiteBlocker]:
         """Classify why open `@karyo.jump_indirect`/`@karyo.call_indirect` sites in `self.ir` stalled."""
         return self.ir.diagnose_indirect_sites(overlay=overlay, site_id=site_id)
+
+    def diagnose_walk(self, *, max_hot: int = 5) -> str:
+        """Concise human-readable summary of budget hits, NodeKey explosion dimensions, and second-VM VIP hints."""
+        wp = self.walk_profile
+        lines = [
+            f"walk: nodes={self.nodes_emitted} live={wp.total_live_nodes if wp else self.unique_nodes} "
+            f"vstates={self.unique_vstates} widens={self.merge_widens} exits={self.vm_exits}"
+        ]
+        if wp and wp.budget_hit:
+            va_s = f" @ 0x{wp.budget_hit_va:x}" if wp.budget_hit_va else ""
+            lines.append(f"budget_hit: {wp.budget_hit}{va_s}")
+        if self.first_vip_lost_va or self.first_rsp_lost_va:
+            lost = []
+            if self.first_vip_lost_va:
+                lost.append(f"vip_lost=0x{self.first_vip_lost_va:x}")
+            if self.first_rsp_lost_va:
+                lost.append(f"rsp_lost=0x{self.first_rsp_lost_va:x}")
+            lines.append("state_loss: " + ", ".join(lost))
+        if wp:
+            for hv in [h for h in wp.hot_vas if h.node_count > 1 or h.total_revisits > 0][: max(0, max_hot)]:
+                dims = ", ".join(f"{k}={v}" for k, v in sorted(hv.key_dim_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+                parts = [f"0x{hv.va:x}: nodes={hv.node_count}"]
+                if hv.total_revisits:
+                    parts.append(f"revisits={hv.total_revisits}")
+                if hv.dominant_key_dim:
+                    parts.append(f"driver={hv.dominant_key_dim}")
+                if dims:
+                    parts.append(f"dims=({dims})")
+                if hv.out_of_image_vpc_nodes:
+                    samps = ", ".join(f"0x{v:x}" for v in hv.sample_vpcs)
+                    parts.append(f"out_of_image_vpc={hv.out_of_image_vpc_nodes}/{hv.node_count} [{samps}]")
+                elif hv.zero_vpc_nodes == hv.node_count and (hv.total_revisits > 0 or hv.max_splits > 0):
+                    parts.append("vpc=0_all")
+                lines.append("hot_va: " + " ".join(parts))
+            for lh in wp.loop_headers:
+                if lh.candidate_vips:
+                    lines.append(
+                        f"candidate_vip @ 0x{lh.va:x}: widened mapped VAs in {list(lh.candidate_vips)} "
+                        f"while vpc stayed constant (revisits={lh.revisit_count})"
+                    )
+        return "\n".join(lines)
 
     def resume(
         self,

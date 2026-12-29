@@ -245,6 +245,7 @@ add_library(karyo_concolic STATIC
   src/concolic/post_opt.cpp
   src/concolic/site_mem_bundle.cpp
   src/concolic/site_probe.cpp
+  src/concolic/walk_profile.cpp
   src/concolic/explorer.cpp
 )
 target_link_libraries(karyo_concolic

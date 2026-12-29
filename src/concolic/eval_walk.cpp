@@ -481,6 +481,9 @@ void EvalWalk::cleanup_dropped_successor(uint32_t seed_id) {
     if (n.dead) continue;
     if (n.incoming.empty()) {
       record_torn_down_expanded_site(n);
+      if (n.evaluated && n.key.is_block_entry()) {
+        if (auto it = nodes_per_va_.find(n.addr); it != nodes_per_va_.end() && it->second > 0) --it->second;
+      }
       n.dead = true;
       unqueue_node(nid);
       key_to_node_.erase(n.key);
@@ -838,9 +841,28 @@ void EvalWalk::continue_run() {
   drain_ready_queue();
 }
 
+uint32_t EvalWalk::reopen_per_va_capped() {
+  const uint32_t lim = env_.opts().budgets.max_nodes_per_va;
+  uint32_t reopened = 0;
+  for (WalkNode& n : nodes_) {
+    if (n.dead || n.evaluated || n.term.kind != WalkTerminator::Kind::Unexplored ||
+        n.term.unexplored_reason != "max_nodes_per_va_cap") {
+      continue;
+    }
+    if (lim == 0 || nodes_per_va_[n.addr] < lim) {
+      n.term = WalkTerminator{};
+      dirty_nodes_.insert(n.id);
+      enqueue_ready(n.id);
+      ++reopened;
+    }
+  }
+  return reopened;
+}
+
 void EvalWalk::drain_ready_queue() {
   max_nodes_unresolved_.clear();
   const uint32_t max_nodes = env_.opts().budgets.max_nodes;
+  const uint32_t max_nodes_per_va = env_.opts().budgets.max_nodes_per_va;
 
   auto flush_deferred_if_no_synthetic_pending = [&]() {
     if (deferred_dropped_succs_.empty()) return;
@@ -865,6 +887,16 @@ void EvalWalk::drain_ready_queue() {
     const uint32_t node_id = std::get<3>(top);
     queued_key_.erase(node_id);
     if (node_id >= nodes_.size() || nodes_[node_id].dead) continue;
+    if (max_nodes_per_va > 0 && nodes_[node_id].key.is_block_entry() && !nodes_[node_id].evaluated &&
+        nodes_per_va_[nodes_[node_id].addr] >= max_nodes_per_va) {
+      WalkNode& cap_n = nodes_[node_id];
+      cap_n.pending_rebuild = false;
+      cap_n.term.kind = WalkTerminator::Kind::Unexplored;
+      cap_n.term.unexplored_va = cap_n.addr;
+      cap_n.term.unexplored_reason = "max_nodes_per_va_cap";
+      dirty_nodes_.insert(node_id);
+      continue;
+    }
     evaluate_node(node_id);
   }
   if (ready_queue_.empty() && !deferred_dropped_succs_.empty()) {
@@ -947,7 +979,10 @@ void EvalWalk::evaluate_node(uint32_t node_id) {
     }
     n.domain_dirty = false;
     if (n.key.base.vpc != 0) seen_vpcs_.insert(n.key.base.vpc);
-    if (n.key.is_block_entry()) ++nodes_emitted_;
+    if (n.key.is_block_entry()) {
+      ++nodes_emitted_;
+      if (!n.evaluated) ++nodes_per_va_[n.addr];
+    }
 
     reemit_prev_outgoing_.clear();
     reemit_reattached_.clear();
@@ -1698,7 +1733,9 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
   if (!existed || !prev_evaluated) {
     if (existed && lost_concrete) ++merge_widens_;
     dirty_nodes_.insert(target_id);
-    enqueue_ready(target_id);
+    const bool already_per_va_capped =
+        target.term.kind == WalkTerminator::Kind::Unexplored && target.term.unexplored_reason == "max_nodes_per_va_cap";
+    if (!already_per_va_capped) enqueue_ready(target_id);
     reemit_reattached_.insert(target_id);
     return target_id;
   }

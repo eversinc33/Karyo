@@ -3847,3 +3847,103 @@ def test_stack_compaction_align16_and_self_store_reload_unicorn(tmp_path: Path) 
         assert pat.final_regs["eax"] == orig.final_regs["eax"] == ecx_v + 9
 
 
+def test_walk_diagnostics_key_explosion_and_second_vm_vip(tmp_path: Path) -> None:
+    """Walk diagnostics pinpoint dominant NodeKey explosion dims, out-of-image VPCs, max_nodes_per_va cap,
+    and loop-header candidate second-VM VIP registers (widened mapped in-image VAs under constant vpc)."""
+    # 1. Over-keying explosion: `vpc_expr = Reg("r8")` tracks a counter (1, 2, 3, ...) in a loop.
+    #    `max_nodes_per_va=4` must stop early and report dominant_key_dim="vpc" + out_of_image_vpc_nodes.
+    #   0x140001000: mov r8d, 1          (41 b8 01 00 00 00)  [6B]
+    #   0x140001006: add r8, 1           (49 83 c0 01)        [4B]  <- loop header
+    #   0x14000100a: cmp r8, 20          (49 83 f8 14)        [4B]
+    #   0x14000100e: jb -10 (0x140001006)(72 f6)              [2B]
+    #   0x140001010: mov rax, r8         (4c 89 c0)           [3B]
+    #   0x140001013: ret                 (c3)                 [1B]
+    code_exp = (
+        b"\x41\xb8\x01\x00\x00\x00"
+        b"\x49\x83\xc0\x01"
+        b"\x49\x83\xf8\x14"
+        b"\x72\xf6"
+        b"\x4c\x89\xc0"
+        b"\xc3"
+    )
+    text1 = bytearray(b"\xCC" * 0x200)
+    text1[0 : len(code_exp)] = code_exp
+    pe1 = tmp_path / "key_exp.exe"
+    pe1.write_bytes(build_pe64_three_sections(bytes(text1), b"\x00" * 0x200, b"\x00" * 0x200))
+    proj1 = karyo.create(pe1, tmp_path / "key_exp_ws", discover_functions=False)
+
+    res_exp = proj1.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=1,
+            node_key=karyo.NodeKeySpec(vpc_expr=karyo.StateExpr.reg("r8")),
+            budgets=karyo.ConcolicBudgetSpec(max_nodes_per_va=4),
+        )
+    )
+    wp1 = res_exp.walk_profile
+    assert wp1 is not None
+    assert wp1.budget_hit == "max_nodes_per_va"
+    assert wp1.budget_hit_va == 0x140001006
+    assert any(u.kind == "max_nodes_per_va_cap" and u.block_va == 0x140001006 for u in res_exp.unresolved_sites)
+    hv_loop = next(h for h in wp1.hot_vas if h.va == 0x140001006)
+    assert hv_loop.dominant_key_dim == "vpc"
+    assert hv_loop.key_dim_counts["vpc"] >= 4
+    assert hv_loop.out_of_image_vpc_nodes == hv_loop.node_count
+    assert len(hv_loop.sample_vpcs) >= 2
+    diag1 = res_exp.diagnose_walk()
+    assert "budget_hit: max_nodes_per_va @ 0x140001006" in diag1, diag1
+    assert "driver=vpc" in diag1 and "out_of_image_vpc=" in diag1, diag1
+
+    # Raising/disabling max_nodes_per_va on resume() reopens capped nodes cleanly.
+    res_un = res_exp.resume(
+        config=karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=1,
+            node_key=karyo.NodeKeySpec(vpc_expr=karyo.StateExpr.reg("r8")),
+            budgets=karyo.ConcolicBudgetSpec(max_nodes_per_va=0),
+        )
+    )
+    assert res_un.ir.verify()[0]
+    assert res_un.vm_exits == 1
+    assert res_un.walk_profile is not None and res_un.walk_profile.budget_hit == ""
+
+    # 2. Under-keying / second-VM VIP hint: `vpc_expr` stays constant (unset / 0) while a loop header
+    #    widens `RDI` across mapped `.rdata` VAs (`0x140002000`, `0x140002008`, ...).
+    #   0x140001000: mov rdi, 0x140002000  (48 bf <imm64>)    [10B]
+    #   0x14000100a: add rdi, 8            (48 83 c7 08)      [4B] <- loop header
+    #   0x14000100e: sub rcx, 1            (48 83 e9 01)      [4B]
+    #   0x140001012: jnz -10 (0x14000100a) (75 f6)            [2B]
+    #   0x140001014: mov rax, [rdi]        (48 8b 07)         [3B]
+    #   0x140001017: ret                   (c3)               [1B]
+    code_vm2 = (
+        b"\x48\xbf"
+        + struct.pack("<Q", 0x140002000)
+        + b"\x48\x83\xc7\x08"
+        + b"\x48\x83\xe9\x01"
+        + b"\x75\xf6"
+        + b"\x48\x8b\x07"
+        + b"\xc3"
+    )
+    text2 = bytearray(b"\xCC" * 0x200)
+    text2[0 : len(code_vm2)] = code_vm2
+    pe2 = tmp_path / "vm2_vip.exe"
+    pe2.write_bytes(build_pe64_three_sections(bytes(text2), b"\x00" * 0x200, b"\x00" * 0x200))
+    proj2 = karyo.create(pe2, tmp_path / "vm2_vip_ws", discover_functions=False)
+
+    res_vm2 = proj2.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=1,
+            budgets=karyo.ConcolicBudgetSpec(max_node_splits=0),
+        )
+    )
+    wp2 = res_vm2.walk_profile
+    assert wp2 is not None
+    lh = next((h for h in wp2.loop_headers if h.va == 0x14000100a), None)
+    assert lh is not None, wp2.loop_headers
+    assert "RDI" in lh.candidate_vips, lh.candidate_vips
+    diag2 = res_vm2.diagnose_walk()
+    assert "candidate_vip @ 0x14000100a" in diag2 and "RDI" in diag2, diag2
+
+
+
