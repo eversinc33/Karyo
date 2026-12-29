@@ -381,6 +381,9 @@ def _edge_state(state, selector, number, remaining, *, conditional):
             continue
         if value.opname in ('zext', 'sext'):
             pending.append((value.operands[0], number))
+        elif value.type.width == 1 and (value.opname, number) in (('and', 1), ('or', 0)):
+            # Only these Boolean results force both operands independently.
+            pending.extend((operand, number) for operand in value.operands)
         elif value.opname in ('icmp', 'xor'):
             left, right = value.operands
             if isinstance(left, ir.Constant):
