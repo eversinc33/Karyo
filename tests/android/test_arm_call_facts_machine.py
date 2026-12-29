@@ -31,7 +31,7 @@ CASES = [
     pytest.param(A64_INDIRECT, 183, 64, None, 9, 0x1118, id='aarch64-callind'),
 ]
 # The helper replaces x2's old 0x1110 target with 0x111c. The call's
-# continuation BR x2 must not inherit the old value or infer a return summary.
+# continuation BR x2 must use the callee's current value, never the old caller value.
 A64_STALE_CONTINUATION = bytes.fromhex(
     'fd7bbfa9 022282d2 08000094 40001fd6 e00080d2 fd7bc1a8 '
     'c0035fd6 e00301aa fd7bc1a8 c0035fd6 822382d2 c0035fd6')
@@ -121,22 +121,30 @@ def test_caller_constant_does_not_implicitly_enable_calls(code, machine, bits, m
 
 
 @pytest.mark.parametrize('native', [False, True], ids=['static', 'native'])
-def test_call_continuation_never_reuses_stale_caller_target(native):
+def test_call_continuation_uses_callee_target_not_stale_caller_target(native):
     if native:
         pytest.importorskip('_karyo_native')
-    with pytest.raises(ValueError, match='BRANCHIND'):
+    report = read_elf(image(183, 64, A64_STALE_CONTINUATION), va=0x1100,
+                      count=12, inline_depth=1, lift=True, native=native)
+    assert fold(report['llvm_ir'], 99, 123) == 123
+    assert fold(report['llvm_ir'], 99, 123) != 7
+    with pytest.raises(ValueError, match='CALL|BRANCHIND|indirect target'):
         read_elf(image(183, 64, A64_STALE_CONTINUATION), va=0x1100,
-                 count=12, inline_depth=1, lift=True, native=native)
+                 count=12, lift=True, native=native)
 
 
-def test_stale_continuation_cli_failure_is_atomic_and_read_only(tmp_path):
+def test_stale_continuation_cli_uses_returned_target_and_is_read_only(tmp_path):
     path = tmp_path / 'stale-continuation.so'
     original = image(183, 64, A64_STALE_CONTINUATION)
     path.write_bytes(original)
-    failed = cli(path, '--va', '0x1100', '--count', '12',
+    passed = cli(path, '--va', '0x1100', '--count', '12',
                  '--inline-depth', '1', '--llvm')
+    assert passed.returncode == 0, passed.stderr
+    assert not passed.stderr and fold(passed.stdout, 99, 123) == 123
+    assert path.read_bytes() == original and list(tmp_path.iterdir()) == [path]
+    failed = cli(path, '--va', '0x1100', '--count', '12', '--llvm')
     assert failed.returncode == 2 and not failed.stdout
-    assert 'BRANCHIND' in failed.stderr and 'Traceback' not in failed.stderr
+    assert 'CALL' in failed.stderr and 'Traceback' not in failed.stderr
     assert path.read_bytes() == original and list(tmp_path.iterdir()) == [path]
 
 

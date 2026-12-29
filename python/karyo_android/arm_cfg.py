@@ -5,7 +5,7 @@ from graphlib import CycleError, TopologicalSorter
 
 import pypcode
 
-from .arm_constants import CONTROL, analyze_constants, direct_destination
+from .arm_constants import CONTROL, analyze_constants, direct_destination, local_continuation
 
 
 MAX_BLOCKS = 1024
@@ -65,7 +65,8 @@ class Graph:
             raise ValueError('invalid or excessive SLEIGH translation')
         isa_mode = ((self.context.registers['TB'], int(listing[0]['mode'] == 'thumb'))
                     if self.target.bits == 32 else None)
-        facts = analyze_constants(self.ops, self.marks, overlay=overlay, isa_mode=isa_mode)
+        facts = analyze_constants(self.ops, self.marks, overlay=overlay, isa_mode=isa_mode,
+                                  inline_depth=inline_depth)
         self.indirect = facts.indirect
         self.loads = facts.loads
         self.mode_effects = facts.mode_effects
@@ -136,25 +137,14 @@ class Graph:
                 stack = stack[:-1]
             elif name == 'RETURN':
                 targets = ()
-            elif name == 'CALL' and inline_depth:
+            elif name in ('CALL', 'CALLIND') and inline_depth:
                 if len(stack) >= inline_depth:
                     raise ValueError(f'{va:#x}: ARM inline depth exceeded')
-                continuation = self.ops[end] if end < len(self.ops) else None
-                if (op.inputs[0].space.name != 'ram' or continuation is None
-                        or continuation.opcode.name != 'IMARK'
-                        or self.marks.get(continuation.inputs[0].offset) != end):
+                if ((name == 'CALL' and op.inputs[0].space.name != 'ram')
+                        or local_continuation(self.ops, self.marks, end) is None):
                     raise ValueError(f'{va:#x}: expected a direct call with a local continuation')
                 targets = self._destinations(end - 1)
-                stack += (start,)
-            elif name == 'CALLIND' and inline_depth:
-                if len(stack) >= inline_depth:
-                    raise ValueError(f'{va:#x}: ARM inline depth exceeded')
-                continuation = self.ops[end] if end < len(self.ops) else None
-                if (continuation is None or continuation.opcode.name != 'IMARK'
-                        or self.marks.get(continuation.inputs[0].offset) != end):
-                    raise ValueError(f'{va:#x}: expected a direct call with a local continuation')
-                targets = self._destinations(end - 1)
-                if len(targets) != 1:
+                if name == 'CALLIND' and len(targets) != 1:
                     raise ValueError(f'{va:#x}: CALLIND requires a singleton local target')
                 stack += (start,)
             elif name == 'BRANCHIND':

@@ -35,6 +35,15 @@ def direct_destination(ops, marks, index):
     return None
 
 
+def local_continuation(ops, marks, end):
+    """A modeled call resumes only at a listed instruction boundary."""
+    if 0 <= end < len(ops):
+        op = ops[end]
+        if op.opcode.name == 'IMARK' and marks.get(op.inputs[0].offset) == end:
+            return end
+    return None
+
+
 def _zero(var):
     return var.space.name == 'register' and var.getRegisterName() in ('xzr', 'wzr')
 
@@ -175,8 +184,10 @@ def _table_load(op, env, overlay):
     return tuple(entries), work
 
 
-def analyze_constants(ops, marks, *, overlay=None, isa_mode=None):
-    """Union bounded alternatives on every incoming path, retaining discovered edges."""
+def analyze_constants(ops, marks, *, overlay=None, isa_mode=None, inline_depth=0):
+    """Merge facts per physical block, optionally routing matched local returns."""
+    if type(inline_depth) is not int or not 0 <= inline_depth <= 8:
+        raise ValueError('inline_depth must be an integer in 0..8')
     facts = ConstantFacts({}, {}, set())
     if not any(op.opcode.name in ('BRANCHIND', 'CALLIND', 'LOAD', 'CALLOTHER') for op in ops):
         return facts
@@ -194,6 +205,8 @@ def analyze_constants(ops, marks, *, overlay=None, isa_mode=None):
     cuts = sorted(leaders)
     ends = dict(zip(cuts, cuts[1:]))
     incoming = {0: {}}
+    contexts = {0: {()}}
+    context_count = 1
     pending = deque([0])
     queued = {0}
     discovered = {}
@@ -263,18 +276,46 @@ def analyze_constants(ops, marks, *, overlay=None, isa_mode=None):
         else:
             successors = {end}
 
-        for dest in sorted(s for s in successors if s in ends):
-            # Pass known inputs to the callee, never through an unmodeled return.
-            # A target that is also the continuation must remain unknown.
-            outgoing = {} if name in ('CALL', 'CALLIND') and dest == end else env
-            current = incoming.get(dest)
-            remaining -= _weight(outgoing) + (_weight(current) if current is not None else 0)
+        callee = None
+        if inline_depth and name in ('CALL', 'CALLIND') and local_continuation(ops, marks, end) is not None:
+            candidates = (targets.get(index, ()) if name == 'CALLIND' else
+                          (direct_destination(ops, marks, index),) if op.inputs[0].space.name == 'ram' else ())
+            if len(candidates) == 1 and candidates[0] in ends and candidates[0] != end:
+                callee = candidates[0]
+
+        for stack in sorted(contexts[start]):
+            remaining -= 1 + len(stack) if inline_depth else 0
             if remaining < 0:
                 raise ValueError('ARM indirect target analysis budget exceeded')
-            merged = outgoing.copy() if current is None else _merge(current, outgoing)
-            if current is None or merged != current:
-                incoming[dest] = merged
-                if dest not in queued:
-                    pending.append(dest)
-                    queued.add(dest)
+            if callee is not None:
+                if len(stack) >= inline_depth:
+                    raise ValueError('ARM inline depth exceeded')
+                # Only an actual return may reach a modeled continuation.
+                transfers = [(callee, stack + (start,), env)]
+            elif name == 'RETURN' and stack:
+                transfers = [(ends[stack[-1]], stack[:-1], env)]
+            else:
+                transfers = [(dest, stack, {} if name in ('CALL', 'CALLIND') and dest == end else env)
+                             for dest in sorted(s for s in successors if s in ends)]
+            for dest, next_stack, outgoing in transfers:
+                current = incoming.get(dest)
+                remaining -= _weight(outgoing) + (_weight(current) if current is not None else 0)
+                remaining -= 1 + len(next_stack) if inline_depth else 0
+                if remaining < 0:
+                    raise ValueError('ARM indirect target analysis budget exceeded')
+                known = contexts.setdefault(dest, set())
+                new_context = next_stack not in known
+                if new_context:
+                    context_count += 1
+                    if context_count > _MAX_BLOCKS:
+                        raise ValueError('ARM indirect target analysis budget exceeded')
+                    known.add(next_stack)
+                # All callers still meet at one physical environment. Matched
+                # returns forward the callee's state, never a saved caller copy.
+                merged = outgoing.copy() if current is None else _merge(current, outgoing)
+                if current is None or merged != current or new_context:
+                    incoming[dest] = merged
+                    if dest not in queued:
+                        pending.append(dest)
+                        queued.add(dest)
     return facts
