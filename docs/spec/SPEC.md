@@ -169,7 +169,7 @@ Single semantic source of truth: **SLEIGH P-Code → Pre-LLVM Normalization → 
 - **`explorer`:** Facade for `explore_concolic`, `resume`/`ConcolicSession`, and `explore_concolic_batch` with zero-copy raw-lift handoff, lazy re-lift, `dirty_blocks` mapping, and linear-chain coalescing.
 
 #### `ConcolicOptions` / Python `ConcolicConfig` (7 Orthogonal Sub-Specs)
-- **`fork_policy`:** `fork_on_setcc`, `fork_two_val_loads`, `setcc_ranges`.
+- **`fork_policy`:** `on` (`"setcc"`, `"two_val_load"`), `ranges`.
 - **`memory`:** `writable_image` (`"file"|"unknown"`), `symbolic_store_invalidates_{writable,stack}`, `MemoryArenaSpec` list.
 - **`node_key`:** Deduplication controls, incl. `hash_regs_in_ranges`.
 - **`call_boundary`:** `CallBoundarySpec` (below).

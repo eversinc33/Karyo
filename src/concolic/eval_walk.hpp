@@ -690,7 +690,7 @@ struct BlockEvalStop {
   VA true_va = 0;
   VA false_va = 0;
 
-  // MidBlockFork (side-effecting intra-block CBRANCH, SETcc fork, fork_two_val_loads, or 2-valued tracked CPUI_STORE)
+  // MidBlockFork (side-effecting intra-block CBRANCH, SETcc fork, two_val_load fork, or 2-valued tracked CPUI_STORE)
   struct ForkArm {
     size_t insn_idx = 0;
     size_t op_idx = 0;

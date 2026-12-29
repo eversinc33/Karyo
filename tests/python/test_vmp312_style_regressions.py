@@ -165,13 +165,13 @@ def test_branchless_two_val_dispatch_and_lut_compound_devirt(tmp_path: Path) -> 
     cfg_regs = karyo.ConcolicConfig(
         entry_va=entry_va,
         num_args=3,
-        fork_policy=karyo.ForkPolicy(fork_two_val_loads=True),
+        fork_policy=karyo.ForkPolicy(on=("two_val_load",)),
         post_opt=karyo.ConcolicPostOptSpec(level="regs_only"),
     )
     cfg_pre_gvn = karyo.ConcolicConfig(
         entry_va=entry_va,
         num_args=3,
-        fork_policy=karyo.ForkPolicy(fork_two_val_loads=True),
+        fork_policy=karyo.ForkPolicy(on=("two_val_load",)),
         post_opt=karyo.ConcolicPostOptSpec(level="full", fold_luts_before_gvn=True),
     )
 

@@ -8,7 +8,7 @@ How it works:
   1. Opens the PE32+ binary in a Karyo workspace and locates the VM executable section
      plus native code sections (`.text`, `INIT`, `PAGE`, etc.).
   2. Configures `ConcolicExplorer` with the stack-anchored VIP (`[rbp+0x60]`) and
-     `ForkPolicy(fork_on_setcc=True)` so branchless `setcc` virtual conditional branches fork
+     `ForkPolicy(on=("setcc",))` so branchless `setcc` virtual conditional branches fork
      natively without patching or mutating the VM section (preserving self-reading MBA constants).
   3. Runs single-function or `explore_concolic_batch` devirtualization, verifies every
      lifted LLVM IR module, and optionally dumps `.ll` files and emits a patched native PE.
@@ -175,7 +175,7 @@ def main() -> None:
             ),
             budgets=karyo.ConcolicBudgetSpec(max_nodes=50000, max_node_revisits=16),
             post_opt=karyo.ConcolicPostOptSpec(run_cobra_mba=not args.no_cobra),
-            fork_policy=karyo.ForkPolicy(fork_on_setcc=True),
+            fork_policy=karyo.ForkPolicy(on=("setcc",)),
         )
 
     results: list[tuple[str, int, karyo.ConcolicResult]] = []

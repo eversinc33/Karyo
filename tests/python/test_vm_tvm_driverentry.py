@@ -677,7 +677,7 @@ def test_vm_tvm_driverentry_devirtualization(tmp_path: Path) -> None:
         ),
         budgets=karyo.ConcolicBudgetSpec(max_nodes=50000, max_node_revisits=16),
         post_opt=karyo.ConcolicPostOptSpec(run_cobra_mba=True),
-        fork_policy=karyo.ForkPolicy(fork_on_setcc=True),
+        fork_policy=karyo.ForkPolicy(on=("setcc",)),
     )
 
     res = proj.explore_concolic(cfg, overlay=ov)

@@ -418,7 +418,7 @@ def test_staged_known_bits_demorgan_mba_two_val_load(tmp_path: Path) -> None:
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             num_args=1,
-            fork_policy=karyo.ForkPolicy(fork_two_val_loads=True),
+            fork_policy=karyo.ForkPolicy(on=("two_val_load",)),
         )
     )
     assert res.ir.verify() == (True, "")

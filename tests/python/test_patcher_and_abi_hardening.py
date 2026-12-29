@@ -1131,7 +1131,7 @@ def test_concolic_fork_on_setcc_resolves_branchless_vm_jcc(tmp_path):
                 internal_ranges=[(0x140001000, 0x140001200)],
             ),
             budgets=karyo.ConcolicBudgetSpec(max_nodes=64),
-            fork_policy=karyo.ForkPolicy(fork_on_setcc=True),
+            fork_policy=karyo.ForkPolicy(on=("setcc",)),
         )
         res = proj.explore_concolic(cfg)
         assert res.ir.verify()[0]

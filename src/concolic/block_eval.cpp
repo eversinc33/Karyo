@@ -1022,8 +1022,8 @@ bool BlockEvaluator::try_eval_pure_forward_skip(const std::vector<PCodeOp>& ops,
 
 bool BlockEvaluator::try_fork_setcc(const CachedInsn& cinsn, size_t insn_idx, BlockEvalStop& out_stop) {
   const auto& fp = ctx_.env.opts().fork_policy;
-  if (!fp.fork_on_setcc || !cinsn.is_setcc || cinsn.pcode.ops.empty()) return false;
-  if (!fp.setcc_ranges.empty() && !in_va_ranges(cinsn.dis.va, fp.setcc_ranges)) return false;
+  if (!fp.has(ConcolicOptions::ForkTrigger::Setcc) || !cinsn.is_setcc || cinsn.pcode.ops.empty()) return false;
+  if (!fp.ranges.empty() && !in_va_ranges(cinsn.dis.va, fp.ranges)) return false;
   const PCodeOp& last_op = cinsn.pcode.ops.back();
   if (!last_op.output.has_value() || last_op.output->space != VarnodeSpace::Register || last_op.output->size != 1) {
     return false;
@@ -1305,8 +1305,10 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
             }
           }
 
-          // Check 2-valued concrete load when explicitly enabled by `fork_policy.fork_two_val_loads`.
-          if (!resolve_mem_va(addr.id).has_value() && ctx_.env.opts().fork_policy.fork_two_val_loads) {
+          // Check 2-valued concrete load when explicitly enabled by `fork_policy` (`"two_val_load"`).
+          const auto& fp = ctx_.env.opts().fork_policy;
+          if (!resolve_mem_va(addr.id).has_value() && fp.has(ConcolicOptions::ForkTrigger::TwoValLoad) &&
+              (fp.ranges.empty() || in_va_ranges(insn_va, fp.ranges))) {
             const ValueFacts::Constraints* path_ptr = nullptr;
             const ValueId exp_addr = expand_addr_for_two_val(addr.id, path_ptr);
             if (auto vals = ctx_.facts.values(exp_addr, 2, path_ptr); vals && vals->size() == 2) {

@@ -442,15 +442,19 @@ struct ConcolicOptions {
   bool symbolic_caller_stack_args = true;
   FuncAbiSpec abi;
 
-  /// Controls symbolic path forking policies during concolic exploration.
+  /// Semantic triggers (`"setcc"`, `"two_val_load"`) for mid-block symbolic path forking.
+  enum class ForkTrigger : uint8_t { Setcc = 1u << 0, TwoValLoad = 1u << 1 };
+
+  /// Symbolic path forking policy (`triggers` bitmask scoped to `ranges` when non-empty).
   struct ForkPolicy {
-    /// Forks on symbolic x86 `SETcc` instructions (restricted to `setcc_ranges` when non-empty),
-    /// concretizing the destination byte to `1`/`0` in each arm and tagging `NodeKey` polarity.
-    bool fork_on_setcc = false;
-    /// Forks on symbolic two-valued `CPUI_LOAD` addresses (independent of `call_boundary.internal_ranges`).
-    bool fork_two_val_loads = false;
-    /// Optional `[start_va, end_va)` filter scoping `fork_on_setcc`; empty means all instructions.
-    std::vector<std::pair<VA, VA>> setcc_ranges;
+    uint8_t triggers = 0;
+    std::vector<std::pair<VA, VA>> ranges;
+    bool has(ForkTrigger t) const { return (triggers & static_cast<uint8_t>(t)) != 0; }
+    ForkPolicy& enable(ForkTrigger t) {
+      triggers |= static_cast<uint8_t>(t);
+      return *this;
+    }
+    bool empty() const { return triggers == 0; }
   } fork_policy;
 
   ConcolicMemorySpec memory;

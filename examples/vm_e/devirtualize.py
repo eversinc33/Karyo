@@ -94,7 +94,7 @@ def build_concolic_config(
             internal_ranges=internal_ranges,
             external_ranges=native_ranges,
         ),
-        fork_policy=karyo.ForkPolicy(fork_two_val_loads=True),
+        fork_policy=karyo.ForkPolicy(on=("two_val_load",)),
         budgets=karyo.ConcolicBudgetSpec(max_nodes=50000),
         post_opt=karyo.ConcolicPostOptSpec(pipeline=opt_pipeline),
     )

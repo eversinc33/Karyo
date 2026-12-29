@@ -446,8 +446,7 @@ TEST(EvalWalkTest, RdataJumpTableImageLoadAndForkPolicy) {
     ConcolicOptions opts;
     opts.entry_va = base;
     opts.num_args = 1;
-    opts.fork_policy.fork_on_setcc = false;
-    opts.fork_policy.fork_two_val_loads = false;
+    opts.fork_policy = {};
     opts.indirect.finite_domain = true;
     EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
     EvalWalk walk(env);
@@ -465,8 +464,7 @@ TEST(EvalWalkTest, RdataJumpTableImageLoadAndForkPolicy) {
     ConcolicOptions opts;
     opts.entry_va = base;
     opts.num_args = 1;
-    opts.fork_policy.fork_on_setcc = false;
-    opts.fork_policy.fork_two_val_loads = false;
+    opts.fork_policy = {};
     opts.indirect.finite_domain = false;
     EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
     EvalWalk walk(env);
@@ -480,8 +478,7 @@ TEST(EvalWalkTest, RdataJumpTableImageLoadAndForkPolicy) {
     ConcolicOptions opts;
     opts.entry_va = base;
     opts.num_args = 1;
-    opts.fork_policy.fork_on_setcc = true;
-    opts.fork_policy.fork_two_val_loads = false;
+    opts.fork_policy.enable(ConcolicOptions::ForkTrigger::Setcc);
     opts.indirect.finite_domain = false;
     EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
     EvalWalk walk(env);
@@ -1162,7 +1159,7 @@ TEST(EvalWalkTest, StackBaseMaterializationInCmovSymbolicAddAndTwoValLoad) {
     ConcolicOptions opts;
     opts.entry_va = base;
     opts.num_args = 1;
-    opts.fork_policy.fork_two_val_loads = true;
+    opts.fork_policy.enable(ConcolicOptions::ForkTrigger::TwoValLoad);
     EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
     EvalWalk walk(env);
     walk.run();
@@ -1707,7 +1704,7 @@ TEST(EvalWalkTest, OrthogonalTwoValLoadsTrackedStoresAndChainedImageLoads) {
     ConcolicOptions opts;
     opts.entry_va = base;
     opts.num_args = 1;
-    opts.fork_policy.fork_two_val_loads = false;
+    opts.fork_policy = {};
     opts.indirect.finite_domain = true;
     opts.call_boundary.internal_ranges = {{base, base + 0x100}};
     EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
@@ -1745,7 +1742,7 @@ TEST(EvalWalkTest, OrthogonalTwoValLoadsTrackedStoresAndChainedImageLoads) {
     ConcolicOptions opts;
     opts.entry_va = base;
     opts.num_args = 2;
-    opts.fork_policy.fork_two_val_loads = false;
+    opts.fork_policy = {};
     opts.indirect.finite_domain = true;
     EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
     EvalWalk walk(env);
@@ -1849,7 +1846,7 @@ TEST(EvalWalkTest, OrthogonalTwoValLoadsTrackedStoresAndChainedImageLoads) {
     ConcolicOptions opts;
     opts.entry_va = base;
     opts.num_args = 2;
-    opts.fork_policy.fork_two_val_loads = false;
+    opts.fork_policy = {};
     opts.indirect.finite_domain = true;
     EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
     EvalWalk walk(env);
@@ -1884,7 +1881,7 @@ TEST(EvalWalkTest, OrthogonalTwoValLoadsTrackedStoresAndChainedImageLoads) {
     ConcolicOptions opts;
     opts.entry_va = base;
     opts.num_args = 2;
-    opts.fork_policy.fork_two_val_loads = false;
+    opts.fork_policy = {};
     opts.indirect.finite_domain = true;
     EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
     EvalWalk walk(env);
@@ -2096,7 +2093,7 @@ TEST(EvalWalkTest, DeterministicSyntheticTagsPreserveExpandedTargets) {
     ConcolicOptions opts;
     opts.entry_va = base;
     opts.num_args = 3;
-    opts.fork_policy.fork_on_setcc = true;
+    opts.fork_policy.enable(ConcolicOptions::ForkTrigger::Setcc);
     opts.indirect.finite_domain = false;
     opts.budgets.max_node_splits = 0;
     EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
@@ -2211,7 +2208,7 @@ TEST(EvalWalkTest, DeterministicSyntheticTagsPreserveExpandedTargets) {
     ConcolicOptions opts;
     opts.entry_va = base;
     opts.num_args = 3;
-    opts.fork_policy.fork_on_setcc = true;
+    opts.fork_policy.enable(ConcolicOptions::ForkTrigger::Setcc);
     opts.indirect.finite_domain = false;
     opts.budgets.max_node_splits = 0;
     EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
@@ -6148,7 +6145,7 @@ TEST(EvalWalkTest, PartialOverwriteAndReadOnConcreteStackPtr) {
     opts.entry_va = base;
     opts.num_args = 1;
     opts.fresh_stack = true;
-    opts.fork_policy.fork_on_setcc = true;
+    opts.fork_policy.enable(ConcolicOptions::ForkTrigger::Setcc);
     EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
     EvalWalk walk(env);
     walk.run();
@@ -6682,7 +6679,7 @@ TEST(EvalWalkTest, CallerStackBaseIsolationAndTwoValFork) {
     ConcolicOptions opts;
     opts.entry_va = base;
     opts.fresh_stack = true;
-    opts.fork_policy.fork_two_val_loads = true;
+    opts.fork_policy.enable(ConcolicOptions::ForkTrigger::TwoValLoad);
     EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
     EvalWalk walk(env);
     walk.run();

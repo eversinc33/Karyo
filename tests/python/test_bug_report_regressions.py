@@ -57,7 +57,7 @@ def test_twoval_propagates_across_spilled_copies_and_nand(tmp_path: Path) -> Non
     proj = karyo.create(pe_path, tmp_path / "ws")
     fn = proj.func(proj.entry_point)
     with proj.experiment("twoval_nand") as exp:
-        rep = fn.explore_concolic(fork_policy=karyo.ForkPolicy(fork_two_val_loads=True))
+        rep = fn.explore_concolic(fork_policy=karyo.ForkPolicy(on=("two_val_load",)))
         assert len(rep.unresolved_sites) == 0, f"Unexpected unresolved sites: {rep.unresolved_sites}"
         assert rep.vm_exits == 2
         assert "karyo.jump_indirect" not in rep.ir.text

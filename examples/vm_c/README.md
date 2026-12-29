@@ -5,7 +5,7 @@ Generic, CLI-driven devirtualizer for a stack-anchored x64 virtual machine in Wi
 ## Overview
 
 - **Stack-Anchored VM Context**: Tracks the `rbp`-relative Virtual Instruction Pointer at `[rbp+0x60]` via `StateExpr.reg_mem("rbp", 0x60, 8)`.
-- **Native Branchless `SETcc` Forking**: Uses Karyo's `ConcolicConfig(fork_policy=ForkPolicy(fork_on_setcc=True))` to fork natively on branchless `setcc` condition handlers without patching the VM section (preserving self-reading RIP-relative MBA constants).
+- **Native Branchless `SETcc` Forking**: Uses Karyo's `ConcolicConfig(fork_policy=ForkPolicy(on=("setcc",)))` to fork natively on branchless `setcc` condition handlers without patching the VM section (preserving self-reading RIP-relative MBA constants).
 - **Single-Function & Full-Binary (`--all`) Modes**: Defaults to devirtualizing `GsDriverEntry` + auto-discovered `DriverEntry`, or pass `--all` to batch-devirtualize every VM-protected `.pdata` function in the binary and emit a patched native PE/driver.
 
 ## CLI Usage

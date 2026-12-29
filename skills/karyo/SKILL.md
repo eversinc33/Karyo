@@ -315,9 +315,8 @@ with proj.experiment("concolic_devirt") as exp:
         concrete_tsc=0x123456789,       # optional: every `rdtsc`/`rdtscp` returns this constant (`rdtscp` sets `ecx=0`)
         concrete_cpuid={1: (0x306C4, 0x800, 0x4ED82203, 0x078BFBFD), (7, 0): (0, 0x27AB, 0, 0)},  # optional fixed `cpuid` by leaf or (leaf, subleaf); exact subleaf wins, unmatched/symbolic stay symbolic
         fork_policy=karyo.ForkPolicy(
-            fork_on_setcc=False,            # set True to fork on symbolic x86 `SETcc` instructions
-            fork_two_val_loads=False,       # set True to fork on symbolic two-valued `CPUI_LOAD` addresses
-            setcc_ranges=[],                # optional `[(start_va, end_va), ...]` scoping `fork_on_setcc`
+            on=(),                          # semantic triggers: "setcc", "two_val_load"
+            ranges=[],                      # optional `[(start_va, end_va), ...]` scoping active triggers
         ),
         memory=karyo.ConcolicMemorySpec(
             writable_image="file",          # or "unknown" (treats non-Constant writable image sections as symbolic)

@@ -224,11 +224,26 @@ class ConcolicPostOptSpec:
     keep_site_bundles: bool = False
 
 
+_VALID_FORK_TRIGGERS = ("setcc", "two_val_load")
+
+
 @dataclass
 class ForkPolicy:
-    fork_on_setcc: bool = False
-    fork_two_val_loads: bool = False
-    setcc_ranges: Sequence[tuple[int, int]] = ()
+    on: Sequence[str] = ()
+    ranges: Sequence[tuple[int, int]] = ()
+
+    def __post_init__(self) -> None:
+        if isinstance(self.on, str):
+            raise ValueError("ForkPolicy.on must be a sequence of trigger names, not a bare str")
+        seen = []
+        for trig in self.on:
+            if trig not in _VALID_FORK_TRIGGERS:
+                raise ValueError(
+                    f"ForkPolicy.on contains unknown trigger {trig!r}; expected one of {_VALID_FORK_TRIGGERS}"
+                )
+            if trig not in seen:
+                seen.append(trig)
+        self.on = tuple(seen)
 
 
 @dataclass
@@ -299,6 +314,7 @@ class ConcolicConfig:
                 return (int(k[0]), int(k[1]))
             return int(k)
 
+        self.fork_policy.__post_init__()
         return {
             "entry_va": self.entry_va,
             "func_name": self.func_name,
@@ -316,9 +332,8 @@ class ConcolicConfig:
             "symbolic_caller_stack_args": self.symbolic_caller_stack_args,
             "abi": self.abi.to_dict() if isinstance(self.abi, FuncAbi) else (dict(self.abi) if isinstance(self.abi, dict) else None),
             "fork_policy": {
-                "fork_on_setcc": bool(self.fork_policy.fork_on_setcc),
-                "fork_two_val_loads": bool(self.fork_policy.fork_two_val_loads),
-                "setcc_ranges": [(int(a), int(b)) for a, b in self.fork_policy.setcc_ranges],
+                "on": list(self.fork_policy.on),
+                "ranges": [(int(a), int(b)) for a, b in self.fork_policy.ranges],
             },
             "memory": {
                 "writable_image_unknown": wr_unk,

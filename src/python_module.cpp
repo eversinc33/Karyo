@@ -757,11 +757,25 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
   }
 
   // ForkPolicy
-  nb::object fp = cfg.attr("fork_policy");
-  opts.fork_policy.fork_on_setcc = py_to_bool(fp.attr("fork_on_setcc"));
-  opts.fork_policy.fork_two_val_loads = py_to_bool(fp.attr("fork_two_val_loads"));
-  opts.fork_policy.setcc_ranges =
-      parse_u64_pair_iter(fp.attr("setcc_ranges"), "setcc_ranges entries must be (int, int)");
+  {
+    nb::object fp = cfg.attr("fork_policy");
+    nb::object on_obj = fp.attr("on");
+    if (nb::isinstance<nb::str>(on_obj)) {
+      throw nb::value_error("ForkPolicy.on must be a sequence of trigger names, not a bare str");
+    }
+    for (nb::handle item : on_obj) {
+      std::string trig = nb::cast<std::string>(item);
+      if (trig == "setcc") {
+        opts.fork_policy.enable(karyo::ConcolicOptions::ForkTrigger::Setcc);
+      } else if (trig == "two_val_load") {
+        opts.fork_policy.enable(karyo::ConcolicOptions::ForkTrigger::TwoValLoad);
+      } else {
+        throw nb::value_error(
+            ("ForkPolicy.on contains unknown trigger '" + trig + "'; expected 'setcc' or 'two_val_load'").c_str());
+      }
+    }
+    opts.fork_policy.ranges = parse_u64_pair_iter(fp.attr("ranges"), "ranges entries must be (int, int)");
+  }
 
   // ConcolicMemorySpec
   nb::object mem = cfg.attr("memory");

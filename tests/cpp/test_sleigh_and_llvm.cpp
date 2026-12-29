@@ -3994,7 +3994,7 @@ TEST(SleighLLVMTest, EscapedStackXchgRespectsSymbolicStoreInvalidatesStack) {
     opts.entry_va = 0x140001000ULL;
     opts.func_name = "twoval_stk_fork";
     opts.num_args = 1;
-    opts.fork_policy.fork_two_val_loads = true;
+    opts.fork_policy.enable(karyo::ConcolicOptions::ForkTrigger::TwoValLoad);
     opts.post_opt.level = karyo::ConcolicOptLevel::Full;
     auto rep = explorer.explore(ov, opts);
     ASSERT_NE(rep.module, nullptr);

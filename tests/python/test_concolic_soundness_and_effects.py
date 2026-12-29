@@ -1590,7 +1590,7 @@ def test_fork_on_setcc_correlates_flags_eliminating_infeasible_paths(tmp_path: P
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             num_args=1,
-            fork_policy=karyo.ForkPolicy(fork_on_setcc=True),
+            fork_policy=karyo.ForkPolicy(on=("setcc",)),
         )
     )
     ok, err = res_a.ir.verify()
@@ -1634,7 +1634,7 @@ def test_fork_on_setcc_correlates_flags_eliminating_infeasible_paths(tmp_path: P
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             num_args=1,
-            fork_policy=karyo.ForkPolicy(fork_on_setcc=True),
+            fork_policy=karyo.ForkPolicy(on=("setcc",)),
         )
     )
     ok, err = res_b.ir.verify()
@@ -1650,12 +1650,18 @@ def test_fork_on_setcc_correlates_flags_eliminating_infeasible_paths(tmp_path: P
     )
 
 
-def test_fork_policy_orthogonality_and_setcc_ranges(tmp_path: Path) -> None:
-    """ConcolicConfig uses orthogonal ForkPolicy controls (`fork_on_setcc`, `fork_two_val_loads`, `setcc_ranges`)."""
+def test_fork_policy_orthogonality_and_ranges(tmp_path: Path) -> None:
+    """ConcolicConfig uses concise ForkPolicy(on=(...), ranges=[...]) controls with strict validation."""
     import pytest
 
     with pytest.raises(TypeError):
         karyo.ConcolicConfig(fork_on_setcc=True)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        karyo.ForkPolicy(fork_on_setcc=True)  # type: ignore[call-arg]
+    with pytest.raises(ValueError, match="bare str"):
+        karyo.ForkPolicy(on="setcc")
+    with pytest.raises(ValueError, match="unknown trigger"):
+        karyo.ForkPolicy(on=("bogus",))
 
     # Entry @ 0x140001000:
     #   +0x00 (2B): test ecx, ecx            (85 c9)
@@ -1682,7 +1688,7 @@ def test_fork_policy_orthogonality_and_setcc_ranges(tmp_path: Path) -> None:
     pe_path.write_bytes(build_pe64_three_sections(bytes(text), rdata, b"\x00" * 0x200))
     proj = karyo.create(pe_path, tmp_path / "fork_policy_ws", discover_functions=False)
 
-    # 1. setcc_ranges covering 0x140001002 enables SETcc fork; disjoint range disables it
+    # 1. ranges covering 0x140001002 enables SETcc fork; disjoint range disables it
     # (isolate ForkPolicy by disabling finite-domain jump-table enumeration).
     no_fd = karyo.ConcolicIndirectSpec(finite_domain=False)
     res_in = proj.explore_concolic(
@@ -1690,7 +1696,7 @@ def test_fork_policy_orthogonality_and_setcc_ranges(tmp_path: Path) -> None:
             entry_va=0x140001000,
             num_args=1,
             indirect=no_fd,
-            fork_policy=karyo.ForkPolicy(fork_on_setcc=True, setcc_ranges=[(0x140001002, 0x140001005)]),
+            fork_policy=karyo.ForkPolicy(on=("setcc",), ranges=[(0x140001002, 0x140001005)]),
         )
     )
     assert res_in.nodes_emitted == 3
@@ -1703,19 +1709,20 @@ def test_fork_policy_orthogonality_and_setcc_ranges(tmp_path: Path) -> None:
             entry_va=0x140001000,
             num_args=1,
             indirect=no_fd,
-            fork_policy=karyo.ForkPolicy(fork_on_setcc=True, setcc_ranges=[(0x140001100, 0x140001200)]),
+            fork_policy=karyo.ForkPolicy(on=("setcc",), ranges=[(0x140001100, 0x140001200)]),
         )
     )
     assert res_out.nodes_emitted == 1
     assert len(res_out.unresolved_sites) >= 1
 
-    # 2. fork_two_val_loads acts orthogonally when fork_on_setcc=False.
+    # 2. "two_val_load" acts orthogonally and respects `ranges` (both in-range and out-of-range).
+    assert karyo.ForkPolicy(on=("two_val_load", "two_val_load")).on == ("two_val_load",)
     res_tv = proj.explore_concolic(
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             num_args=1,
             indirect=no_fd,
-            fork_policy=karyo.ForkPolicy(fork_on_setcc=False, fork_two_val_loads=True),
+            fork_policy=karyo.ForkPolicy(on=("two_val_load",), ranges=[(0x140001012, 0x140001016)]),
         )
     )
     assert res_tv.nodes_emitted == 3
@@ -1723,23 +1730,34 @@ def test_fork_policy_orthogonality_and_setcc_ranges(tmp_path: Path) -> None:
     assert res_tv.unresolved_sites == ()
     assert "34" in res_tv.ir.text and "17" in res_tv.ir.text
 
+    res_tv_out = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=1,
+            indirect=no_fd,
+            fork_policy=karyo.ForkPolicy(on=("two_val_load",), ranges=[(0x140001100, 0x140001200)]),
+        )
+    )
+    assert res_tv_out.nodes_emitted == 1
+    assert len(res_tv_out.unresolved_sites) >= 1
+
     res_off = proj.explore_concolic(
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             num_args=1,
             indirect=no_fd,
-            fork_policy=karyo.ForkPolicy(fork_on_setcc=False, fork_two_val_loads=False),
+            fork_policy=karyo.ForkPolicy(),
         )
     )
     assert len(res_off.unresolved_sites) >= 1
     assert res_off.vm_exits == 0
 
-    # 3. With default finite_domain=True, ValueFacts resolves the .rdata jump table even with both fork flags off.
+    # 3. With default finite_domain=True, ValueFacts resolves the .rdata jump table even with ForkPolicy empty.
     res_fd = proj.explore_concolic(
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             num_args=1,
-            fork_policy=karyo.ForkPolicy(fork_on_setcc=False, fork_two_val_loads=False),
+            fork_policy=karyo.ForkPolicy(),
         )
     )
     assert res_fd.vm_exits == 2
