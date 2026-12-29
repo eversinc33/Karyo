@@ -6,28 +6,35 @@ Because `unmutate.py` relies purely on Karyo's generic CFG exploration, SLEIGH $
 
 ## Workflow
 
-1. **Unpack the target PE & rebuild imports** (if packed).
-2. **Explore, lift, optimize, and patch mutated functions** with `unmutate.py`:
+1. **Build the Karyo Docker image once** (from the repository root):
+   ```bash
+   docker build -t karyo .
+   ```
+2. **Unpack the target PE & rebuild imports** (if packed), placing it in your current working directory.
+3. **Explore, lift, optimize, and patch mutated functions** via Docker (mounting `$PWD` to `/work`):
    ```bash
    # Target specific mutated function VAs (x64)
-   python3 examples/unmutate/unmutate.py \
-       --binary unpacked.exe \
+   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" karyo \
+       python3 /opt/karyo/examples/unmutate/unmutate.py \
+       --binary /work/unpacked.exe \
        --func 0x1406158ca 0x140615a88 0x140614459 \
-       --out unmutated.exe
+       --out /work/unmutated.exe
 
    # 32-bit x86 functions using custom / MSVC LTCG register arguments (`eax`, `ecx`, ...)
-   python3 examples/unmutate/unmutate.py \
-       --binary unpacked_x86.exe \
+   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" karyo \
+       python3 /opt/karyo/examples/unmutate/unmutate.py \
+       --binary /work/unpacked_x86.exe \
        --func 0x49d251 0x4df7f6 0x4e107d --raw-state \
-       --out unmutated_x86.exe
+       --out /work/unmutated_x86.exe
 
    # Auto-discover up to 5 mutated functions in executable sections
-   python3 examples/unmutate/unmutate.py \
-       --binary unpacked.exe \
+   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" karyo \
+       python3 /opt/karyo/examples/unmutate/unmutate.py \
+       --binary /work/unpacked.exe \
        --auto 5 \
-       --out unmutated.exe
+       --out /work/unmutated.exe
    ```
-3. **Inspect the output PE in IDA Pro / Hex-Rays:** `unmutate.py` prints each `original_va -> body=<.karyo VA>` mapping; jump to the `.karyo` body (or follow the detour from `original_va`) for clean decompiled C.
+4. **Inspect the output PE in IDA Pro / Hex-Rays:** `unmutate.py` prints each `original_va -> body=<.karyo VA>` mapping; jump to the `.karyo` body (or follow the detour from `original_va`) for clean decompiled C.
 
 ## Options
 
