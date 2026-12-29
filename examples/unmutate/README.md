@@ -49,6 +49,7 @@ Because `unmutate.py` relies purely on Karyo's generic CFG exploration, SLEIGH $
 | `--abi CC` | Optional explicit x86 calling convention (`cdecl`, `stdcall`, `fastcall`, `thiscall`; pair with `--num-args`). |
 | `--smt` | Use `DEOBF_SMT_PIPELINE` (Bitwuzla + CoBRA) instead of `DEOBF_STANDARD_PIPELINE`. |
 | `--resolve-indirect` | Run iterative indirect-jump CFG recovery before lifting (also enabled automatically if unresolved indirect branches are detected). |
+| `--concolic` | Use concolic exploration (auto-inlines outlined mutation gadgets & scattered `.text` code caves; also triggered automatically as fallback). |
 
 ## Validation Summary
 

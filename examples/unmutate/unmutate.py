@@ -88,6 +88,185 @@ def find_mutated_functions(proj: karyo.Project, limit: int) -> list[int]:
     return candidates[:limit] if limit > 0 else candidates
 
 
+def _protected_sections(proj: karyo.Project) -> list[tuple[int, int]]:
+    return [
+        (s["va"], s["va"] + max(s["virtual_size"], s["raw_size"]))
+        for s in proj.sections
+        if "x" in s.get("perm", "") and s["name"].lower() not in (".text", ".idata", ".karyo")
+    ]
+
+
+def _reads_ecx_before_write(insns: list[dict]) -> bool:
+    """Return True if an x86-32 callee prologue reads `ecx` before overwriting it (`thiscall`)."""
+    for ins in insns:
+        mnem = ins["mnemonic"]
+        txt = ins["text"]
+        # Split "mnem dst, src" -> check src first, then dst.
+        ops = txt[len(mnem):].strip().split(",")
+        dst = ops[0].strip() if ops else ""
+        src = ",".join(ops[1:]).strip() if len(ops) > 1 else ""
+        if mnem == "xor" and dst == src and dst in ("ecx", "cx", "cl", "ch"):
+            return False
+        if "ecx" in src or "[ecx" in dst or "+ecx" in dst:
+            return True
+        if mnem in ("mov", "lea", "pop", "movzx", "movsx") and dst == "ecx":
+            return False
+        if mnem in ("call", "jmp", "ret"):
+            break
+    return False
+
+
+def _unmutate_concolic(
+    proj: karyo.Project,
+    va: int,
+    *,
+    pipeline: list[passes.PassSpec],
+    abi: karyo.FuncAbi | None = None,
+    prot_secs: list[tuple[int, int]],
+    iat_effects: dict[int, karyo.CallEffect],
+    pop_cache: dict[int, karyo.CallEffect | None],
+) -> tuple[karyo.Function, karyo.LiftedIR]:
+    """Explore and lift a mutated function concolically, inlining outlined gadgets and code caves."""
+    def in_prot(addr: int) -> bool:
+        return any(lo <= addr < hi for lo, hi in prot_secs)
+
+    def is_mutated_cave(addr: int) -> bool:
+        if in_prot(addr):
+            return True
+        for ins in proj.disasm(addr, max_insns=10):
+            if ins["mnemonic"] in ("jmp", "call") and "0x" in ins["text"]:
+                try:
+                    if in_prot(int(ins["text"].split()[1], 16)):
+                        return True
+                except ValueError:
+                    pass
+        return False
+
+    def make_call_hook(discovered_caves: set[int]):
+        def on_call(_state, target_va: int):
+            if in_prot(target_va):
+                return None
+            if is_mutated_cave(target_va):
+                discovered_caves.add(target_va)
+                return None
+            if proj.arch != "x86":
+                return None
+            if target_va in pop_cache:
+                return pop_cache[target_va]
+            try:
+                callee = proj.add_function(target_va, name=f"callee_{target_va:x}")
+                ccfg = callee.cfg()
+                pops: set[int] = set()
+                blks = list(ccfg.blocks.values()) if isinstance(ccfg.blocks, dict) else list(ccfg.blocks)
+                for b in blks:
+                    for ins in proj.disasm(b.start_va, max_insns=200):
+                        if ins["va"] >= b.end_va:
+                            break
+                        if ins["mnemonic"] == "ret":
+                            parts = ins["text"].split()
+                            if len(parts) == 1:
+                                pops.add(0)
+                            elif len(parts) == 2 and parts[1].startswith("0x"):
+                                pops.add(int(parts[1], 16))
+                if len(pops) == 1:
+                    n = next(iter(pops))
+                    first = proj.disasm(target_va, max_insns=10)
+                    is_this = _reads_ecx_before_write(first)
+                    cc = "thiscall" if is_this else ("stdcall" if n > 0 else "cdecl")
+                    arity = (n // 4) + (1 if is_this else 0)
+                    eff = karyo.CallEffect(
+                        symbol_name=f"__karyo_va_{target_va:x}",
+                        arity=max(arity, 1 if is_this else 0),
+                        stdcall_pop_bytes=n,
+                        calling_conv=cc,
+                        clobber_writable_image=False,
+                        volatile_clobber_policy="zero",
+                    )
+                    pop_cache[target_va] = eff
+                    return eff
+            except Exception:
+                pass
+            pop_cache[target_va] = None
+            return None
+        return on_call
+
+    stack_base = 0x50000000 if proj.arch == "x86" else 0x5000000F0000
+    stack_top = stack_base + 0x10000
+    sentinel_va = stack_top + 0xFFF
+
+    extra_caves: set[int] = set()
+    iranges: list[tuple[int, int]] = list(prot_secs)
+    if not in_prot(va):
+        iranges.append((va, va + 0x20))
+
+    dev = None
+    for _ in range(3):
+        discovered: set[int] = set()
+        cfg = karyo.ConcolicConfig(
+            entry_va=va,
+            func_name=f"unmut_{va:x}",
+            fresh_stack=True,
+            stack_base=stack_base,
+            stack_top=stack_top,
+            sentinel_va=sentinel_va,
+            initial_reg_policy="zero",
+            initial_regs={"cf": 0, "pf": 0, "af": 0, "zf": 0, "sf": 0, "of": 0, "df": 0},
+            abi=abi,
+            memory=karyo.ConcolicMemorySpec(
+                writable_image="unknown",
+                symbolic_store_invalidates_stack=False,
+                arenas=[karyo.MemoryArena("stack", stack_base, 0x10000, thread_private=True)],
+            ),
+            call_boundary=karyo.CallBoundarySpec(
+                internal_ranges=iranges,
+                callee_effects=dict(iat_effects),
+                auto_inline_max_insns=64,
+                auto_noop_security_cookie=True,
+                speculative_indirect_tail_calls=True,
+                volatile_clobber_policy="zero",
+                custom_call_fn=make_call_hook(discovered),
+            ),
+            budgets=karyo.ConcolicBudgetSpec(max_nodes=10000, max_node_revisits=16, max_node_splits=64),
+            indirect=karyo.ConcolicIndirectSpec(finite_domain=True, max_rounds=16, use_smt=False),
+            post_opt=karyo.ConcolicPostOptSpec(level="full"),
+        )
+        dev = proj.explore_concolic(cfg)
+        new_caves = discovered - extra_caves
+        if not new_caves:
+            break
+        extra_caves |= new_caves
+        for c in sorted(new_caves):
+            iranges.append((c, c + 0x60))
+
+    assert dev is not None
+    ir = dev.ir
+    concolic_cleanup = [
+        passes.ForwardAllocaLoads,
+        passes.DeadAllocaStores,
+        passes.PruneDeadClobberRanges,
+        passes.ScalarizeAllocas(assume_isolated_slots=True),
+        passes.CompactStackFrame,
+        passes.SROA,
+        passes.EarlyCSE,
+        passes.DSE,
+        passes.DeadAlloca,
+        passes.SimplifyCFG,
+    ] + pipeline + [passes.DeadAllocaStores, passes.CompactStackFrame, passes.DeadAlloca]
+    ir.run_passes(concolic_cleanup)
+    ok, err = ir.verify()
+    if not ok:
+        raise RuntimeError(f"Concolic LLVM IR verification failed at {va:#x}: {err}")
+    if proj.arch == "x86" and any(
+        "call i32 %" in line or "call void %" in line for line in ir.text.splitlines()
+    ):
+        raise RuntimeError(
+            f"x86-32 indirect call with unknown calling convention/stack-pop at {va:#x} (refusing unsound patch)"
+        )
+    fn = proj.add_function(va, name=f"unmut_{va:x}")
+    fn.replace_ir(ir)
+    return fn, ir
+
+
 def unmutate_function(
     proj: karyo.Project,
     va: int,
@@ -95,12 +274,26 @@ def unmutate_function(
     pipeline: list[passes.PassSpec],
     raw_state_abi: bool = False,
     resolve_indirect: bool = False,
+    use_concolic: bool = False,
     abi: karyo.FuncAbi | None = None,
-) -> tuple[karyo.Function, karyo.LiftedIR, int]:
+    prot_secs: list[tuple[int, int]] | None = None,
+    iat_effects: dict[int, karyo.CallEffect] | None = None,
+    pop_cache: dict[int, karyo.CallEffect | None] | None = None,
+) -> tuple[karyo.Function, karyo.LiftedIR, int, str]:
     """Explore CFG, lift to LLVM IR, and run deobfuscation passes on one mutated function."""
     fn = proj.add_function(va, name=f"unmut_{va:x}")
     cfg = fn.cfg()
     cfg_blocks = len(cfg.blocks)
+    p_secs = prot_secs if prot_secs is not None else _protected_sections(proj)
+    iat_fx = iat_effects if iat_effects is not None else {}
+    p_cache = pop_cache if pop_cache is not None else {}
+
+    if use_concolic:
+        fn, ir = _unmutate_concolic(
+            proj, va, pipeline=pipeline, abi=abi,
+            prot_secs=p_secs, iat_effects=iat_fx, pop_cache=p_cache,
+        )
+        return fn, ir, cfg_blocks, "concolic"
 
     if resolve_indirect or cfg.unresolved_indirect_blocks:
         res = fn.resolve_indirect_jumps(opt_pipeline=pipeline)
@@ -112,7 +305,25 @@ def unmutate_function(
     ok, err = ir.verify()
     if not ok:
         raise RuntimeError(f"LLVM IR verification failed at {va:#x}: {err}")
-    return fn, ir, cfg_blocks
+
+    # Auto-fallback to concolic exploration when static lifting hits outlined call gadgets
+    # inside a protected section (manifesting as live `clobber_reg` / `unexplored` intrinsics).
+    ir_txt = ir.text
+    if (
+        not raw_state_abi
+        and p_secs
+        and ("@karyo.intrinsic.clobber_reg" in ir_txt or "@karyo.intrinsic.unexplored" in ir_txt)
+    ):
+        try:
+            c_fn, c_ir = _unmutate_concolic(
+                proj, va, pipeline=pipeline, abi=abi,
+                prot_secs=p_secs, iat_effects=iat_fx, pop_cache=p_cache,
+            )
+            return c_fn, c_ir, cfg_blocks, "concolic"
+        except Exception:
+            pass
+
+    return fn, ir, cfg_blocks, "static"
 
 
 def main() -> None:
@@ -165,6 +376,11 @@ def main() -> None:
         action="store_true",
         help="Run iterative indirect-jump CFG recovery before lifting",
     )
+    parser.add_argument(
+        "--concolic",
+        action="store_true",
+        help="Use concolic exploration (auto-inlines outlined mutation gadgets & code caves; also used as automatic fallback)",
+    )
     args = parser.parse_args()
 
     if not args.func and args.auto is None:
@@ -212,18 +428,26 @@ def main() -> None:
         else None
     )
 
+    prot_secs = _protected_sections(proj)
+    iat_effects = proj.iat_callee_effects() if hasattr(proj, "iat_callee_effects") else {}
+    pop_cache: dict[int, karyo.CallEffect | None] = {}
+
     cleaned: list[tuple[int, karyo.Function, karyo.LiftedIR]] = []
     with proj.experiment("unmutate") as exp:
         for va in target_vas:
             t_fn = time.perf_counter()
             try:
-                fn, ir, cfg_blks = unmutate_function(
+                fn, ir, cfg_blks, mode = unmutate_function(
                     proj,
                     va,
                     pipeline=pipeline,
                     raw_state_abi=args.raw_state,
                     resolve_indirect=args.resolve_indirect,
+                    use_concolic=args.concolic,
                     abi=explicit_abi,
+                    prot_secs=prot_secs,
+                    iat_effects=iat_effects,
+                    pop_cache=pop_cache,
                 )
             except Exception as exc:
                 print(f"  [!] {va:#x}: skipped ({exc})")
@@ -236,12 +460,12 @@ def main() -> None:
                     ir.emit_coff()
                 except Exception as exc:
                     msg = str(exc).splitlines()[0]
-                    print(f"  [!] {va:#x}: lifted ({ir.metrics.block_count} blks) but not COFF-ready ({msg})")
+                    print(f"  [!] {va:#x} [{mode}]: lifted ({ir.metrics.block_count} blks) but not COFF-ready ({msg})")
                     continue
 
             dt_ms = (time.perf_counter() - t_fn) * 1000.0
             print(
-                f"  [+] {va:#x}: cfg={cfg_blks:3d} blks -> "
+                f"  [+] {va:#x} [{mode}]: cfg={cfg_blks:3d} blks -> "
                 f"ir={ir.metrics.block_count:3d} blks, {ir.metrics.insn_count:4d} insns ({dt_ms:.1f}ms)"
             )
             cleaned.append((va, fn, ir))
