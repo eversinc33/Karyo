@@ -340,12 +340,12 @@ def _optimize(module):
         raise ValueError(f'LLVM verification failed: {exc}') from exc
 
 
-def _constant_edge(block, op, remaining, *, allow_symbolic=False):
-    # Temporarily expose the predicate as the sole return of the trace. LLVM
+def _constant_value(block, value, remaining):
+    # Temporarily expose the selector as the sole return of the trace. LLVM
     # optimizes a separate parsed copy, never the live SSA values or builder.
     builder = block.builder
-    predicate = builder.zext(block.condition(op), ir.IntType(block.target.bits))
-    probe = builder.ret(predicate)
+    selector = builder.zext(value, ir.IntType(block.target.bits))
+    probe = builder.ret(selector)
     try:
         remaining -= sum(len(bb.instructions) for bb in builder.function.blocks)
         if remaining < 0:
@@ -357,17 +357,15 @@ def _constant_edge(block, op, remaining, *, allow_symbolic=False):
             if term.opcode == 'ret':
                 value, = term.operands
                 if value.value_kind == llvm.ValueKind.constant_int:
-                    return (0 if value.get_constant_value() else 1), remaining
+                    return value.get_constant_value(), remaining
     finally:
         builder.remove(probe)
-    if allow_symbolic:
-        return None, remaining
-    raise ValueError('ARM unroll requires a constant branch condition')
+    return None, remaining
 
 
 def _unroll(graph, fn, initial, limit, overlay, path_split=False):
     # Bound every trace and repeated LLVM prefix processing independently of
-    # visits. With path_split, symbolic conditions fork one trace per edge.
+    # visits. With path_split, symbolic selectors fork one trace per edge.
     remaining_ops = 100_000
     remaining_probe_work = 500_000
 
@@ -394,26 +392,41 @@ def _unroll(graph, fn, initial, limit, overlay, path_split=False):
         if not edges:
             block.finish(graph, start, [])
             continue
-        if len(edges) == 2:
-            op = graph.ops[graph.ends[start] - 1]
-            edge, remaining_probe_work = _constant_edge(
-                block, op, remaining_probe_work, allow_symbolic=path_split)
-            if edge is None:
-                if len(fn.blocks) + 2 > MAX_BLOCKS:
-                    raise ValueError('ARM unroll global budget exceeded')
-                left, right = new_block(edges[0]), new_block(edges[1])
-                block.finish(graph, start, [left[1], right[1]])
-                for dest, child, child_placeholder in (left, right):
-                    work.append((dest, child, child_placeholder, block.state.copy(), visits.copy()))
-                continue
-            dest = edges[edge]
-        else:
-            dest, = edges
-        if len(fn.blocks) + 1 > MAX_BLOCKS:
+        if len(edges) > 1:
+            last = graph.ends[start] - 1
+            op = graph.ops[last]
+            indirect = op.opcode.name == 'BRANCHIND'
+            if indirect:
+                selector = _integer(block.read(op.inputs[0]), 'indirect target')
+            elif op.opcode.name == 'CBRANCH':
+                selector = block.condition(op)
+            else:
+                raise ValueError(f'unsupported multi-edge {op.opcode.name}')
+            value, remaining_probe_work = _constant_value(block, selector, remaining_probe_work)
+            if value is not None:
+                if indirect:
+                    addresses = [graph.address[dest] for dest in graph.indirect[last]]
+                    if value not in addresses:
+                        raise ValueError('ARM unroll indirect target is outside the proven finite set')
+                    edge = addresses.index(value)
+                else:
+                    edge = 0 if value else 1
+                edges = (edges[edge],)
+            elif not path_split:
+                purpose = 'indirect target' if indirect else 'branch condition'
+                raise ValueError(f'ARM unroll requires a constant {purpose}')
+        if len(fn.blocks) + len(edges) > MAX_BLOCKS:
             raise ValueError('ARM unroll global budget exceeded')
-        dest, successor, successor_placeholder = new_block(dest)
-        block.finish(graph, start, [successor])
-        work.append((dest, successor, successor_placeholder, block.state.copy(), visits))
+        children = [new_block(dest) for dest in edges]
+        block.finish(graph, start, [child for _, child, _ in children])
+        for index, (dest, child, child_placeholder) in enumerate(children):
+            state = block.state.copy()
+            if len(edges) > 1 and indirect:
+                # SLEIGH may copy the target into PC before branching. Refine
+                # identical SSA values only, never infer a wider register view.
+                chosen = ir.Constant(selector.type, graph.address[graph.indirect[last][index]])
+                state = {key: chosen if item is selector else item for key, item in state.items()}
+            work.append((dest, child, child_placeholder, state, visits.copy()))
 
 
 def lift_arm(data: bytes, abi: str, instructions: list[dict], *, unroll=0, inline_depth=0, arg_count=2,

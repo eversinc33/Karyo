@@ -165,10 +165,14 @@ def test_a_four_bit_mask_is_not_capped_to_the_available_table():
         read_elf(masked_image(code), va=0x1100, count=12, lift=True)
 
 
-@pytest.mark.parametrize('options', [{}, {'unroll': 2}, {'unroll': 2, 'path_split': True}])
-def test_a_masked_multi_target_cycle_is_still_rejected(options):
+@pytest.mark.parametrize('options,reason', [
+    ({}, 'loops'),
+    ({'unroll': 2}, 'constant indirect target'),
+    ({'unroll': 2, 'path_split': True}, 'visit limit'),
+])
+def test_a_masked_multi_target_cycle_is_still_rejected(options, reason):
     code = ABS64[:-8] + bytes.fromhex('f6ffff17')
-    with pytest.raises(ValueError, match='loops|acyclic'):
+    with pytest.raises(ValueError, match=reason):
         read_elf(masked_image(code), va=0x1100, count=11, lift=True, **options)
 
 

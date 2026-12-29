@@ -77,9 +77,6 @@ class Graph:
         except CycleError as exc:
             if not allow_cycles:
                 raise ValueError('loops are not supported in the ARM integer projection') from exc
-            if any(len(edges) > 1 and self.ops[self.ends[start] - 1].opcode.name == 'BRANCHIND'
-                   for start, edges in self.edges.items()):
-                raise ValueError('multi-target ARM indirect jumps require an acyclic graph') from exc
             self.order = None
 
     def _destinations(self, index):
