@@ -166,6 +166,7 @@ add_library(karyo_passes STATIC
   src/passes/reg_phi_passes.cpp
   src/passes/path_specialize.cpp
   src/passes/mba_simplify.cpp
+  src/passes/mba_linear_solver.cpp
   src/passes/mba_split_limbs_and_ivs.cpp
   src/passes/branch_cond_prop.cpp
   src/passes/branch_cond_prop_cones.cpp

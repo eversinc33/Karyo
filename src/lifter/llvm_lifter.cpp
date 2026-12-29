@@ -616,7 +616,9 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
       if (std::string_view(rname) == sp_reg_name(arch_)) continue;
       if (auto* cr = find_reg(reg_by_name, rname)) {
         llvm::Value* slot = builder.CreateInBoundsGEP(iptr_ty, state_ptr, llvm::ConstantInt::get(iptr_ty, idx));
-        llvm::Value* val = builder.CreateLoad(iptr_ty, slot);
+        llvm::LoadInst* val = builder.CreateLoad(iptr_ty, slot);
+        // Architectural entry GPRs in `raw_state_abi` are always initialized concrete values.
+        val->setMetadata(llvm::LLVMContext::MD_noundef, llvm::MDNode::get(ctx, {}));
         builder.CreateStore(val, cr->alloca);
       }
     }

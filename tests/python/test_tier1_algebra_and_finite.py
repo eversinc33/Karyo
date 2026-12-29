@@ -131,7 +131,8 @@ entry:
   %hi_sh = shl i32 %hi, 16
   %lo = and i32 %x, 65535
   %res = or i32 %hi_sh, %lo
-  %z = xor i32 %res, %res
+  %sr = lshr i32 %res, 1
+  %z = xor i32 %res, %sr
   ret i32 %z
 }
 """
@@ -146,7 +147,7 @@ entry:
     assert "shl nuw i128" in ir.text
     assert "shl nuw i64" in ir.text
     assert "shl nuw i32" in ir.text
-    assert "xor i32 %res, %res" in ir.text
+    assert "xor i32 %res, %sr" in ir.text
 
 
 def test_select_linear_multi_use_cond_match_and_guards():
@@ -173,9 +174,12 @@ entry:
   %si1 = select i1 %ic1, i64 1, i64 2
   %r3 = add i64 %si0, %si1
 
-  %o1 = add i64 %r1, %t
-  %o2 = add i64 %o1, %r2
-  %o3 = add i64 %o2, %r3
+  %h1 = lshr i64 %r1, 1
+  %o1 = xor i64 %h1, %t
+  %h2 = lshr i64 %r2, 2
+  %o2 = xor i64 %o1, %h2
+  %h3 = lshr i64 %r3, 3
+  %o3 = xor i64 %o2, %h3
   ret i64 %o3
 }
 """,

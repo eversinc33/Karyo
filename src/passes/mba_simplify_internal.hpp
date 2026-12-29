@@ -1,6 +1,7 @@
 #pragma once
 
 #include <llvm/ADT/APInt.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
@@ -14,6 +15,15 @@ namespace karyo::passes::mba_detail {
 
 // Returns the multiplicative inverse of odd `a` modulo `2^a.getBitWidth()`.
 llvm::APInt mod_inverse_odd(const llvm::APInt& a);
+
+// Matches `cand == ~base` via direct bitwise NOT, `x - 1 == ~(-x)`, or `(~K) - x == ~(x + K)`.
+bool is_not_of(llvm::Value* cand, llvm::Value* base, llvm::Value** shared_var = nullptr,
+               bool* prefer_keep_base = nullptr);
+
+// Exact 2-level stratified Zhou / SiMBA linear-MBA solver (arbitrary integer widths 2..128).
+llvm::Value* try_simplify_stratified_linear_mba(llvm::Instruction* I, const llvm::DominatorTree& DT,
+                                                const llvm::DenseSet<const llvm::Value*>& freeze_cone,
+                                                llvm::IRBuilder<>& B, bool* out_created_freeze = nullptr);
 
 // Recombines 2-limb split-carry ADD+ADC patterns (constant-offset and general `x + y`)
 // for arbitrary integer bitwidth W >= 2 and split width 1 <= K < W into plain `add iW`.

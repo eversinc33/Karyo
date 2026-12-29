@@ -11670,17 +11670,22 @@ entry:
   %s4 = select i1 %c, i64 16, i64 -7059744878994946956
   %r2 = add i64 %s3, %s4
 
-  ; Keep %s1 and %s3 multi-use to verify `cond_noundef && rem_pure_const` works on multi-use selects.
+  ; Keep %s1 and %s3 multi-use to verify `cond_noundef && rem_pure_const` works on multi-use selects,
+  ; and observe each independently via non-linear `lshr`+`xor` so `%r1`/`%r2`/`%r3` stay distinct.
   %neg_x = sub i64 0, %x
   %neg_x_16 = add i64 %neg_x, 16
   %s5 = select i1 %c, i64 %neg_x_16, i64 0
   %bx = add i64 %base, %x
   %r3 = add i64 %bx, %s5
 
-  %u1 = add i64 %r1, %r2
-  %u2 = add i64 %u1, %r3
-  %u3 = add i64 %u2, %s1
-  %u4 = add i64 %u3, %s3
+  %h1 = lshr i64 %r1, 1
+  %u1 = xor i64 %h1, %r2
+  %h2 = lshr i64 %r3, 2
+  %u2 = xor i64 %u1, %h2
+  %h3 = lshr i64 %s1, 3
+  %u3 = xor i64 %u2, %h3
+  %h4 = lshr i64 %s3, 4
+  %u4 = xor i64 %u3, %h4
   ret i64 %u4
 }
 )";
@@ -15413,8 +15418,10 @@ entry:
   %hi_sh = shl i32 %hi, 16
   %lo = and i32 %x, 65535
   %res = or i32 %hi_sh, %lo
-  %obs1 = xor i32 %res, %hi_sh
-  %obs2 = xor i32 %obs1, %lo
+  %s1 = lshr i32 %hi_sh, 1
+  %s2 = lshr i32 %lo, 1
+  %obs1 = xor i32 %res, %s1
+  %obs2 = xor i32 %obs1, %s2
   ret i32 %obs2
 }
 )",
@@ -15427,7 +15434,8 @@ entry:
   %hi_sh = shl i32 %hi, 16
   %lo = and i32 %x, 65535
   %res = or i32 %hi_sh, %lo
-  %z = xor i32 %res, %res
+  %sr = lshr i32 %res, 1
+  %z = xor i32 %res, %sr
   ret i32 %z
 }
 )",
@@ -23067,9 +23075,14 @@ entry:
     auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mod, nullptr);
     mod->run_passes("mba_simplify");
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
     const std::string out = mod->to_ir_string();
-    EXPECT_NE(out.find("%x = xor i64 %sum, %y"), std::string::npos) << out;
-    EXPECT_NE(out.find("%res_sum = xor i64 %sum, %y"), std::string::npos) << out;
+    // Disjoint-add cancellation must never fold `%x`/`%res_sum`/`%res_not` into `%a` when
+    // `%y` or `%sum` escapes under non-`noundef` inputs (the stratified solver may still
+    // soundly fold `%sum` itself into `or i64 %y, 255`, keeping correlation with `%y`).
+    EXPECT_NE(out.find("%x = xor i64 "), std::string::npos) << out;
+    EXPECT_NE(out.find("%res_sum = xor i64 "), std::string::npos) << out;
     EXPECT_NE(out.find("%res_not = xor i64 %sum, %y"), std::string::npos) << out;
     EXPECT_NE(out.find("sub <2 x i64> %a, %b"), std::string::npos) << out;
   }

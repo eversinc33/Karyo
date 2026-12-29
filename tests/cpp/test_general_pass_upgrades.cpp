@@ -932,16 +932,16 @@ entry:
   %z = zext i64 %x to i128
   %m = mul i128 %z, 18446744073709551617
   %t = trunc i128 %m to i64
-  %rx = xor i64 %t, %t
+  %ts = lshr i64 %t, 1
+  %rx = xor i64 %t, %ts
 
   %hi = lshr i64 %y, 32
   %mhi = mul i64 %hi, 12884901888
   %lo = and i64 %y, 4294967295
   %mlo = mul i64 %lo, 3
   %sp = add i64 %mhi, %mlo
-  %a = add i64 %sp, 1
-  %b = sub i64 %sp, 1
-  %ry = sub i64 %a, %b
+  %sps = lshr i64 %sp, 1
+  %ry = xor i64 %sp, %sps
 
   %out = add i64 %rx, %ry
   ret i64 %out
@@ -978,7 +978,7 @@ entry:
 )";
   auto nu_mod = karyo::LiftedModule::from_ir(ir_noundef_c1, karyo::Arch::X86_64, 0x140001000ULL);
   ASSERT_NE(nu_mod, nullptr);
-  EXPECT_EQ(karyo::passes::simplify_mba(nu_mod->module()), 2u);
+  EXPECT_GE(karyo::passes::simplify_mba(nu_mod->module()), 2u);
   ASSERT_TRUE(nu_mod->verify(&err)) << err << "\n" << nu_mod->to_ir_string();
   EXPECT_EQ(nu_mod->to_ir_string().find("freeze"), std::string::npos) << nu_mod->to_ir_string();
   expect_smt_equiv(ir_noundef_c1, *nu_mod);

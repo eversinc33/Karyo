@@ -69,7 +69,7 @@ def test_raw_state_abi_stack_param_opt_in_and_preserves_indexed_stack(tmp_path):
     sig_stack = next(line for line in text.splitlines() if line.startswith("define "))
     assert "ptr noalias %state, ptr %karyo_stack)" in sig_stack
     assert "alloca [65536 x i8]" not in text
-    assert "undef" not in text
+    assert " undef" not in text
     assert "poison" not in text
     assert "load i64, ptr addrspace(1)" in text
     assert "store i64" in text and "ptr addrspace(1)" in text

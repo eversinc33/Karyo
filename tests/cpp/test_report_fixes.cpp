@@ -235,7 +235,7 @@ TEST(ReportFixesTest, RawStateAbiOptInStackParamPreservesIndexedStackOps) {
     const std::string ir = mod->to_ir_string();
     EXPECT_EQ(ir.find("alloca [65536 x i8]"), std::string::npos);
     EXPECT_EQ(ir.find("poison"), std::string::npos);
-    EXPECT_EQ(ir.find("undef"), std::string::npos);
+    EXPECT_EQ(ir.find(" undef"), std::string::npos);
     // Indexed load from addrspace(1) and indexed store to addrspace(1) must both survive.
     unsigned as1_loads = 0;
     unsigned as1_stores = 0;

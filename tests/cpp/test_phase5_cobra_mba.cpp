@@ -1148,3 +1148,449 @@ define i8 @overshift_arity(i64 %x, i64 %y, i64 %z) {
     EXPECT_TRUE(eq.equivalent);
   }
 }
+
+TEST(Phase5CobraMba, StratifiedZhouSiMBALinearMbaSolverAndGuards) {
+  auto count_ops = [](const llvm::Function& F) -> unsigned {
+    unsigned n = 0;
+    for (const auto& BB : F) {
+      for (const auto& I : BB) {
+        if (!I.isTerminator()) ++n;
+      }
+    }
+    return n;
+  };
+
+  struct PosCase {
+    const char* name;
+    const char* ir;
+    unsigned max_expected_ops;
+    bool run_smt;
+  };
+  const PosCase pos_cases[] = {
+      {"add_xor_and",
+       R"(
+define i64 @f(i64 %x, i64 %y) {
+  %a = xor i64 %x, %y
+  %b = and i64 %x, %y
+  %c = shl i64 %b, 1
+  %r = add i64 %a, %c
+  ret i64 %r
+})",
+       1, true},
+      {"add_or_and",
+       R"(
+define i64 @f(i64 %x, i64 %y) {
+  %a = or i64 %x, %y
+  %b = and i64 %x, %y
+  %r = add i64 %a, %b
+  ret i64 %r
+})",
+       1, true},
+      {"add_2or_sub_xor",
+       R"(
+define i64 @f(i64 %x, i64 %y) {
+  %a = or i64 %x, %y
+  %b = shl i64 %a, 1
+  %c = xor i64 %x, %y
+  %r = sub i64 %b, %c
+  ret i64 %r
+})",
+       1, true},
+      {"sub_xor_andnot",
+       R"(
+define i64 @f(i64 %x, i64 %y) {
+  %nx = xor i64 %x, -1
+  %a = and i64 %nx, %y
+  %b = shl i64 %a, 1
+  %c = xor i64 %x, %y
+  %r = sub i64 %c, %b
+  ret i64 %r
+})",
+       1, true},
+      {"mba_coeff_obf_add_exact",
+       R"(
+define i64 @f(i64 %x, i64 %y) {
+  %x1 = xor i64 %x, %y
+  %a1 = and i64 %x, %y
+  %o1 = or i64 %x, %y
+  %t1 = mul i64 %x1, 3
+  %t2 = mul i64 %a1, 6
+  %t3 = mul i64 %o1, 2
+  %t4 = mul i64 %a1, 2
+  %s1 = add i64 %t1, %t2
+  %s2 = sub i64 %s1, %t3
+  %r = sub i64 %s2, %t4
+  ret i64 %r
+})",
+       1, true},
+      {"mba_coeff_obf_or_plus_y",
+       R"(
+define i64 @f(i64 %x, i64 %y) {
+  %t1 = or i64 %x, %y
+  %t2 = xor i64 %x, %y
+  %nx = xor i64 %x, -1
+  %t3 = and i64 %nx, %y
+  %m1 = mul i64 %t1, 3
+  %m2 = mul i64 %t2, -2
+  %m3 = mul i64 %t3, 2
+  %s1 = add i64 %m1, %m2
+  %s2 = add i64 %s1, %m3
+  %r = sub i64 %s2, %y
+  ret i64 %r
+})",
+       3, true},
+      {"mba_coeff_obf_or_plus_y_noundef",
+       R"(
+define i64 @f(i64 noundef %x, i64 noundef %y) {
+  %t1 = or i64 %x, %y
+  %t2 = xor i64 %x, %y
+  %nx = xor i64 %x, -1
+  %t3 = and i64 %nx, %y
+  %m1 = mul i64 %t1, 3
+  %m2 = mul i64 %t2, -2
+  %m3 = mul i64 %t3, 2
+  %s1 = add i64 %m1, %m2
+  %s2 = add i64 %s1, %m3
+  %r = sub i64 %s2, %y
+  ret i64 %r
+})",
+       2, true},
+      {"mba_3var_linear",
+       R"(
+define i64 @f(i64 %x, i64 %y, i64 %z) {
+  %xy1 = xor i64 %x, %y
+  %xy2 = and i64 %x, %y
+  %xy3 = shl i64 %xy2, 1
+  %xy = add i64 %xy1, %xy3
+  %yz1 = xor i64 %y, %z
+  %yz2 = and i64 %y, %z
+  %yz3 = shl i64 %yz2, 1
+  %yz = add i64 %yz1, %yz3
+  %s = add i64 %xy, %yz
+  %r = sub i64 %s, %y
+  ret i64 %r
+})",
+       2, true},
+      {"mba_4var_linear",
+       R"(
+define i64 @f(i64 %x, i64 %y, i64 %z, i64 %w) {
+  %a = or i64 %x, %y
+  %b = and i64 %x, %y
+  %xy = add i64 %a, %b
+  %nz = xor i64 %z, -1
+  %c = and i64 %nz, %w
+  %d = shl i64 %c, 1
+  %e = xor i64 %z, %w
+  %zw = sub i64 %e, %d
+  %r = add i64 %xy, %zw
+  ret i64 %r
+})",
+       3, true},
+      {"shift_pull_out_const_add",
+       R"(
+define i64 @f(i64 %x) {
+  %a = xor i64 %x, 305419896
+  %s = shl i64 %x, 1
+  %b = and i64 %s, 610839792
+  %r = add i64 %a, %b
+  ret i64 %r
+})",
+       1, true},
+      {"xor_from_or_sub_and",
+       R"(
+define i64 @f(i64 %x, i64 %y) {
+  %a = or i64 %x, %y
+  %b = and i64 %x, %y
+  %r = sub i64 %a, %b
+  ret i64 %r
+})",
+       1, true},
+      {"xor_from_add_sub_2and",
+       R"(
+define i64 @f(i64 %x, i64 %y) {
+  %a = add i64 %x, %y
+  %b = and i64 %x, %y
+  %c = shl i64 %b, 1
+  %r = sub i64 %a, %c
+  ret i64 %r
+})",
+       1, true},
+      {"negated_and_polarity",
+       R"(
+define i64 @f(i64 %x, i64 %y) {
+  %a = or i64 %x, %y
+  %nx = xor i64 %x, -1
+  %ny = xor i64 %y, -1
+  %b = or i64 %nx, %ny
+  %c = and i64 %a, %b
+  %d = xor i64 %a, %b
+  %r = sub i64 %c, %d
+  ret i64 %r
+})",
+       4, true},
+      {"family3_3var_xor_mba",
+       R"(
+define i64 @f(i64 %x, i64 %y, i64 %z) {
+  %xy_or = or i64 %x, %y
+  %xy_and = and i64 %x, %y
+  %xy = xor i64 %xy_or, %xy_and
+  %xyz_or = or i64 %xy, %z
+  %xyz_and = and i64 %xy, %z
+  %r = sub i64 %xyz_or, %xyz_and
+  ret i64 %r
+})",
+       2, true},
+      {"overlap_peel_sum_sub_and",
+       R"(
+define i64 @f(i64 %x, i64 %y) {
+  %sum = add i64 %x, %y
+  %lo = and i64 %sum, 255
+  %r = sub i64 %sum, %lo
+  ret i64 %r
+})",
+       2, true},
+      {"width_i8_linear_add",
+       R"(
+define i8 @f(i8 %x, i8 %y) {
+  %a = xor i8 %x, %y
+  %b = and i8 %x, %y
+  %c = shl i8 %b, 1
+  %r = add i8 %a, %c
+  ret i8 %r
+})",
+       1, true},
+      {"freeze_alias_j_lt_i_2leaf",
+       R"(
+define i64 @f(i64 %x) {
+  %f = freeze i64 %x
+  %a = xor i64 %x, %f
+  %b = and i64 %x, %f
+  %c = shl i64 %b, 1
+  %r = add i64 %a, %c
+  ret i64 %r
+})",
+       2, true},
+      {"freeze_alias_j_lt_i_3leaf",
+       R"(
+define i64 @f(i64 %x, i64 %y) {
+  %f = freeze i64 %x
+  %a = xor i64 %x, %f
+  %b = and i64 %x, %f
+  %c = shl i64 %b, 1
+  %s = add i64 %a, %c
+  %r = add i64 %s, %y
+  ret i64 %r
+})",
+       3, true},
+      {"width_i128_linear_add",
+       R"(
+define i128 @f(i128 %x, i128 %y) {
+  %a = xor i128 %x, %y
+  %b = and i128 %x, %y
+  %c = shl i128 %b, 1
+  %r = add i128 %a, %c
+  ret i128 %r
+})",
+       1, false},
+  };
+
+  for (const auto& tc : pos_cases) {
+    auto orig = karyo::LiftedModule::from_ir(tc.ir, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(tc.ir, karyo::Arch::X86_64);
+    ASSERT_NE(orig, nullptr) << tc.name;
+    ASSERT_NE(opt, nullptr) << tc.name;
+    EXPECT_GT(karyo::passes::simplify_mba(opt->module()), 0u) << tc.name << "\n" << opt->to_ir_string();
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << tc.name << ": " << err << "\n" << opt->to_ir_string();
+    auto* f = opt->module().getFunction("f");
+    ASSERT_NE(f, nullptr) << tc.name;
+    EXPECT_LE(count_ops(*f), tc.max_expected_ops) << tc.name << "\n" << opt->to_ir_string();
+    if (tc.run_smt) {
+      karyo::EquivOptions eq_opts;
+      eq_opts.timeout_ms = 5000;
+      auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+      EXPECT_EQ(eq.status, karyo::EquivStatus::Proven) << tc.name << ": " << eq.reason << "\n" << opt->to_ir_string();
+      EXPECT_TRUE(eq.equivalent) << tc.name << "\n" << opt->to_ir_string();
+    }
+  }
+
+  // Adversarial negative cases: must NEVER miscompile on unstratified expressions,
+  // overshifts, escaping `undef` intermediates, `freeze` poison flags, or repeated operands.
+  {
+    // Unstratified: `(x + x) & x` equals 0 on {0,1} yet equals 2 at x = 3.
+    // Even if `add %x, %x` is canonicalized to `mul %x, 2`, `%r` must stay SMT-equivalent.
+    {
+      const char* ir = R"(
+define i64 @unstrat_add_in_and(i64 %x) {
+  %dbl = add i64 %x, %x
+  %r = and i64 %dbl, %x
+  ret i64 %r
+})";
+      auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+      auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+      ASSERT_NE(orig, nullptr);
+      ASSERT_NE(opt, nullptr);
+      karyo::passes::simplify_mba(opt->module());
+      std::string err;
+      ASSERT_TRUE(opt->verify(&err)) << err;
+      EXPECT_EQ(opt->to_ir_string().find("ret i64 0"), std::string::npos) << opt->to_ir_string();
+      auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt);
+      EXPECT_EQ(eq.status, karyo::EquivStatus::Proven) << eq.reason;
+      EXPECT_TRUE(eq.equivalent);
+    }
+
+    const char* neg_cases[] = {
+        // Unstratified: `((x << 1) ^ x) - x` matches `2*x` on {0,1} yet equals 2 != 6 at x = 3.
+        R"(
+define i64 @unstrat_shl_in_xor(i64 %x) {
+  %s = shl i64 %x, 1
+  %a = xor i64 %s, %x
+  %r = sub i64 %a, %x
+  ret i64 %r
+})",
+        // Overshift: `shl i8 %x, 8` is poison; must not be treated as a valid shift_k = 8.
+        R"(
+define i8 @overshift_i8(i8 %x) {
+  %s = shl i8 %x, 8
+  %a = and i8 %s, 2
+  %b = xor i8 %x, 1
+  %r = add i8 %b, %a
+  ret i8 %r
+})",
+        // Escaping intermediate on non-`noundef` leaf: `%a = xor %x, %y` escapes so `%r` must not
+        // break `undef` correlation between `%a` and `%r`.
+        R"(
+define { i64, i64 } @escaping_undef_cone(i64 %x, i64 %y) {
+  %a = xor i64 %x, %y
+  %b = and i64 %x, %y
+  %c = shl i64 %b, 1
+  %r = add i64 %a, %c
+  %p0 = insertvalue { i64, i64 } poison, i64 %r, 0
+  %p1 = insertvalue { i64, i64 } %p0, i64 %a, 1
+  ret { i64, i64 } %p1
+})",
+        // Poison-flagged `is_not_of` leaf inside a `freeze` cone must not be dropped.
+        R"(
+define i64 @freeze_poison_is_not_of(i64 %x) {
+  %a = add nsw i64 %x, 10
+  %b = sub i64 -11, %x
+  %m = and i64 %a, 255
+  %s = add i64 %m, %b
+  %fr = freeze i64 %s
+  ret i64 %fr
+})",
+        // Bare non-`noundef` leaf replacement must NOT fold when single use is in another block/loop.
+        R"(
+define i64 @bare_leaf_loop_use(i64 %x) {
+entry:
+  %a = and i64 %x, 1
+  %b = and i64 %x, -2
+  %r = add i64 %a, %b
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inc, %loop ]
+  %acc = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %next = xor i64 %acc, %r
+  %inc = add i32 %i, 1
+  %cond = icmp eq i32 %inc, 2
+  br i1 %cond, label %exit, label %loop
+exit:
+  ret i64 %next
+})",
+    };
+    for (const char* ir : neg_cases) {
+      auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+      auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+      ASSERT_NE(orig, nullptr);
+      ASSERT_NE(opt, nullptr);
+      EXPECT_EQ(karyo::passes::simplify_mba(opt->module()), 0u) << opt->to_ir_string();
+      std::string err;
+      ASSERT_TRUE(opt->verify(&err)) << err;
+    }
+
+    // Cross-block cone boundary: preheader `%c = xor i64 %x, 12345` MUST stay in `entry:`
+    // (never sunk into `%loop` or collapsed via `%r -> 0`), while `%t = (%c ^ %e) ^ %e`
+    // soundly folds in `%loop` to the loop-invariant preheader value `%c`.
+    {
+      const char* ir = R"(
+define i64 @bijective_hoisted_child_loop(i64 %x) {
+entry:
+  %c = xor i64 %x, 12345
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inc, %loop ]
+  %acc = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %e = xor i64 %x, 12345
+  %r = xor i64 %c, %e
+  %t = xor i64 %r, %e
+  %next = xor i64 %acc, %t
+  %inc = add i32 %i, 1
+  %cond = icmp eq i32 %inc, 2
+  br i1 %cond, label %exit, label %loop
+exit:
+  ret i64 %next
+})";
+      auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+      ASSERT_NE(opt, nullptr);
+      karyo::passes::simplify_mba(opt->module());
+      std::string err;
+      ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+      const std::string out = opt->to_ir_string();
+      const auto pos_entry = out.find("entry:");
+      const auto pos_loop = out.find("loop:");
+      const auto pos_c = out.find("%c = xor i64 %x, 12345");
+      ASSERT_NE(pos_entry, std::string::npos);
+      ASSERT_NE(pos_loop, std::string::npos);
+      EXPECT_NE(pos_c, std::string::npos) << out;
+      EXPECT_GT(pos_c, pos_entry) << out;
+      EXPECT_LT(pos_c, pos_loop) << out;
+      EXPECT_NE(out.find("%next = xor i64 %acc, %c"), std::string::npos) << out;
+    }
+
+    // FreezeInst leaf aliasing must NOT blind the escaping-intermediate `undef` guard:
+    // `%a = xor %f, %x` must be peeled so `%r` keeps adding `%a` (preserving LSB parity
+    // between `%r` and `%a` under `%x = undef`) rather than collapsing `%r` to `shl %f, 1`.
+    {
+      const char* ir = R"(
+define { i64, i64 } @freeze_alias_escaping_undef(i64 %x) {
+  %f = freeze i64 %x
+  %a = xor i64 %f, %x
+  %b = and i64 %f, %x
+  %c = shl i64 %b, 1
+  %r = add i64 %a, %c
+  %p0 = insertvalue { i64, i64 } poison, i64 %r, 0
+  %p1 = insertvalue { i64, i64 } %p0, i64 %a, 1
+  ret { i64, i64 } %p1
+})";
+      auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+      ASSERT_NE(opt, nullptr);
+      karyo::passes::simplify_mba(opt->module());
+      std::string err;
+      ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+      const std::string out = opt->to_ir_string();
+      EXPECT_NE(out.find("%a = xor i64 %f, %x"), std::string::npos) << out;
+      EXPECT_NE(out.find("add i64 %a,"), std::string::npos) << out;
+    }
+  }
+
+  // Regression: repeated operands in `@llvm.fshl(%x, %x, 53)` must not double-free in `maybe_dead`.
+  {
+    const char* ir_fshl = R"(
+define i64 @fshl_repeated_op(i64 noundef %a) {
+entry:
+  %x = call i64 @llvm.fshl.i64(i64 %a, i64 %a, i64 11)
+  %y = call i64 @llvm.fshl.i64(i64 %x, i64 %x, i64 53)
+  ret i64 %y
+}
+declare i64 @llvm.fshl.i64(i64, i64, i64)
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir_fshl, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(ir_fshl, karyo::Arch::X86_64);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_GT(karyo::passes::simplify_mba(opt->module()), 0u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    EXPECT_NE(opt->to_ir_string().find("ret i64 %a"), std::string::npos) << opt->to_ir_string();
+  }
+}
