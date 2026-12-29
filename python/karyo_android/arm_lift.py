@@ -10,6 +10,8 @@ from .arm_ops import DIV_OPS, SUPPORTED, lower
 
 # Preserve link provenance through copies, spills and joins, never as an integer.
 _LINK = object()
+# A possibly written global byte must never fall back to its ELF initial value.
+_GLOBAL_UNKNOWN = object()
 
 
 @dataclass(frozen=True)
@@ -310,7 +312,10 @@ def _join(builder, sources):
     if len(sources) == 1:
         return sources[0][1].copy()
     state = {}
-    for key in sources[0][1]:
+    keys = dict.fromkeys(sources[0][1])
+    for _, incoming in sources[1:]:
+        keys.update((key, None) for key in incoming if isinstance(key, tuple) and key[0] == 'global')
+    for key in keys:
         values = [s.get(key) for _, s in sources]
         first = values[0]
         if all(value == first for value in values):
@@ -320,6 +325,8 @@ def _join(builder, sources):
             for (block, _), value in zip(sources, values):
                 phi.add_incoming(value, block)
             state[key] = phi
+        elif isinstance(key, tuple) and key[0] == 'global':
+            state[key] = _GLOBAL_UNKNOWN
         # Undefined on any path means unavailable, not an LLVM undef.
     return state
 
