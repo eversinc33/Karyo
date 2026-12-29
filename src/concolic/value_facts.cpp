@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <deque>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -36,6 +37,48 @@ ValueFacts::KnownBits zext_or_trunc_kb(ValueFacts::KnownBits kb, unsigned src_bi
   const uint64_t src_mask = mask_bits(~uint64_t{0}, src_bits);
   const uint64_t hi_zero = out_mask & ~src_mask;
   return {(kb.zero & src_mask) | hi_zero, kb.one & src_mask};
+}
+
+// Breadth-first frontier expansion returning the set of nodes to expand within `(max_nodes, max_leaves)`.
+// Any non-constant node reachable from `root` not in the returned set becomes a shared cutset leaf.
+template <typename IsConstFn, typename IsExpandableFn, typename ForEachChildFn>
+std::unordered_set<ValueId> build_bfs_cutset_expanded(ValueId root, size_t max_nodes, size_t max_leaves,
+                                                      IsConstFn&& is_const, IsExpandableFn&& is_expandable,
+                                                      ForEachChildFn&& for_each_child, bool* out_was_cut = nullptr) {
+  std::unordered_set<ValueId> expanded, frontier, consts;
+  std::deque<ValueId> q;
+  frontier.insert(root);
+  if (is_expandable(root)) q.push_back(root);
+  bool cut = false;
+  while (!q.empty()) {
+    const ValueId u = q.front();
+    q.pop_front();
+    if (!frontier.contains(u)) continue;
+    llvm::SmallVector<ValueId, 3> ch;
+    for_each_child(u, [&](ValueId c) {
+      if (c != 0 && std::find(ch.begin(), ch.end(), c) == ch.end()) ch.push_back(c);
+    });
+    size_t add_front = 0, add_const = 0;
+    for (ValueId c : ch) {
+      if (is_const(c)) add_const += !consts.contains(c);
+      else if (!expanded.contains(c) && !frontier.contains(c)) ++add_front;
+    }
+    if (expanded.size() + frontier.size() + consts.size() + add_front + add_const > max_nodes ||
+        frontier.size() - 1u + add_front > max_leaves) {
+      cut = true;
+      continue;
+    }
+    frontier.erase(u);
+    expanded.insert(u);
+    for (ValueId c : ch) {
+      if (is_const(c)) consts.insert(c);
+      else if (!expanded.contains(c) && frontier.insert(c).second && is_expandable(c)) q.push_back(c);
+    }
+  }
+  if (out_was_cut) {
+    *out_was_cut = cut || std::any_of(frontier.begin(), frontier.end(), is_expandable);
+  }
+  return expanded;
 }
 
 bool is_pure_bitwise_op(uint32_t opcode) {
@@ -474,65 +517,78 @@ std::optional<uint64_t> ValueFacts::try_prove_const_truth_table(ValueId root) co
   std::unordered_map<ValueId, uint32_t> id_to_step;
   std::unordered_map<ValueId, uint32_t> leaf_to_var;
   uint32_t num_vars = 0;
-  bool aborted = false;
-
-  struct Frame {
-    ValueId id;
-    bool expanded;
+  auto is_const_w = [&](ValueId id) {
+    const ValueGraph::Node n = graph_.node(id);
+    return n.kind == ValueGraph::Kind::Constant && n.bits == width;
   };
-  std::vector<Frame> stk;
-  stk.push_back({root, false});
+  auto is_exp_w = [&](ValueId id) {
+    const ValueGraph::Node n = graph_.node(id);
+    return n.kind == ValueGraph::Kind::Op && n.bits == width && is_pure_bitwise_op(n.opcode) && n.a != 0 &&
+           graph_.bits(n.a) == width && (n.b == 0 || graph_.bits(n.b) == width);
+  };
 
-  while (!stk.empty()) {
-    const Frame f = stk.back();
-    stk.pop_back();
-    if (id_to_step.contains(f.id)) continue;
-    if (steps.size() >= kMaxNodes) {
-      aborted = true;
-      break;
-    }
+  auto collect_steps = [&](const std::unordered_set<ValueId>* allowed_expanded) -> bool {
+    steps.clear();
+    id_to_step.clear();
+    leaf_to_var.clear();
+    num_vars = 0;
+    struct Frame {
+      ValueId id;
+      bool expanded;
+    };
+    std::vector<Frame> stk;
+    stk.push_back({root, false});
 
-    const ValueGraph::Node n = graph_.node(f.id);
-    if (n.kind == ValueGraph::Kind::Constant && n.bits == width) {
-      const uint32_t idx = static_cast<uint32_t>(steps.size());
-      steps.push_back(Step{Step::Kind::Const, 0, 0, 0, mask_bits(n.imm, width)});
-      id_to_step.emplace(f.id, idx);
-      continue;
-    }
+    while (!stk.empty()) {
+      const Frame f = stk.back();
+      stk.pop_back();
+      if (id_to_step.contains(f.id)) continue;
+      if (steps.size() >= kMaxNodes) return false;
 
-    const bool expandable = (n.kind == ValueGraph::Kind::Op && n.bits == width && is_pure_bitwise_op(n.opcode) &&
-                             n.a != 0 && graph_.bits(n.a) == width && (n.b == 0 || graph_.bits(n.b) == width));
-    if (!expandable) {
-      uint32_t v_idx = 0;
-      if (auto vit = leaf_to_var.find(f.id); vit != leaf_to_var.end()) {
-        v_idx = vit->second;
-      } else {
-        if (num_vars >= kMaxLeaves) {
-          aborted = true;
-          break;
-        }
-        v_idx = num_vars++;
-        leaf_to_var.emplace(f.id, v_idx);
+      const ValueGraph::Node n = graph_.node(f.id);
+      if (n.kind == ValueGraph::Kind::Constant && n.bits == width) {
+        id_to_step.emplace(f.id, static_cast<uint32_t>(steps.size()));
+        steps.push_back(Step{Step::Kind::Const, 0, 0, 0, mask_bits(n.imm, width)});
+        continue;
       }
-      const uint32_t idx = static_cast<uint32_t>(steps.size());
-      steps.push_back(Step{Step::Kind::Leaf, 0, v_idx, 0, 0});
-      id_to_step.emplace(f.id, idx);
-      continue;
-    }
 
-    if (!f.expanded) {
-      stk.push_back({f.id, true});
-      if (n.b != 0 && !id_to_step.contains(n.b)) stk.push_back({n.b, false});
-      if (!id_to_step.contains(n.a)) stk.push_back({n.a, false});
-      continue;
-    }
+      const bool expandable = allowed_expanded ? allowed_expanded->contains(f.id) : is_exp_w(f.id);
+      if (!expandable) {
+        uint32_t v_idx = 0;
+        if (auto vit = leaf_to_var.find(f.id); vit != leaf_to_var.end()) {
+          v_idx = vit->second;
+        } else {
+          if (num_vars >= kMaxLeaves) return false;
+          v_idx = num_vars++;
+          leaf_to_var.emplace(f.id, v_idx);
+        }
+        id_to_step.emplace(f.id, static_cast<uint32_t>(steps.size()));
+        steps.push_back(Step{Step::Kind::Leaf, 0, v_idx, 0, 0});
+        continue;
+      }
 
-    const uint32_t idx = static_cast<uint32_t>(steps.size());
-    steps.push_back(Step{Step::Kind::Op, n.opcode, id_to_step.at(n.a), (n.b != 0) ? id_to_step.at(n.b) : 0u, 0});
-    id_to_step.emplace(f.id, idx);
+      if (!f.expanded) {
+        stk.push_back({f.id, true});
+        if (n.b != 0 && !id_to_step.contains(n.b)) stk.push_back({n.b, false});
+        if (!id_to_step.contains(n.a)) stk.push_back({n.a, false});
+        continue;
+      }
+
+      id_to_step.emplace(f.id, static_cast<uint32_t>(steps.size()));
+      steps.push_back(Step{Step::Kind::Op, n.opcode, id_to_step.at(n.a), (n.b != 0) ? id_to_step.at(n.b) : 0u, 0});
+    }
+    return !steps.empty() && num_vars > 0;
+  };
+
+  if (!collect_steps(nullptr)) {
+    auto bfs_exp =
+        build_bfs_cutset_expanded(root, kMaxNodes, kMaxLeaves, is_const_w, is_exp_w, [&](ValueId u, auto&& cb) {
+          const ValueGraph::Node n = graph_.node(u);
+          cb(n.a);
+          cb(n.b);
+        });
+    if (bfs_exp.empty() || !collect_steps(&bfs_exp)) return std::nullopt;
   }
-
-  if (aborted || steps.empty() || num_vars == 0) return std::nullopt;
 
   uint64_t basis[kMaxLeaves]{};
   for (uint32_t v = 0; v < num_vars; ++v) {
@@ -603,7 +659,6 @@ std::optional<uint64_t> ValueFacts::try_prove_const_smt(ValueId root, bool* out_
   std::vector<ValueId> leaves;
   std::unordered_map<ValueId, uint32_t> leaf_to_arg;
   std::vector<uint64_t> cone_consts;
-  bool aborted = false;
 
   auto is_expandable = [&](const ValueGraph::Node& n) -> bool {
     if (n.kind != ValueGraph::Kind::Op || n.bits == 0 || n.bits > 64 || (n.bits % 8u) != 0 ||
@@ -620,75 +675,85 @@ std::optional<uint64_t> ValueFacts::try_prove_const_smt(ValueId root, bool* out_
     return true;
   };
 
-  struct Frame {
-    ValueId id;
-    bool expanded;
+  auto collect_order = [&](const std::unordered_set<ValueId>* allowed_expanded) -> bool {
+    order.clear();
+    id_to_pos.clear();
+    nonconst_refs.clear();
+    leaves.clear();
+    leaf_to_arg.clear();
+    cone_consts.clear();
+    struct Frame {
+      ValueId id;
+      bool expanded;
+    };
+    std::vector<Frame> stk;
+    stk.push_back({root, false});
+
+    while (!stk.empty()) {
+      const Frame f = stk.back();
+      stk.pop_back();
+      if (id_to_pos.contains(f.id)) continue;
+      if (order.size() >= kMaxNodes) return false;
+
+      const ValueGraph::Node n = graph_.node(f.id);
+      if (n.kind == ValueGraph::Kind::Constant) {
+        if (cone_consts.size() < 16) cone_consts.push_back(mask_bits(n.imm, n.bits));
+        id_to_pos.emplace(f.id, static_cast<uint32_t>(order.size()));
+        order.push_back(f.id);
+        continue;
+      }
+
+      const bool expandable = allowed_expanded ? allowed_expanded->contains(f.id) : is_expandable(n);
+      if (!expandable) {
+        if (n.bits == 0 || n.bits > 64) return false;
+        if (!leaf_to_arg.contains(f.id)) {
+          if (leaves.size() >= kMaxLeaves) return false;
+          leaf_to_arg.emplace(f.id, static_cast<uint32_t>(leaves.size()));
+          leaves.push_back(f.id);
+        }
+        id_to_pos.emplace(f.id, static_cast<uint32_t>(order.size()));
+        order.push_back(f.id);
+        continue;
+      }
+
+      if (!f.expanded) {
+        stk.push_back({f.id, true});
+        auto note_child = [&](ValueId cid) {
+          if (cid == 0) return;
+          if (graph_.node(cid).kind != ValueGraph::Kind::Constant) ++nonconst_refs[cid];
+          if (!id_to_pos.contains(cid)) stk.push_back({cid, false});
+        };
+        if (n.opcode == ValueGraph::kSelect) {
+          note_child(n.b);
+          note_child(n.a);
+          note_child(static_cast<ValueId>(n.imm));
+        } else {
+          note_child(n.b);
+          note_child(n.a);
+        }
+        continue;
+      }
+
+      id_to_pos.emplace(f.id, static_cast<uint32_t>(order.size()));
+      order.push_back(f.id);
+    }
+    return !order.empty() && !leaves.empty();
   };
-  std::vector<Frame> stk;
-  stk.push_back({root, false});
 
-  while (!stk.empty()) {
-    const Frame f = stk.back();
-    stk.pop_back();
-    if (id_to_pos.contains(f.id)) continue;
-    if (order.size() >= kMaxNodes) {
-      aborted = true;
-      break;
+  if (!collect_order(nullptr)) {
+    auto bfs_exp = build_bfs_cutset_expanded(
+        root, kMaxNodes, kMaxLeaves, [&](ValueId id) { return graph_.node(id).kind == ValueGraph::Kind::Constant; },
+        [&](ValueId id) { return is_expandable(graph_.node(id)); },
+        [&](ValueId u, auto&& cb) {
+          const ValueGraph::Node n = graph_.node(u);
+          cb(n.a);
+          cb(n.b);
+          if (n.opcode == ValueGraph::kSelect) cb(static_cast<ValueId>(n.imm));
+        });
+    if (bfs_exp.empty() || !collect_order(&bfs_exp)) {
+      if (out_aborted) *out_aborted = true;
+      return std::nullopt;
     }
-
-    const ValueGraph::Node n = graph_.node(f.id);
-    if (n.kind == ValueGraph::Kind::Constant) {
-      if (cone_consts.size() < 16) cone_consts.push_back(mask_bits(n.imm, n.bits));
-      id_to_pos.emplace(f.id, static_cast<uint32_t>(order.size()));
-      order.push_back(f.id);
-      continue;
-    }
-
-    if (!is_expandable(n)) {
-      if (n.bits == 0 || n.bits > 64) {
-        aborted = true;
-        break;
-      }
-      if (!leaf_to_arg.contains(f.id)) {
-        if (leaves.size() >= kMaxLeaves) {
-          aborted = true;
-          break;
-        }
-        leaf_to_arg.emplace(f.id, static_cast<uint32_t>(leaves.size()));
-        leaves.push_back(f.id);
-      }
-      id_to_pos.emplace(f.id, static_cast<uint32_t>(order.size()));
-      order.push_back(f.id);
-      continue;
-    }
-
-    if (!f.expanded) {
-      stk.push_back({f.id, true});
-      auto note_child = [&](ValueId cid) {
-        if (cid == 0) return;
-        if (graph_.node(cid).kind != ValueGraph::Kind::Constant) {
-          ++nonconst_refs[cid];
-        }
-        if (!id_to_pos.contains(cid)) stk.push_back({cid, false});
-      };
-      if (n.opcode == ValueGraph::kSelect) {
-        note_child(n.b);
-        note_child(n.a);
-        note_child(static_cast<ValueId>(n.imm));
-      } else {
-        note_child(n.b);
-        note_child(n.a);
-      }
-      continue;
-    }
-
-    id_to_pos.emplace(f.id, static_cast<uint32_t>(order.size()));
-    order.push_back(f.id);
-  }
-
-  if (aborted || order.empty() || leaves.empty()) {
-    if (out_aborted) *out_aborted = true;
-    return std::nullopt;
   }
   if (out_leaves) *out_leaves = leaves;
 

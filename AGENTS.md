@@ -22,7 +22,7 @@ Follow [docs/CFAE.md](docs/CFAE.md) for all non-trivial engineering work:
    - *Duplication Audit:* Verify duplicate evaluators, VA extractors, and CFG rewriters strictly decreased and zero new helper copies were introduced.
    - *Adversarial Soundness Counterexample Audit:* Attempt to construct concrete x86 or LLVM IR counterexamples breaking the new code (poison/freeze, x86-32 wrap, multi-function modules, multi-edge PHIs, unreachable cycles, ASLR).
    - *No-Shim / Dead-Code Audit:* Confirm deprecated paths were deleted cleanly with no compatibility wrappers or stale spec/skill claims.
-   - *Mechanical Gate Audit:* Run `.githooks/karyo-guard check-tree`, `.githooks/karyo-guard diff`, CMake DAG build, `ctest`, `pytest`, and (on core/lifter/SMT changes) ASan+UBSan + `karyo-fuzzer`.
+   - *Mechanical Gate Audit:* Run `.githooks/karyo-guard check-tree`, `.githooks/karyo-guard diff`, CMake DAG build, `ctest`, `pytest`, and (on core/lifter/SMT changes) `karyo-fuzzer`. Skip local ASan+UBSan builds/runs unless explicitly requested (they run in CI).
 
 ## Build & Test Commands
 ```bash
@@ -41,7 +41,7 @@ Run the differential lifter/concolic fuzzer (`karyo-fuzzer`) against Unicorn + B
 ./build/karyo-fuzzer --arch x86 --mode both --verify-smt --corpus-exe corpus-exe --duration 60 --jobs 4
 ```
 
-To build and fuzz with AddressSanitizer + UndefinedBehaviorSanitizer (`KARYO_ENABLE_SANITIZERS=ON`):
+To build and fuzz with AddressSanitizer + UndefinedBehaviorSanitizer (`KARYO_ENABLE_SANITIZERS=ON`, run in CI — skip locally unless explicitly requested):
 ```bash
 cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DKARYO_ENABLE_SANITIZERS=ON -DKARYO_BUILD_PYTHON=OFF
 cmake --build build-asan -j$(nproc)

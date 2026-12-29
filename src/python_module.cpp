@@ -544,6 +544,18 @@ nb::dict instruction_to_dict(const karyo::InstructionInfo& ii) {
   return d;
 }
 
+const char* volatile_clobber_policy_name(karyo::VolatileClobberPolicy p) {
+  return (p == karyo::VolatileClobberPolicy::Zero) ? "zero" : "opaque";
+}
+
+karyo::VolatileClobberPolicy parse_volatile_clobber_policy(std::string s) {
+  for (char& c : s)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (s == "opaque") return karyo::VolatileClobberPolicy::Opaque;
+  if (s == "zero") return karyo::VolatileClobberPolicy::Zero;
+  throw nb::value_error("volatile_clobber_policy must be 'opaque' or 'zero'");
+}
+
 nb::dict call_effect_to_dict(const karyo::CallEffect& ce) {
   nb::dict d;
   d["symbol_name"] = ce.symbol_name;
@@ -558,6 +570,8 @@ nb::dict call_effect_to_dict(const karyo::CallEffect& ce) {
   d["clobber_constant_memory"] = ce.clobber_constant_memory;
   d["clobber_ranges"] = ce.clobber_ranges;
   d["preserved_regs"] = ce.preserved_regs;
+  d["volatile_clobber_policy"] =
+      ce.volatile_clobber_policy ? nb::cast(volatile_clobber_policy_name(*ce.volatile_clobber_policy)) : nb::none();
   return d;
 }
 
@@ -605,6 +619,9 @@ karyo::CallEffect parse_call_effect_py(nb::handle obj) {
     if (d.contains("preserved_regs") && !d["preserved_regs"].is_none())
       ce.preserved_regs =
           parse_iter_vec<std::string>(d["preserved_regs"], "CallEffect.preserved_regs items must be str");
+    if (d.contains("volatile_clobber_policy") && !d["volatile_clobber_policy"].is_none())
+      ce.volatile_clobber_policy = parse_volatile_clobber_policy(cast_or_type_error<std::string>(
+          d["volatile_clobber_policy"], "CallEffect.volatile_clobber_policy must be str"));
     return ce;
   }
   throw nb::type_error("Expected CallEffect, (symbol_name, arity[, pop]), or dict");
@@ -930,6 +947,8 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
     }
     opts.call_boundary.max_inferred_call_arity = static_cast<uint32_t>(val);
   }
+  opts.call_boundary.volatile_clobber_policy = parse_volatile_clobber_policy(cast_or_type_error<std::string>(
+      cb.attr("volatile_clobber_policy"), "CallBoundarySpec.volatile_clobber_policy must be str"));
   if (nb::object cc = cb.attr("custom_call_fn"); !cc.is_none()) {
     if (!PyCallable_Check(cc.ptr())) throw nb::type_error("CallBoundarySpec.custom_call_fn must be callable");
     auto slot = std::make_shared<PyCallbackSlot>(std::move(cc));
@@ -949,7 +968,8 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
         karyo::CallEffect ce = parse_call_effect_py(res);
         if (!ce.symbol_name.empty() || ce.calling_conv != karyo::CallingConv::Auto || ce.stdcall_pop_bytes > 0 ||
             !ce.param_kinds.empty() || ce.ret_kind.has_value() || ce.is_noreturn || ce.clobber_writable_image ||
-            ce.clobber_constant_memory || !ce.clobber_ranges.empty() || !ce.preserved_regs.empty()) {
+            ce.clobber_constant_memory || !ce.clobber_ranges.empty() || !ce.preserved_regs.empty() ||
+            ce.volatile_clobber_policy.has_value()) {
           return ce;
         }
         return std::nullopt;
@@ -1631,13 +1651,16 @@ NB_MODULE(_karyo_native, m) {
           [](karyo::CallEffect* self, std::string symbol_name, int arity, uint32_t stdcall_pop_bytes,
              std::string calling_conv, nb::object param_kinds, std::optional<std::string> ret_kind, bool is_noreturn,
              bool clobber_writable_image, std::vector<std::pair<karyo::VA, uint64_t>> clobber_ranges,
-             std::vector<std::string> preserved_regs, bool is_variadic, bool clobber_constant_memory) {
+             std::vector<std::string> preserved_regs, bool is_variadic, bool clobber_constant_memory,
+             std::optional<std::string> volatile_clobber_policy) {
             std::vector<karyo::AbiValKind> pvec;
             if (!param_kinds.is_none()) {
               pvec = parse_abi_val_kinds_py(param_kinds, "CallEffect.param_kinds items must be str");
             }
             std::optional<karyo::AbiValKind> rk;
             if (ret_kind) rk = parse_abi_val_kind(std::move(*ret_kind));
+            std::optional<karyo::VolatileClobberPolicy> vcp;
+            if (volatile_clobber_policy) vcp = parse_volatile_clobber_policy(std::move(*volatile_clobber_policy));
             new (self) karyo::CallEffect{
                 std::move(symbol_name),
                 arity,
@@ -1651,6 +1674,7 @@ NB_MODULE(_karyo_native, m) {
                 clobber_constant_memory,
                 std::move(clobber_ranges),
                 std::move(preserved_regs),
+                vcp,
             };
           },
           nb::arg("symbol_name"), nb::arg("arity") = 4, nb::arg("stdcall_pop_bytes") = 0,
@@ -1658,7 +1682,7 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("is_noreturn") = false, nb::arg("clobber_writable_image") = false,
           nb::arg("clobber_ranges") = std::vector<std::pair<karyo::VA, uint64_t>>{},
           nb::arg("preserved_regs") = std::vector<std::string>{}, nb::arg("is_variadic") = false,
-          nb::arg("clobber_constant_memory") = false)
+          nb::arg("clobber_constant_memory") = false, nb::arg("volatile_clobber_policy") = std::nullopt)
       .def_rw("symbol_name", &karyo::CallEffect::symbol_name)
       .def_rw("arity", &karyo::CallEffect::arity)
       .def_rw("stdcall_pop_bytes", &karyo::CallEffect::stdcall_pop_bytes)
@@ -1685,6 +1709,18 @@ NB_MODULE(_karyo_native, m) {
       .def_rw("clobber_constant_memory", &karyo::CallEffect::clobber_constant_memory)
       .def_rw("clobber_ranges", &karyo::CallEffect::clobber_ranges)
       .def_rw("preserved_regs", &karyo::CallEffect::preserved_regs)
+      .def_prop_rw(
+          "volatile_clobber_policy",
+          [](const karyo::CallEffect& c) -> std::optional<std::string> {
+            return c.volatile_clobber_policy
+                       ? std::optional<std::string>(volatile_clobber_policy_name(*c.volatile_clobber_policy))
+                       : std::nullopt;
+          },
+          [](karyo::CallEffect& c, std::optional<std::string> s) {
+            c.volatile_clobber_policy =
+                s ? std::optional<karyo::VolatileClobberPolicy>(parse_volatile_clobber_policy(std::move(*s)))
+                  : std::nullopt;
+          })
       .def("to_dict", &call_effect_to_dict);
 
   nb::class_<karyo::BasicBlock>(m, "BasicBlock")

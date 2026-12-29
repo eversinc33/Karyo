@@ -1594,3 +1594,157 @@ declare i64 @llvm.fshl.i64(i64, i64, i64)
     EXPECT_NE(opt->to_ir_string().find("ret i64 %a"), std::string::npos) << opt->to_ir_string();
   }
 }
+
+TEST(MbaSimplifyTest, CrossWidthZextToSextIdentity) {
+  struct PosCase {
+    const char* name;
+    const char* ir;
+    const char* expected_sub;
+  };
+  const PosCase pos_cases[] = {
+      {"i8_to_i64_shl_and",
+       R"(
+define i64 @f(i8 %x) {
+  %zx = zext i8 %x to i64
+  %sh = shl i64 %zx, 1
+  %m = and i64 %sh, 256
+  %r = sub i64 %zx, %m
+  ret i64 %r
+})",
+       "sext i8 %x to i64"},
+      {"i16_to_i64_and_shl",
+       R"(
+define i64 @f(i16 %x) {
+  %zx = zext i16 %x to i64
+  %a = and i64 %zx, 32768
+  %m = shl i64 %a, 1
+  %r = sub i64 %zx, %m
+  ret i64 %r
+})",
+       "sext i16 %x to i64"},
+      {"i32_to_i64_add_base_sub_narrow_and",
+       R"(
+define i64 @f(i64 %base, i32 %x) {
+  %zx = zext i32 %x to i64
+  %sum = add i64 %base, %zx
+  %sb = and i32 %x, -2147483648
+  %zsb = zext i32 %sb to i64
+  %m = mul i64 %zsb, 2
+  %r = sub i64 %sum, %m
+  ret i64 %r
+})",
+       "sext i32 %x to i64"},
+      {"i8_to_i64_add_of_sub_base_and_self_add",
+       R"(
+define i64 @f(i64 %base, i8 %x) {
+  %zx = zext i8 %x to i64
+  %dbl = add i64 %zx, %zx
+  %m = and i64 %dbl, 256
+  %s = sub i64 %base, %m
+  %r = add i64 %s, %zx
+  ret i64 %r
+})",
+       "sext i8 %x to i64"},
+      {"i1_to_i64_shl_and",
+       R"(
+define i64 @f(i1 %x) {
+  %zx = zext i1 %x to i64
+  %sh = shl i64 %zx, 1
+  %m = and i64 %sh, 2
+  %r = sub i64 %zx, %m
+  ret i64 %r
+})",
+       "sext i1 %x to i64"},
+  };
+
+  for (const auto& tc : pos_cases) {
+    auto orig = karyo::LiftedModule::from_ir(tc.ir, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(tc.ir, karyo::Arch::X86_64);
+    ASSERT_NE(orig, nullptr) << tc.name;
+    ASSERT_NE(opt, nullptr) << tc.name;
+    EXPECT_GT(karyo::passes::simplify_mba(opt->module()), 0u) << tc.name << "\n" << opt->to_ir_string();
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << tc.name << ": " << err << "\n" << opt->to_ir_string();
+    EXPECT_NE(opt->to_ir_string().find(tc.expected_sub), std::string::npos) << tc.name << "\n" << opt->to_ir_string();
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 5000;
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+    EXPECT_EQ(eq.status, karyo::EquivStatus::Proven) << tc.name << ": " << eq.reason;
+    EXPECT_TRUE(eq.equivalent) << tc.name;
+  }
+
+  // Adversarial negative cases:
+  // 1. Escaping `%zx` on non-`noundef` `%x` must NOT fold (breaks undef correlation).
+  // 2. `zext nneg` inside `freeze` cone must NOT drop poison flag.
+  // 3. Wrong bitmask (`128` instead of `256` for `i8`) must NOT fold.
+  const char* neg_cases[] = {
+      R"(
+define { i64, i64 } @escaping_zext_undef(i8 %x) {
+  %zx = zext i8 %x to i64
+  %sh = shl i64 %zx, 1
+  %m = and i64 %sh, 256
+  %r = sub i64 %zx, %m
+  %p0 = insertvalue { i64, i64 } poison, i64 %r, 0
+  %p1 = insertvalue { i64, i64 } %p0, i64 %zx, 1
+  ret { i64, i64 } %p1
+})",
+      R"(
+define i64 @zext_nneg_freeze(i8 %x) {
+  %zx = zext nneg i8 %x to i64
+  %sh = shl i64 %zx, 1
+  %m = and i64 %sh, 256
+  %r = sub i64 %zx, %m
+  %fr = freeze i64 %r
+  ret i64 %fr
+})",
+      R"(
+define i64 @wrong_mask(i8 %x) {
+  %zx = zext i8 %x to i64
+  %sh = shl i64 %zx, 1
+  %m = and i64 %sh, 128
+  %r = sub i64 %zx, %m
+  ret i64 %r
+})",
+      // Escaping `%mid` on non-`noundef` `%base` must NOT duplicate `%base` read.
+      R"(
+define { i64, i64 } @escaping_mid_undef_base(i8 noundef %x, i64 %base) {
+  %zx = zext i8 %x to i64
+  %mid = add i64 %base, %zx
+  %sh = shl i64 %zx, 1
+  %m = and i64 %sh, 256
+  %r = sub i64 %mid, %m
+  %p0 = insertvalue { i64, i64 } poison, i64 %mid, 0
+  %p1 = insertvalue { i64, i64 } %p0, i64 %r, 1
+  ret { i64, i64 } %p1
+})",
+      // `base == %zx` on non-`noundef` `%x` must NOT keep `%zx` alive beside a fresh `sext %x`.
+      R"(
+define i64 @base_is_zx_undef(i8 %x) {
+  %zx = zext i8 %x to i64
+  %mid = add i64 %zx, %zx
+  %sh = shl i64 %zx, 1
+  %m = and i64 %sh, 256
+  %r = sub i64 %mid, %m
+  ret i64 %r
+})",
+  };
+  for (const char* ir : neg_cases) {
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    karyo::passes::simplify_mba(opt->module());
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err;
+    const std::string out = opt->to_ir_string();
+    EXPECT_EQ(out.find("sext"), std::string::npos) << out;
+    if (out.find("@zext_nneg_freeze") != std::string::npos) {
+      EXPECT_NE(out.find("zext nneg i8 %x to i64"), std::string::npos) << out;
+    }
+    if (out.find("@wrong_mask") != std::string::npos) {
+      auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt);
+      EXPECT_EQ(eq.status, karyo::EquivStatus::Proven) << eq.reason;
+      EXPECT_TRUE(eq.equivalent) << out;
+    }
+  }
+}

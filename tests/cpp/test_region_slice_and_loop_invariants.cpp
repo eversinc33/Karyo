@@ -1112,4 +1112,204 @@ exit:
   EXPECT_EQ(mod_x86_wrap->prove_loop_invariants("overlay_fold<trust_const=1>", &ov32), 0u);
 }
 
+TEST(HoareLoopInvariantsTest, AllocaPreservingProbeAndAliasSoundness) {
+  // 1. Positive: loop-carried constant invariant spilled/reloaded through static entry `%karyo_cstack`
+  //    alloca (with `ptrtoint` in entry, matching real Karyo-lifted IR).
+  auto mod_spill = karyo::LiftedModule::from_ir(R"(
+define i64 @spill_const_inv(i64 %n) {
+entry:
+  %karyo_cstack = alloca [1024 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i64
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %k = phi i64 [ 4660, %entry ], [ %k.next, %loop ]
+  %sp_inv = phi i64 [ %base, %entry ], [ %sp.next, %loop ]
+  %slot = getelementptr i8, ptr %karyo_cstack, i64 64
+  %slot2 = getelementptr i8, ptr %karyo_cstack, i64 72
+  store i64 %k, ptr %slot, align 8
+  store i64 %sp_inv, ptr %slot2, align 8
+  %k.next = load i64, ptr %slot, align 8
+  %sp.next = load i64, ptr %slot2, align 8
+  %i.next = add i64 %i, 1
+  %c = icmp ult i64 %i.next, %n
+  br i1 %c, label %loop, label %exit
+exit:
+  %res = add i64 %k, %sp_inv
+  ret i64 %res
+}
+)",
+                                                karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod_spill, nullptr);
+  EXPECT_EQ(mod_spill->prove_loop_invariants(), 2u) << mod_spill->to_ir_string();
+  std::string err;
+  ASSERT_TRUE(mod_spill->verify(&err)) << err;
+  const std::string spill_ir = mod_spill->to_ir_string();
+  EXPECT_EQ(spill_ir.find("%k = phi"), std::string::npos) << spill_ir;
+  EXPECT_EQ(spill_ir.find("%sp_inv = phi"), std::string::npos) << spill_ir;
+
+  // 2. Negative: unstored alloca offset MUST remain havoc'd by `clobber_range` (never folded to undef/const).
+  auto mod_unstored = karyo::LiftedModule::from_ir(R"(
+define i64 @unstored_slot(i64 %n) {
+entry:
+  %karyo_cstack = alloca [1024 x i8], align 16
+  %slot = getelementptr i8, ptr %karyo_cstack, i64 128
+  store i64 7, ptr %slot, align 8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %k = phi i64 [ 42, %entry ], [ %v, %loop ]
+  %p = getelementptr i8, ptr %karyo_cstack, i64 128
+  %v = load i64, ptr %p, align 8
+  %i.next = add i64 %i, 1
+  %c = icmp ult i64 %i.next, %n
+  br i1 %c, label %loop, label %exit
+exit:
+  ret i64 %k
+}
+)",
+                                                   karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod_unstored, nullptr);
+  EXPECT_EQ(mod_unstored->prove_loop_invariants(), 0u) << mod_unstored->to_ir_string();
+
+  // 3. Negative: aliased dynamic-offset live-in pointer derived from `%karyo_cstack` MUST fail closed.
+  auto mod_alias = karyo::LiftedModule::from_ir(R"(
+define i64 @aliased_live_in_ptr(i64 %n, i64 %off) {
+entry:
+  %karyo_cstack = alloca [1024 x i8], align 16
+  %dyn_p = getelementptr i8, ptr %karyo_cstack, i64 %off
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %k = phi i64 [ 42, %entry ], [ %k.next, %loop ]
+  %slot = getelementptr i8, ptr %karyo_cstack, i64 64
+  store i64 %k, ptr %slot, align 8
+  store i64 999, ptr %dyn_p, align 8
+  %k.next = load i64, ptr %slot, align 8
+  %i.next = add i64 %i, 1
+  %c = icmp ult i64 %i.next, %n
+  br i1 %c, label %loop, label %exit
+exit:
+  ret i64 %k
+}
+)",
+                                                karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod_alias, nullptr);
+  EXPECT_EQ(mod_alias->prove_loop_invariants(), 0u) << mod_alias->to_ir_string();
+
+  // 4. Negative: pre-loop memory-escaped alloca clobbered by opaque external call inside loop MUST fail closed.
+  auto mod_mem_esc = karyo::LiftedModule::from_ir(R"(
+declare void @escape_ptr(ptr)
+declare void @clobber_escaped()
+define i64 @pre_loop_mem_escaped(i64 %n) {
+entry:
+  %karyo_cstack = alloca [1024 x i8], align 16
+  call void @escape_ptr(ptr %karyo_cstack)
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %k = phi i64 [ 42, %entry ], [ %k.next, %loop ]
+  %slot = getelementptr i8, ptr %karyo_cstack, i64 64
+  store i64 %k, ptr %slot, align 8
+  call void @clobber_escaped()
+  %k.next = load i64, ptr %slot, align 8
+  %i.next = add i64 %i, 1
+  %c = icmp ult i64 %i.next, %n
+  br i1 %c, label %loop, label %exit
+exit:
+  ret i64 %k
+}
+)",
+                                                  karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod_mem_esc, nullptr);
+  EXPECT_EQ(mod_mem_esc->prove_loop_invariants(), 0u) << mod_mem_esc->to_ir_string();
+
+  // 5. Negative: pre-loop integer live-in `%rsp0 = add (ptrtoint %stk), 0` converted to `inttoptr` inside loop.
+  auto mod_int_live_in = karyo::LiftedModule::from_ir(R"(
+define i64 @int_live_in_alias(i64 %n) {
+entry:
+  %stk = alloca [256 x i8], align 16
+  %p2i = ptrtoint ptr %stk to i64
+  %rsp0 = add i64 %p2i, 0
+  br label %header
+header:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %header ]
+  %inv = phi i64 [ 42, %entry ], [ %next, %header ]
+  store i64 %inv, ptr %stk, align 8
+  %slot = inttoptr i64 %rsp0 to ptr addrspace(1)
+  store i64 99, ptr addrspace(1) %slot, align 8
+  %next = load i64, ptr %stk, align 8
+  %i.next = add i64 %i, 1
+  %c = icmp ult i64 %i.next, %n
+  br i1 %c, label %header, label %exit
+exit:
+  ret i64 %inv
+}
+)",
+                                                      karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod_int_live_in, nullptr);
+  EXPECT_EQ(mod_int_live_in->prove_loop_invariants(), 0u) << mod_int_live_in->to_ir_string();
+
+  // 6. Negative: pre-loop self-store of `ptrtoint %stk` reloaded and dereferenced via `inttoptr` inside loop.
+  auto mod_self_store = karyo::LiftedModule::from_ir(R"(
+define i64 @self_store_p2i_alias(i64 %n) {
+entry:
+  %stk = alloca [64 x i8], align 8
+  %p2i = ptrtoint ptr %stk to i64
+  %p8 = getelementptr i8, ptr %stk, i64 8
+  store i64 %p2i, ptr %p8, align 8
+  br label %header
+header:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %header ]
+  %inv = phi i64 [ 42, %entry ], [ %next, %header ]
+  store i64 %inv, ptr %stk, align 8
+  %p8_in = getelementptr i8, ptr %stk, i64 8
+  %r = load i64, ptr %p8_in, align 8
+  %slot = inttoptr i64 %r to ptr addrspace(1)
+  store i64 99, ptr addrspace(1) %slot, align 8
+  %next = load i64, ptr %stk, align 8
+  %i.next = add i64 %i, 1
+  %c = icmp ult i64 %i.next, %n
+  br i1 %c, label %header, label %exit
+exit:
+  ret i64 %inv
+}
+)",
+                                                     karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod_self_store, nullptr);
+  EXPECT_EQ(mod_self_store->prove_loop_invariants(), 0u) << mod_self_store->to_ir_string();
+
+  // 7. Negative: pre-loop `icmp eq %p2i, 65536` exposes address bits while `%p2i` is ALSO a direct live-in;
+  //    in-loop store to `inttoptr 65536` aliases `%stk[0]` and MUST NOT fold `%inv` to 42!
+  auto mod_bits_exp_p2i = karyo::LiftedModule::from_ir(R"(
+define i64 @bits_exposed_with_live_p2i(i64 %n) {
+entry:
+  %stk = alloca [64 x i8], align 8
+  %p2i = ptrtoint ptr %stk to i64
+  %eq = icmp eq i64 %p2i, 65536
+  br i1 %eq, label %header, label %other
+other:
+  ret i64 0
+header:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %header ]
+  %inv = phi i64 [ 42, %entry ], [ %next, %header ]
+  store i64 %inv, ptr %stk, align 8
+  %d = add i64 %p2i, 16
+  %pd = inttoptr i64 %d to ptr addrspace(1)
+  store i64 7, ptr addrspace(1) %pd, align 8
+  %pq = inttoptr i64 65536 to ptr addrspace(1)
+  store i64 99, ptr addrspace(1) %pq, align 8
+  %next = load i64, ptr %stk, align 8
+  %i.next = add i64 %i, 1
+  %c = icmp ult i64 %i.next, %n
+  br i1 %c, label %header, label %exit
+exit:
+  ret i64 %inv
+}
+)",
+                                                       karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod_bits_exp_p2i, nullptr);
+  EXPECT_EQ(mod_bits_exp_p2i->prove_loop_invariants(), 0u) << mod_bits_exp_p2i->to_ir_string();
+}
+
 }  // namespace

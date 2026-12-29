@@ -934,22 +934,31 @@ void EvalWalk::clobber_call_memory(VA sp_at_call, const std::vector<CallPtrArg>&
 
 void EvalWalk::clobber_call_regs_and_record_return(uint32_t node_id, const EvalWalkEnv::CallAbiPlan& plan,
                                                    const std::vector<std::string>& preserved_regs, EvalState& st,
-                                                   WalkPathMeta& meta, WalkCall& wcall) {
+                                                   WalkPathMeta& meta, WalkCall& wcall, bool zero_volatiles) {
   const auto& opts = env_.opts();
   const auto& layout = env_.layout();
   const uint32_t pb = env_.ptr_bytes();
   const unsigned pbits = env_.ptr_bits();
   const uint64_t clob_sid = wcall.clobber_site_id;
 
-  auto clobber_reg_range = [&](uint32_t off, uint32_t sz, bool may_carry_stk) {
-    if (sz == 0) return;
+  auto clear_reg_meta = [&](uint32_t off, uint32_t sz) {
     erase_u32_range(meta.reg_stack_ptr, off, sz);
     erase_iat_u32(meta.reg_iat_slot, off, sz, pb);
     for (uint32_t i = 0; i < sz; ++i)
       meta.reg_stack_taint.erase(off + i);
-    uint32_t cur = 0;
-    while (cur < sz) {
-      const uint32_t chunk = next_clobber_chunk_size(sz - cur);
+  };
+  auto clobber_reg_range = [&](uint32_t off, uint32_t sz, bool may_carry_stk) {
+    if (sz == 0) return;
+    clear_reg_meta(off, sz);
+    if (zero_volatiles) {
+      for (uint32_t cur = 0, c = 0; cur < sz; cur += c) {
+        c = std::min<uint32_t>(sz - cur, 8u);
+        st.write_reg(graph_, off + cur, c, graph_.constant(0, c * 8u));
+      }
+      return;
+    }
+    for (uint32_t cur = 0, chunk = 0; cur < sz; cur += chunk) {
+      chunk = next_clobber_chunk_size(sz - cur);
       const ValueId u = alloc_unknown(
           chunk * 8u, UnknownOrigin{UnknownOrigin::Kind::CallClobberReg, node_id, 0, 0, off + cur, chunk, clob_sid});
       st.write_reg(graph_, off + cur, chunk, u);
@@ -959,7 +968,6 @@ void EvalWalk::clobber_call_regs_and_record_return(uint32_t node_id, const EvalW
           meta.reg_stack_taint.insert(off + cur + i);
       }
       wcall.clobbered_regs.push_back(WalkCall::ClobberedReg{off + cur, chunk, clob_sid, u});
-      cur += chunk;
     }
   };
   auto clobber_reg_name = [&](const char* rname, bool may_carry_stk) {
@@ -1012,9 +1020,7 @@ void EvalWalk::clobber_call_regs_and_record_return(uint32_t node_id, const EvalW
   }
 
   // Record return register(s) according to `plan.ret_kind`.
-  if (plan.ret_kind == AbiValKind::Void) {
-    return;
-  }
+  if (plan.ret_kind == AbiValKind::Void) return;
 
   if (is_xmm_abi_kind(plan.ret_kind)) {
     const uint32_t rbytes = abi_val_kind_bytes(env_.arch(), plan.ret_kind);
@@ -1027,10 +1033,7 @@ void EvalWalk::clobber_call_regs_and_record_return(uint32_t node_id, const EvalW
       const ValueId ret_lo =
           alloc_unknown(rbits, UnknownOrigin{UnknownOrigin::Kind::CallResult, node_id, 0, 0, vreg0->first, rbytes, 0});
       wcall.result_lo = ret_lo;
-      erase_u32_range(meta.reg_stack_ptr, vreg0->first, vreg0->second);
-      erase_iat_u32(meta.reg_iat_slot, vreg0->first, vreg0->second, pb);
-      for (uint32_t i = 0; i < vreg0->second; ++i)
-        meta.reg_stack_taint.erase(vreg0->first + i);
+      clear_reg_meta(vreg0->first, vreg0->second);
       st.write_reg(graph_, vreg0->first, rbytes, ret_lo);
       if (vreg0->second > rbytes && xmm0_kept) {
         clobber_reg_range(vreg0->first + rbytes, vreg0->second - rbytes, false);
@@ -1047,10 +1050,7 @@ void EvalWalk::clobber_call_regs_and_record_return(uint32_t node_id, const EvalW
     const ValueId ret_lo =
         alloc_unknown(pbits, UnknownOrigin{UnknownOrigin::Kind::CallResult, node_id, 0, 0, layout.ret_off(), pb, 0});
     wcall.result_lo = ret_lo;
-    erase_u32_range(meta.reg_stack_ptr, layout.ret_off(), pb);
-    erase_iat_u32(meta.reg_iat_slot, layout.ret_off(), pb, pb);
-    for (uint32_t i = 0; i < pb; ++i)
-      meta.reg_stack_taint.erase(layout.ret_off() + i);
+    clear_reg_meta(layout.ret_off(), pb);
     st.write_reg(graph_, layout.ret_off(), pb, ret_lo);
     if (opts.fresh_stack && meta.stack_addr_escaped) {
       stack_derived_values_.insert(ret_lo);
@@ -1064,10 +1064,7 @@ void EvalWalk::clobber_call_regs_and_record_return(uint32_t node_id, const EvalW
       const ValueId ret_hi =
           alloc_unknown(pbits, UnknownOrigin{UnknownOrigin::Kind::CallResult, node_id, 0, 1, edx->first, pb, 0});
       wcall.result_hi = ret_hi;
-      erase_u32_range(meta.reg_stack_ptr, edx->first, pb);
-      erase_iat_u32(meta.reg_iat_slot, edx->first, pb, pb);
-      for (uint32_t i = 0; i < pb; ++i)
-        meta.reg_stack_taint.erase(edx->first + i);
+      clear_reg_meta(edx->first, pb);
       st.write_reg(graph_, edx->first, pb, ret_hi);
       if (opts.fresh_stack && meta.stack_addr_escaped) {
         stack_derived_values_.insert(ret_hi);
@@ -1133,7 +1130,10 @@ void EvalWalk::apply_external_call(uint32_t node_id, const CallEffect& eff, VA t
   const std::optional<VA> pre_call_ret_va = capture_unclobbered_ret_va(env_, st, meta, sp_at_call, pb, ptr_args, &eff);
 
   clobber_call_memory(sp_at_call, ptr_args, &eff, st, meta, wcall);
-  clobber_call_regs_and_record_return(node_id, plan, eff.preserved_regs, st, meta, wcall);
+  const bool zero_vol = is_call_effect_abi_resolved(env_.arch(), eff) &&
+                        eff.volatile_clobber_policy.value_or(env_.opts().call_boundary.volatile_clobber_policy) ==
+                            VolatileClobberPolicy::Zero;
+  clobber_call_regs_and_record_return(node_id, plan, eff.preserved_regs, st, meta, wcall, zero_vol);
 
   nodes_[node_id].call = std::move(wcall);
   meta.branch_tag = 0;
@@ -1200,8 +1200,11 @@ void EvalWalk::apply_indirect_call(uint32_t node_id, ValueId target_val, int ari
 
   clobber_call_memory(sp_at_call, ptr_args, eff_override, st, meta, wcall);
   static const std::vector<std::string> kNoPreserved;
+  const bool zero_vol = eff_override && is_call_effect_abi_resolved(env_.arch(), *eff_override) &&
+                        eff_override->volatile_clobber_policy.value_or(
+                            env_.opts().call_boundary.volatile_clobber_policy) == VolatileClobberPolicy::Zero;
   clobber_call_regs_and_record_return(node_id, plan, eff_override ? eff_override->preserved_regs : kNoPreserved, st,
-                                      meta, wcall);
+                                      meta, wcall, zero_vol);
 
   nodes_[node_id].call = std::move(wcall);
   meta.branch_tag = 0;

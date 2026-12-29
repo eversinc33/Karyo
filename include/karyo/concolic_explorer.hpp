@@ -164,6 +164,9 @@ struct ConcolicNodeKey {
   bool operator==(const ConcolicNodeKey& o) const = default;
 };
 
+/// Policy for caller-saved volatile registers/flags after a known-ABI external/indirect call.
+enum class VolatileClobberPolicy : uint8_t { Opaque = 0, Zero = 1 };
+
 /// Rich effect specification returned by `CallBoundarySpec::custom_call_effect_fn` or registered in
 /// `CallBoundarySpec::callee_effects` / `site_effects`.
 struct CallEffect {
@@ -184,6 +187,8 @@ struct CallEffect {
   std::vector<std::pair<VA, uint64_t>> clobber_ranges;
   /// Preserved regs/flags (empty = Win64/x86 ABI; supports GPR/SIMD/x87, `CF..OF`, and `RFLAGS`/`EFLAGS`/`FLAGS`).
   std::vector<std::string> preserved_regs;
+  /// Optional per-callee override of `CallBoundarySpec::volatile_clobber_policy` (applies only when ABI-resolved).
+  std::optional<VolatileClobberPolicy> volatile_clobber_policy;
 };
 
 /// Applies a `Win32ApiSig` from `win32_abi_db` to `eff` consistently across concolic exploration
@@ -305,6 +310,8 @@ struct CallBoundarySpec {
   /// or x86 `stdcall_pop_bytes` (`0` = default cap of 32; non-zero clamps inferred arity without affecting
   /// explicit arities or x86 callee-cleanup stack pop counts).
   uint32_t max_inferred_call_arity = 0;
+  /// Default volatile-register clobber policy on ABI-resolved calls (`Opaque` default; `Zero` zeros dead volatiles).
+  VolatileClobberPolicy volatile_clobber_policy = VolatileClobberPolicy::Opaque;
 
   /// Optional rich custom callback `(state, target_va) -> optional<CallEffect>`.
   std::function<std::optional<CallEffect>(const ConcolicStateView&, VA)> custom_call_effect_fn;

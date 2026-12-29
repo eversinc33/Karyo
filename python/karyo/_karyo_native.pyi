@@ -366,6 +366,7 @@ class CallEffect:
     clobber_constant_memory: bool
     clobber_ranges: List[Tuple[int, int]]
     preserved_regs: List[str]
+    volatile_clobber_policy: Optional[str]
     def __init__(
         self,
         symbol_name: str,
@@ -380,6 +381,7 @@ class CallEffect:
         preserved_regs: Sequence[str] = (),
         is_variadic: bool = False,
         clobber_constant_memory: bool = False,
+        volatile_clobber_policy: Optional[str] = None,
     ) -> None: ...
     def to_dict(self) -> Dict[str, Any]: ...
 

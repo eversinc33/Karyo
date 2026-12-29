@@ -1553,6 +1553,168 @@ llvm::Value* try_simplify_add_sub_linear(llvm::Instruction* I, const llvm::DataL
   return try_simplify_bool_lerp(I, bw, ity, dl, B);
 }
 
+// Cross-width zext-to-sext MBA identity (`1 <= N < M <= 128`, `zx = zext iN x to iM`):
+//   sub(zx, mask_term) -> sext iN x to iM
+//   sub(add(base, zx), mask_term) / add(sub(base, mask_term), zx) -> add(base, sext iN x to iM)
+// where `mask_term` equals `((zx << 1) & (1 << N))` or `((zx & (1 << (N-1))) << 1)` (or `* 2` / `+ self`).
+llvm::Value* try_simplify_zext_to_sext(llvm::Instruction* I, const llvm::DominatorTree& DT,
+                                       const llvm::DenseSet<const llvm::Value*>& freeze_cone, llvm::IRBuilder<>& B) {
+  auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(I);
+  if (!bo || !bo->getType()->isIntegerTy()) return nullptr;
+  const unsigned opc = bo->getOpcode();
+  if (opc != llvm::Instruction::Sub && opc != llvm::Instruction::Add) return nullptr;
+  const unsigned M = bo->getType()->getIntegerBitWidth();
+  if (M < 2 || M > 128) return nullptr;
+
+  auto match_dbl = [](llvm::Value* v, llvm::Value*& inner, llvm::Instruction*& dbl_inst) -> bool {
+    auto* d = llvm::dyn_cast<llvm::BinaryOperator>(v);
+    if (!d) return false;
+    const llvm::APInt* c = nullptr;
+    if (d->getOpcode() == llvm::Instruction::Shl && match(d->getOperand(1), m_APInt(c)) && c->isOne()) {
+      inner = d->getOperand(0);
+      dbl_inst = d;
+      return true;
+    }
+    if (d->getOpcode() == llvm::Instruction::Mul && match(d, m_c_Mul(m_Value(inner), m_APInt(c))) && *c == 2) {
+      dbl_inst = d;
+      return true;
+    }
+    if (d->getOpcode() == llvm::Instruction::Add && d->getOperand(0) == d->getOperand(1)) {
+      inner = d->getOperand(0);
+      dbl_inst = d;
+      return true;
+    }
+    return false;
+  };
+
+  auto match_sign_mask = [&](llvm::Value* v, llvm::Value* x, unsigned N,
+                             llvm::SmallPtrSetImpl<llvm::Instruction*>& cone) -> bool {
+    const llvm::APInt bit_n = llvm::APInt::getOneBitSet(M, N);
+    const llvm::APInt bit_nm1 = llvm::APInt::getOneBitSet(M, N - 1);
+    const llvm::APInt* m = nullptr;
+    llvm::Value* lhs = nullptr;
+    // Form A: `and(dbl(zext iN x to iM), 1 << N)`
+    if (auto* and_i = llvm::dyn_cast<llvm::BinaryOperator>(v); and_i && and_i->getOpcode() == llvm::Instruction::And &&
+                                                               match(and_i, m_c_And(m_Value(lhs), m_APInt(m))) &&
+                                                               *m == bit_n) {
+      llvm::Value* inner = nullptr;
+      llvm::Instruction* dbl_i = nullptr;
+      if (match_dbl(lhs, inner, dbl_i)) {
+        if (auto* z = llvm::dyn_cast<llvm::ZExtInst>(inner);
+            z && z->getOperand(0) == x && z->getSrcTy()->getIntegerBitWidth() == N) {
+          cone.insert(and_i);
+          cone.insert(dbl_i);
+          cone.insert(z);
+          return true;
+        }
+      }
+    }
+    // Form B: `dbl(and(zext iN x to iM, 1 << (N-1)))` or `dbl(zext(and(x, 1 << (N-1))))`
+    llvm::Value* inner = nullptr;
+    llvm::Instruction* dbl_i = nullptr;
+    if (match_dbl(v, inner, dbl_i)) {
+      if (auto* and_i = llvm::dyn_cast<llvm::BinaryOperator>(inner);
+          and_i && and_i->getOpcode() == llvm::Instruction::And && match(and_i, m_c_And(m_Value(lhs), m_APInt(m))) &&
+          *m == bit_nm1) {
+        if (auto* z = llvm::dyn_cast<llvm::ZExtInst>(lhs);
+            z && z->getOperand(0) == x && z->getSrcTy()->getIntegerBitWidth() == N) {
+          cone.insert(dbl_i);
+          cone.insert(and_i);
+          cone.insert(z);
+          return true;
+        }
+      }
+      if (auto* z = llvm::dyn_cast<llvm::ZExtInst>(inner); z && z->getSrcTy()->getIntegerBitWidth() == N) {
+        const llvm::APInt narrow_sign = llvm::APInt::getOneBitSet(N, N - 1);
+        if (auto* and_i = llvm::dyn_cast<llvm::BinaryOperator>(z->getOperand(0));
+            and_i && and_i->getOpcode() == llvm::Instruction::And && match(and_i, m_c_And(m_Value(lhs), m_APInt(m))) &&
+            lhs == x && *m == narrow_sign) {
+          cone.insert(dbl_i);
+          cone.insert(z);
+          cone.insert(and_i);
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  auto try_emit = [&](llvm::ZExtInst* zx, llvm::Value* mask_v, llvm::Value* base,
+                      llvm::Instruction* mid_inst) -> llvm::Value* {
+    if (!zx || !zx->getSrcTy()->isIntegerTy()) return nullptr;
+    const unsigned N = zx->getSrcTy()->getIntegerBitWidth();
+    if (N < 1 || N >= M) return nullptr;
+    llvm::Value* x = zx->getOperand(0);
+    if (!x || llvm::isa<llvm::Constant>(x)) return nullptr;
+
+    llvm::SmallPtrSet<llvm::Instruction*, 8> cone;
+    cone.insert(I);
+    cone.insert(zx);
+    if (mid_inst) cone.insert(mid_inst);
+    if (!match_sign_mask(mask_v, x, N, cone)) return nullptr;
+
+    if (freeze_cone.contains(I)) {
+      for (llvm::Instruction* ci : cone) {
+        if (auto* z = llvm::dyn_cast<llvm::ZExtInst>(ci); z && z->hasNonNeg()) return nullptr;
+        if (auto* ob = llvm::dyn_cast<llvm::OverflowingBinaryOperator>(ci);
+            ob && (ob->hasNoUnsignedWrap() || ob->hasNoSignedWrap())) {
+          return nullptr;
+        }
+        if (auto* pd = llvm::dyn_cast<llvm::PossiblyDisjointInst>(ci); pd && pd->isDisjoint()) return nullptr;
+      }
+    }
+
+    if (base && !llvm::isGuaranteedNotToBeUndef(base, /*AC=*/nullptr, I, &DT)) {
+      if (!mid_inst || !mid_inst->hasOneUse()) return nullptr;
+    }
+
+    if (!llvm::isGuaranteedNotToBeUndef(x, /*AC=*/nullptr, I, &DT)) {
+      if (auto* bi = llvm::dyn_cast_or_null<llvm::Instruction>(base); bi && cone.contains(bi)) {
+        return nullptr;
+      }
+      for (llvm::Instruction* ci : cone) {
+        if (ci == I) continue;
+        for (llvm::User* u : ci->users()) {
+          auto* ui = llvm::dyn_cast<llvm::Instruction>(u);
+          if (!ui || !cone.contains(ui)) return nullptr;
+        }
+      }
+    }
+
+    llvm::Value* sx = B.CreateSExt(x, bo->getType());
+    if (!base) return sx;
+    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(base); ci && ci->isZero()) return sx;
+    return B.CreateAdd(base, sx);
+  };
+
+  llvm::Value* op0 = bo->getOperand(0);
+  llvm::Value* op1 = bo->getOperand(1);
+  if (opc == llvm::Instruction::Sub) {
+    if (auto* zx = llvm::dyn_cast<llvm::ZExtInst>(op0)) {
+      if (auto* r = try_emit(zx, op1, nullptr, nullptr)) return r;
+    }
+    if (auto* add_i = llvm::dyn_cast<llvm::BinaryOperator>(op0);
+        add_i && add_i->getOpcode() == llvm::Instruction::Add) {
+      if (auto* zx = llvm::dyn_cast<llvm::ZExtInst>(add_i->getOperand(1))) {
+        if (auto* r = try_emit(zx, op1, add_i->getOperand(0), add_i)) return r;
+      }
+      if (auto* zx = llvm::dyn_cast<llvm::ZExtInst>(add_i->getOperand(0))) {
+        if (auto* r = try_emit(zx, op1, add_i->getOperand(1), add_i)) return r;
+      }
+    }
+  } else {
+    auto try_add_order = [&](llvm::Value* sub_cand, llvm::Value* zx_cand) -> llvm::Value* {
+      auto* sub_i = llvm::dyn_cast<llvm::BinaryOperator>(sub_cand);
+      auto* zx = llvm::dyn_cast<llvm::ZExtInst>(zx_cand);
+      if (!sub_i || sub_i->getOpcode() != llvm::Instruction::Sub || !zx) return nullptr;
+      return try_emit(zx, sub_i->getOperand(1), sub_i->getOperand(0), sub_i);
+    };
+    if (auto* r = try_add_order(op0, op1)) return r;
+    if (auto* r = try_add_order(op1, op0)) return r;
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 namespace passes {
@@ -1626,6 +1788,9 @@ uint32_t simplify_mba(llvm::Module& mod) {
       llvm::IRBuilder<> B(I);
       bool created_freeze = false;
       llvm::Value* replacement = try_simplify_bitwise_and_affine(I, DT, B, &created_freeze);
+      if (!replacement) {
+        replacement = try_simplify_zext_to_sext(I, DT, freeze_cone, B);
+      }
       if (!replacement) {
         replacement = mba_detail::try_simplify_split_carry_add(I, dl, B);
       }

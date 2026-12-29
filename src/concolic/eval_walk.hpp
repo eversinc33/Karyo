@@ -1000,7 +1000,7 @@ class EvalWalk {
                            WalkPathMeta& meta, WalkCall& wcall);
   void clobber_call_regs_and_record_return(uint32_t node_id, const EvalWalkEnv::CallAbiPlan& plan,
                                            const std::vector<std::string>& preserved_regs, EvalState& st,
-                                           WalkPathMeta& meta, WalkCall& wcall);
+                                           WalkPathMeta& meta, WalkCall& wcall, bool zero_volatiles = false);
   void apply_external_call(uint32_t node_id, const CallEffect& eff, VA target_va, VA site_pc, VA call_next_va,
                            bool is_call, EvalState& st, WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
                            const ValueFacts::Constraints& constraints,

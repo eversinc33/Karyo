@@ -3946,4 +3946,145 @@ def test_walk_diagnostics_key_explosion_and_second_vm_vip(tmp_path: Path) -> Non
     assert "candidate_vip @ 0x14000100a" in diag2 and "RDI" in diag2, diag2
 
 
+def test_volatile_clobber_policy_zero_vs_opaque_and_unknown_abi(tmp_path: Path) -> None:
+    """Opt-in `volatile_clobber_policy="zero"` zeros caller-saved volatile regs/flags on
+    ABI-resolved calls (preserving return register and default `"opaque"` soundness), while
+    staying fail-closed `"opaque"` on unknown-ABI and unresolved indirect calls."""
+    # Validation on both CallBoundarySpec and CallEffect
+    with pytest.raises(ValueError, match="volatile_clobber_policy"):
+        karyo.CallBoundarySpec(volatile_clobber_policy="bogus")
+    with pytest.raises(ValueError, match="volatile_clobber_policy"):
+        karyo.CallEffect("f", 0, volatile_clobber_policy="bogus")
+
+    # External call at 0x140001100, then branch on volatile r10 (`test r10, r10; cmovne`)
+    # returning `rax + 0xAA` (if r10 == 0) or `rax + 0xBB` (if r10 != 0) so return reg `rax` stays live!
+    text = bytearray(b"\xCC" * 0x200)
+    entry = (
+        b"\x48\x83\xEC\x28"  # sub rsp, 0x28
+        b"\xE8\xF7\x00\x00\x00"  # call 0x140001100
+        b"\x48\xBB" + struct.pack("<Q", 0x140001050)  # mov rbx, 0x140001050
+        + b"\x48\xBA" + struct.pack("<Q", 0x140001060)  # mov rdx, 0x140001060
+        + b"\x4D\x85\xD2"  # test r10, r10
+        b"\x48\x0F\x45\xDA"  # cmovne rbx, rdx
+        b"\xFF\xE3"  # jmp rbx
+    )
+    text[0 : len(entry)] = entry
+    # 0x50: add rax, 0xAA; add rsp, 0x28; ret
+    text[0x50 : 0x5B] = b"\x48\x05\xAA\x00\x00\x00\x48\x83\xC4\x28\xC3"
+    # 0x60: add rax, 0xBB; add rsp, 0x28; ret
+    text[0x60 : 0x6B] = b"\x48\x05\xBB\x00\x00\x00\x48\x83\xC4\x28\xC3"
+    text[0x100 : 0x103] = b"\x31\xC0\xC3"
+
+    pe = tmp_path / "vol_policy.exe"
+    pe.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+    proj = karyo.create(pe, tmp_path / "vol_policy_ws", discover_functions=False)
+
+    # 1. Default ("opaque") preserves opaque clobber_reg and both branches.
+    res_opq = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            call_boundary=karyo.CallBoundarySpec(
+                entry_end_va=0x140001080,
+                callee_effects={0x140001100: karyo.CallEffect("known_api", arity=0)},
+            ),
+        )
+    )
+    assert res_opq.ir.verify()[0]
+    assert "@karyo.intrinsic.clobber_reg" in res_opq.ir.text
+    assert res_opq.vm_exits == 2
+
+    # 2. Global `volatile_clobber_policy="zero"` on known-ABI call eliminates clobber_reg,
+    #    folds dead r10!=0 branch, and keeps return value from `@known_api()` live.
+    res_zero = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            call_boundary=karyo.CallBoundarySpec(
+                entry_end_va=0x140001080,
+                volatile_clobber_policy="zero",
+                callee_effects={0x140001100: karyo.CallEffect("known_api", arity=0)},
+            ),
+        )
+    )
+    assert res_zero.ir.verify()[0]
+    ir_zero = res_zero.ir.text
+    assert "@karyo.intrinsic.clobber_reg" not in ir_zero, ir_zero
+    assert "@known_api()" in ir_zero, ir_zero
+    assert res_zero.vm_exits == 1, ir_zero
+    assert "170" in ir_zero and "187" not in ir_zero, ir_zero
+
+    # 3. Per-callee override (`"zero"` under global `"opaque"`, and `"opaque"` under global `"zero"`).
+    res_per_zero = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            call_boundary=karyo.CallBoundarySpec(
+                entry_end_va=0x140001080,
+                volatile_clobber_policy="opaque",
+                callee_effects={
+                    0x140001100: karyo.CallEffect("known_api", arity=0, volatile_clobber_policy="zero")
+                },
+            ),
+        )
+    )
+    assert res_per_zero.ir.verify()[0]
+    assert "@karyo.intrinsic.clobber_reg" not in res_per_zero.ir.text
+    assert res_per_zero.vm_exits == 1
+
+    res_per_opq = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            call_boundary=karyo.CallBoundarySpec(
+                entry_end_va=0x140001080,
+                volatile_clobber_policy="zero",
+                callee_effects={
+                    0x140001100: karyo.CallEffect("known_api", arity=0, volatile_clobber_policy="opaque")
+                },
+            ),
+        )
+    )
+    assert res_per_opq.ir.verify()[0]
+    assert "@karyo.intrinsic.clobber_reg" in res_per_opq.ir.text
+    assert res_per_opq.vm_exits == 2
+
+    # 4. Unknown-ABI callee (`arity=-1`) MUST stay fail-closed opaque even when global policy is `"zero"`.
+    res_unk = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            call_boundary=karyo.CallBoundarySpec(
+                entry_end_va=0x140001080,
+                volatile_clobber_policy="zero",
+                callee_effects={0x140001100: karyo.CallEffect("unknown_api", arity=-1)},
+            ),
+        )
+    )
+    assert res_unk.ir.verify()[0]
+    assert "@karyo.intrinsic.clobber_reg" in res_unk.ir.text
+    assert res_unk.vm_exits == 2
+
+    # 5. Unresolved indirect call (`call rcx`) MUST stay fail-closed opaque even under global `"zero"`.
+    text_ind = bytearray(b"\xCC" * 0x200)
+    entry_ind = (
+        b"\x48\x83\xEC\x28"  # sub rsp, 0x28
+        b"\xFF\xD1"  # call rcx
+        b"\x48\xB8" + struct.pack("<Q", 0x140001040)  # mov rax, 0x140001040
+        + b"\x4C\x01\xD0"  # add rax, r10
+        b"\xFF\xE0"  # jmp rax
+    )
+    text_ind[0 : len(entry_ind)] = entry_ind
+    text_ind[0x40 : 0x4A] = b"\xB8\x22\x22\x00\x00\x48\x83\xC4\x28\xC3"
+    pe_ind = tmp_path / "vol_ind.exe"
+    pe_ind.write_bytes(build_pe64_three_sections(bytes(text_ind), b"\x00" * 64, b"\x00" * 0x200))
+    proj_ind = karyo.create(pe_ind, tmp_path / "vol_ind_ws", discover_functions=False)
+    res_ind = proj_ind.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=1,
+            call_boundary=karyo.CallBoundarySpec(volatile_clobber_policy="zero"),
+        )
+    )
+    assert res_ind.ir.verify()[0]
+    assert "@karyo.jump_indirect" in res_ind.ir.text
+    assert "8738" not in res_ind.ir.text
+
+
+
 

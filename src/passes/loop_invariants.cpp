@@ -1,6 +1,7 @@
 #include "cone_eval.hpp"
 #include "region_slice_internal.hpp"
 
+#include <karyo/alloca_analysis.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
@@ -11,16 +12,19 @@
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalValue.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/ValueHandle.h>
 #include <llvm/Support/ModRef.h>
 
 #include <cstdint>
@@ -53,6 +57,26 @@ bool same_init_value(const llvm::Value* a, const llvm::Value* b) {
   return false;
 }
 
+bool alloca_has_any_ptrtoint_or_ascast(const llvm::AllocaInst* ai) {
+  llvm::SmallVector<const llvm::Value*, 16> work{ai};
+  llvm::SmallPtrSet<const llvm::Value*, 32> visited;
+  while (!work.empty()) {
+    const llvm::Value* v = work.pop_back_val();
+    if (!visited.insert(v).second) continue;
+    for (const llvm::User* u : v->users()) {
+      if (llvm::isa<llvm::PtrToIntOperator>(u)) return true;
+      if (const auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastOperator>(u)) {
+        if (asc->getSrcAddressSpace() != asc->getDestAddressSpace()) return true;
+        work.push_back(u);
+      } else if (llvm::isa<llvm::GEPOperator>(u) || llvm::isa<llvm::BitCastOperator>(u) ||
+                 llvm::isa<llvm::PHINode>(u) || llvm::isa<llvm::SelectInst>(u)) {
+        work.push_back(u);
+      }
+    }
+  }
+  return false;
+}
+
 bool has_any_const_overlay_write(const llvm::Function& fn, Arch arch, const OverlayMap& ov) {
   ir::TargetWriteSummary ptws = ir::TargetWriteSummary::collect(fn, arch);
   for (const auto& cw : ptws.const_writes) {
@@ -81,13 +105,13 @@ struct CandidatePhi {
 constexpr const char* kDefaultProbeWithOverlay =
     "overlay_fold,fold_luts,mba_simplify,branch_cond_prop,finite_set_prop,forward_alloca_loads,"
     "function(early-cse,instcombine<max-iterations=8;no-verify-fixpoint>,gvn,simplifycfg,dce),"
-    "mba_simplify,branch_cond_prop,finite_set_prop,"
+    "mba_simplify,branch_cond_prop,finite_set_prop,forward_alloca_loads,"
     "function(instcombine<max-iterations=8;no-verify-fixpoint>,gvn,dce)";
 
 constexpr const char* kDefaultProbeNoOverlay =
     "fold_luts,mba_simplify,branch_cond_prop,finite_set_prop,forward_alloca_loads,"
     "function(early-cse,instcombine<max-iterations=8;no-verify-fixpoint>,gvn,simplifycfg,dce),"
-    "mba_simplify,branch_cond_prop,finite_set_prop,"
+    "mba_simplify,branch_cond_prop,finite_set_prop,forward_alloca_loads,"
     "function(instcombine<max-iterations=8;no-verify-fixpoint>,gvn,dce)";
 
 }  // namespace
@@ -116,6 +140,8 @@ uint32_t prove_loop_invariants(llvm::Module& mod, Arch arch, const OverlayMap* o
       llvm::ReversePostOrderTraversal<llvm::Function*> RPOT(&F);
 
       std::optional<ir::TargetWriteSummary> tws;
+      std::optional<ir::TrackedAllocasContext> tctx;
+      const llvm::DataLayout& dl = mod.getDataLayout();
 
       for (llvm::BasicBlock* H : RPOT) {
         if (!H || H == &F.getEntryBlock() || !DT.isReachableFromEntry(H)) continue;
@@ -310,6 +336,85 @@ uint32_t prove_loop_invariants(llvm::Module& mod, Arch arch, const OverlayMap* o
           }
         }
 
+        // Plan safe cloning of live-in static entry `AllocaInst`s into the Hoare probe so
+        // `ForwardAllocaLoads` / `GVN` can forward intra-iteration stack spills/reloads without
+        // unsound `NoAlias` assumptions against aliased live-in pointers or unmodeled pre-loop escapes.
+        struct ClonedAllocaPlan {
+          llvm::AllocaInst* orig_ai = nullptr;
+          uint32_t arg_index = 0;
+          uint64_t alloc_bytes = 0;
+          bool mem_escaped = false;
+          bool bits_exposed = false;
+          std::vector<uint32_t> p2i_args;
+          std::vector<std::pair<uint32_t, int64_t>> gep_args;
+        };
+        std::vector<ClonedAllocaPlan> alloca_plans;
+        for (const RegionLiveIn& li : base_slice.live_ins) {
+          auto* orig_ai = const_cast<llvm::AllocaInst*>(llvm::dyn_cast_or_null<llvm::AllocaInst>(li.orig_value));
+          if (!orig_ai || orig_ai->getParent() != &F.getEntryBlock() || !orig_ai->isStaticAlloca() ||
+              orig_ai->getAddressSpace() != 0) {
+            continue;
+          }
+          auto sz_opt = orig_ai->getAllocationSize(dl);
+          if (!sz_opt || sz_opt->isScalable() || sz_opt->getFixedValue() == 0) continue;
+          if (ir::alloca_has_lifetime_intrinsics(orig_ai)) continue;
+
+          if (!tctx.has_value()) {
+            tctx.emplace();
+            tctx->collect(F, dl);
+          }
+          if (!tctx->tracked.contains(orig_ai)) continue;
+          const bool escaped_before =
+              tctx->escaped_on_entry.contains(orig_ai) && tctx->escaped_on_entry.at(orig_ai).contains(H);
+          const bool mem_esc =
+              tctx->mem_escaped_on_entry.contains(orig_ai) && tctx->mem_escaped_on_entry.at(orig_ai).contains(H);
+          const bool bits_exp =
+              (tctx->bits_exposed_on_entry.contains(orig_ai) && tctx->bits_exposed_on_entry.at(orig_ai).contains(H)) ||
+              escaped_before || alloca_has_any_ptrtoint_or_ascast(orig_ai);
+
+          ClonedAllocaPlan plan;
+          plan.orig_ai = orig_ai;
+          plan.arg_index = li.arg_index;
+          plan.alloc_bytes = sz_opt->getFixedValue();
+          plan.mem_escaped = mem_esc;
+          plan.bits_exposed = bits_exp;
+
+          bool safe = true;
+          for (const RegionLiveIn& other : base_slice.live_ins) {
+            if (!other.orig_value || other.orig_value == orig_ai) continue;
+            if (auto* p2i = llvm::dyn_cast<llvm::PtrToIntInst>(other.orig_value);
+                p2i && p2i->getOperand(0) == orig_ai) {
+              plan.p2i_args.push_back(other.arg_index);
+              continue;
+            }
+            if (!other.orig_value->getType()->isPointerTy()) continue;
+            if (other.orig_value->getType()->getPointerAddressSpace() == 0) {
+              llvm::APInt off(dl.getIndexSizeInBits(0), 0);
+              const llvm::Value* base = other.orig_value->stripAndAccumulateConstantOffsets(dl, off, true);
+              if (base == orig_ai) {
+                plan.gep_args.emplace_back(other.arg_index, off.getSExtValue());
+                continue;
+              }
+            }
+            const llvm::Value* obj = llvm::getUnderlyingObject(other.orig_value);
+            if (obj == orig_ai) {
+              safe = false;
+              break;
+            }
+            if (escaped_before) {
+              const bool disjoint_root = llvm::isa<llvm::Argument>(obj) || llvm::isa<llvm::GlobalValue>(obj) ||
+                                         (llvm::isa<llvm::AllocaInst>(obj) && obj != orig_ai &&
+                                          llvm::cast<llvm::AllocaInst>(obj)->getParent() == &F.getEntryBlock() &&
+                                          llvm::cast<llvm::AllocaInst>(obj)->isStaticAlloca());
+              if (!disjoint_root) {
+                safe = false;
+                break;
+              }
+            }
+          }
+          if (safe) alloca_plans.push_back(std::move(plan));
+        }
+
         const std::string probe_fn_name = base_slice.module->func_name();
 
         // Greatest-fixpoint shrinking loop: commit ONLY when `S_next == S` converges.
@@ -358,10 +463,73 @@ uint32_t prove_loop_invariants(llvm::Module& mod, Arch arch, const OverlayMap* o
           }
           if (probe_back_bbs.empty()) break;
 
+          // Materialize planned live-in static entry allocas inside `region_entry` with initial
+          // `@karyo.intrinsic.clobber_range` havoc and pre-loop escape markers so `ForwardAllocaLoads`
+          // and `GVN` can forward intra-iteration stack spills/reloads without folding unstored reads.
+          llvm::DenseMap<uint32_t, llvm::Value*> remapped_live_in_args;
+          if (!alloca_plans.empty()) {
+            llvm::IRBuilder<> eb(&region_entry->front());
+            llvm::FunctionCallee clob_fn = intrinsics::get_or_insert_clobber_range(pm);
+            llvm::Type* i8_ty = llvm::Type::getInt8Ty(pctx);
+            llvm::Type* i64_ty = llvm::Type::getInt64Ty(pctx);
+            llvm::Function* esc_fn = nullptr;
+            llvm::Function* bits_fn = nullptr;
+            for (const ClonedAllocaPlan& plan : alloca_plans) {
+              if (plan.arg_index >= pfn->arg_size()) continue;
+              llvm::Argument* orig_arg = pfn->getArg(plan.arg_index);
+              auto* probe_ai =
+                  eb.CreateAlloca(llvm::ArrayType::get(i8_ty, plan.alloc_bytes), nullptr, plan.orig_ai->getName());
+              probe_ai->setAlignment(plan.orig_ai->getAlign());
+              eb.CreateCall(clob_fn, {probe_ai, llvm::ConstantInt::get(i64_ty, plan.alloc_bytes)});
+              if (plan.mem_escaped) {
+                if (!esc_fn) {
+                  const std::string nm = pick_unique_global_name(pm, "__karyo_hoare_alloca_escape");
+                  auto* fty = llvm::FunctionType::get(llvm::Type::getVoidTy(pctx), {probe_ai->getType()}, false);
+                  esc_fn = llvm::Function::Create(fty, llvm::GlobalValue::ExternalLinkage, 0, nm, &pm);
+                  esc_fn->setMemoryEffects(llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::Mod));
+                  esc_fn->setDoesNotThrow();
+                  esc_fn->setWillReturn();
+                }
+                eb.CreateCall(esc_fn, {probe_ai});
+              }
+              orig_arg->replaceAllUsesWith(probe_ai);
+              remapped_live_in_args[plan.arg_index] = probe_ai;
+              for (uint32_t p2i_idx : plan.p2i_args) {
+                if (p2i_idx >= pfn->arg_size()) continue;
+                llvm::Argument* p2i_arg = pfn->getArg(p2i_idx);
+                llvm::Value* probe_p2i = eb.CreatePtrToInt(probe_ai, p2i_arg->getType());
+                p2i_arg->replaceAllUsesWith(probe_p2i);
+                remapped_live_in_args[p2i_idx] = probe_p2i;
+              }
+              llvm::Type* idx_ty = pm.getDataLayout().getIndexType(probe_ai->getType());
+              if (plan.bits_exposed) {
+                if (!bits_fn) {
+                  const std::string nm = pick_unique_global_name(pm, "__karyo_hoare_bits_exposed");
+                  auto* fty = llvm::FunctionType::get(llvm::Type::getVoidTy(pctx), {idx_ty}, false);
+                  bits_fn = llvm::Function::Create(fty, llvm::GlobalValue::ExternalLinkage, 0, nm, &pm);
+                  bits_fn->setMemoryEffects(llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::Mod));
+                  bits_fn->setDoesNotThrow();
+                  bits_fn->setWillReturn();
+                }
+                eb.CreateCall(bits_fn, {eb.CreatePtrToInt(probe_ai, idx_ty)});
+              }
+              for (const auto& [gep_idx, gep_off] : plan.gep_args) {
+                if (gep_idx >= pfn->arg_size()) continue;
+                llvm::Argument* gep_arg = pfn->getArg(gep_idx);
+                llvm::Value* probe_gep =
+                    eb.CreateGEP(i8_ty, probe_ai, llvm::ConstantInt::get(idx_ty, static_cast<uint64_t>(gep_off)));
+                gep_arg->replaceAllUsesWith(probe_gep);
+                remapped_live_in_args[gep_idx] = probe_gep;
+              }
+            }
+          }
+
           // Map active candidates to their expected probe values and index by header PHI position.
           llvm::DenseMap<size_t, size_t> phi_idx_to_cand_pos;
           std::vector<llvm::Value*> cand_expected_vals(active_cands.size(), nullptr);
+          std::vector<llvm::WeakTrackingVH> cand_expected_vhs(active_cands.size());
           std::vector<uint32_t> cand_arg_indices(active_cands.size(), 0);
+          std::vector<bool> cand_is_remapped(active_cands.size(), false);
           bool resolve_ok = true;
 
           for (size_t cpos = 0; cpos < active_cands.size(); ++cpos) {
@@ -398,6 +566,14 @@ uint32_t prove_loop_invariants(llvm::Module& mod, Arch arch, const OverlayMap* o
                 auto it = live_in_arg_idx.find(c.init_v);
                 if (it == live_in_arg_idx.end() || it->second >= pfn->arg_size()) {
                   resolve_ok = false;
+                } else if (auto rit = remapped_live_in_args.find(it->second); rit != remapped_live_in_args.end()) {
+                  if (rit->second->getType() != pty) {
+                    resolve_ok = false;
+                  } else {
+                    cand_is_remapped[cpos] = true;
+                    cand_expected_vals[cpos] = rit->second;
+                    cand_expected_vhs[cpos] = rit->second;
+                  }
                 } else {
                   llvm::Argument* arg = pfn->getArg(it->second);
                   if (arg->getType() != pty) {
@@ -570,10 +746,14 @@ uint32_t prove_loop_invariants(llvm::Module& mod, Arch arch, const OverlayMap* o
             const CandidatePhi& c = active_cands[cpos];
             llvm::GlobalValue* expected_gv =
                 (c.kind == CandidateKind::Global) ? pm.getNamedValue(c.global_name) : nullptr;
-            llvm::Argument* expected_arg =
-                (c.kind == CandidateKind::ExternalSSA && cand_arg_indices[cpos] < pfn->arg_size())
-                    ? pfn->getArg(cand_arg_indices[cpos])
-                    : nullptr;
+            llvm::Value* expected_ext = nullptr;
+            if (c.kind == CandidateKind::ExternalSSA) {
+              if (cand_is_remapped[cpos]) {
+                expected_ext = cand_expected_vhs[cpos];
+              } else if (cand_arg_indices[cpos] < pfn->arg_size()) {
+                expected_ext = pfn->getArg(cand_arg_indices[cpos]);
+              }
+            }
 
             bool preserved = true;
             for (size_t edge_idx = 0; edge_idx < probe_back_bbs.size() && preserved; ++edge_idx) {
@@ -610,7 +790,7 @@ uint32_t prove_loop_invariants(llvm::Module& mod, Arch arch, const OverlayMap* o
                     matches = (expected_gv != nullptr && actual == expected_gv);
                     break;
                   case CandidateKind::ExternalSSA:
-                    matches = (expected_arg != nullptr && actual == expected_arg);
+                    matches = (expected_ext != nullptr && actual == expected_ext);
                     break;
                 }
                 if (!matches) {

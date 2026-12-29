@@ -794,3 +794,73 @@ TEST(PCodeEvalPrimitivesTest, ValueFactsCorrelationConstraintsProjectionAndWithK
     EXPECT_EQ(*srcs, (std::vector<karyo::ValueId>{root8}));
   }
 }
+
+TEST(PCodeEvalPrimitives, ValueFactsBfsCutsetOverDeepDag) {
+  karyo::ValueGraph g;
+  karyo::ValueFacts facts(g, nullptr);
+
+  // Build >300-node arithmetic+bitwise sub-DAG `X` so DFS exceeds `kMaxNodes=256`.
+  const auto a = g.unknown(64);
+  const auto b = g.unknown(64);
+  const auto c = g.unknown(64);
+  karyo::ValueId x = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), a, b, 64);
+  for (int i = 0; i < 320; ++i) {
+    const auto k = g.constant(static_cast<uint64_t>(i * 7 + 3), 64);
+    if ((i & 1) == 0) {
+      x = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), x, k, 64);
+      x = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR), x, c, 64);
+    } else {
+      x = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_SUB), x, a, 64);
+    }
+  }
+
+  // SMT BFS cutset positive: `(((~X) - (~(2*X))) - X) + 0x140001234 == 0x140001234` for all X.
+  const auto not_x = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_NEGATE), x, 0, 64);
+  const auto two_x = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_MULT), x, g.constant(2, 64), 64);
+  const auto not_two_x = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_NEGATE), two_x, 0, 64);
+  const auto diff1 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_SUB), not_x, not_two_x, 64);
+  const auto diff2 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_SUB), diff1, x, 64);
+  const auto mba_const = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), diff2, g.constant(0x140001234ULL, 64), 64);
+  EXPECT_EQ(facts.prove_constant(mba_const, nullptr, /*allow_smt=*/true), std::optional<uint64_t>{0x140001234ULL});
+
+  // Truth-table BFS cutset positive (>300-node pure bitwise DAGs `bx`, `by`; `allow_smt=false`):
+  // `((bx | by) ^ (bx & by)) ^ (bx ^ by) == 0` (cannot be proven by KnownBits alone).
+  karyo::ValueId bx = a;
+  karyo::ValueId by = b;
+  for (int i = 0; i < 160; ++i) {
+    const auto k = g.constant(static_cast<uint64_t>(0xA5A50000ULL + i), 64);
+    bx = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR), bx, k, 64);
+    bx = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_OR), bx, c, 64);
+    by = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_AND), by, k, 64);
+    by = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR), by, a, 64);
+  }
+  const auto bx_or_by = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_OR), bx, by, 64);
+  const auto bx_and_by = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_AND), bx, by, 64);
+  const auto bx_xor_by = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR), bx, by, 64);
+  const auto tt_zero = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR),
+                            g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR), bx_or_by, bx_and_by, 64), bx_xor_by, 64);
+  EXPECT_EQ(facts.prove_constant(tt_zero, nullptr, /*allow_smt=*/false), std::optional<uint64_t>{0ULL});
+
+  // Negative & cache-completeness check:
+  // 1. Cut cone depending on unconstrained leaf `w`: `((X + w) - X) * (w - 1)` is non-const before
+  //    `set_values(w, {0, 1})`, and MUST prove `0` after `set_values(w, {0, 1})` even though `X`
+  //    stays unconstrained (regression against order-dependent `uncond_const_cache_` blocking).
+  const auto w = g.unknown(64);
+  const auto x_plus_w = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), x, w, 64);
+  const auto cancel_w = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_SUB), x_plus_w, x, 64);
+  const auto w_minus_1 = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_SUB), w, g.constant(1, 64), 64);
+  const auto domain_cut_zero = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_MULT), cancel_w, w_minus_1, 64);
+  EXPECT_EQ(facts.prove_constant(domain_cut_zero, nullptr, /*allow_smt=*/true), std::nullopt);
+  facts.set_values(w, {0, 1});
+  EXPECT_EQ(facts.prove_constant(domain_cut_zero, nullptr, /*allow_smt=*/true), std::optional<uint64_t>{0ULL});
+
+  // 2. Non-constant cut cone returns `nullopt` and proves constant once all leaves are pinned.
+  const auto d = g.unknown(64);
+  const auto nc = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_XOR), x, d, 64);
+  EXPECT_EQ(facts.prove_constant(nc, nullptr, /*allow_smt=*/true), std::nullopt);
+  facts.set_values(a, {1});
+  facts.set_values(b, {2});
+  facts.set_values(c, {3});
+  facts.set_values(d, {4});
+  EXPECT_TRUE(facts.prove_constant(nc, nullptr, /*allow_smt=*/true).has_value());
+}

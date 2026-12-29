@@ -151,6 +151,15 @@ def _validate_max_inferred_call_arity(val: Any) -> int:
     return val
 
 
+def _validate_volatile_clobber_policy(val: Any) -> str:
+    if not isinstance(val, str):
+        raise TypeError(f"CallBoundarySpec.volatile_clobber_policy must be a str, not {type(val).__name__}")
+    low = val.lower()
+    if low not in ("opaque", "zero"):
+        raise ValueError(f"CallBoundarySpec.volatile_clobber_policy must be 'opaque' or 'zero', got {val!r}")
+    return low
+
+
 @dataclass
 class CallBoundarySpec:
     entry_end_va: int = 0
@@ -169,6 +178,7 @@ class CallBoundarySpec:
     auto_noop_security_cookie: bool = False
     speculative_indirect_tail_calls: bool = False
     max_inferred_call_arity: int = 0
+    volatile_clobber_policy: str = "opaque"  # "opaque" | "zero"
     custom_call_fn: Optional[
         Callable[
             [ConcolicStateProxy, int],
@@ -178,6 +188,7 @@ class CallBoundarySpec:
 
     def __post_init__(self) -> None:
         _validate_max_inferred_call_arity(self.max_inferred_call_arity)
+        self.volatile_clobber_policy = _validate_volatile_clobber_policy(self.volatile_clobber_policy)
         for attr in ("noop_vas", "noreturn_vas", "defer_vas"):
             val = getattr(self, attr)
             if not isinstance(val, (set, frozenset, list, tuple)):
@@ -374,6 +385,9 @@ class ConcolicConfig:
                 "auto_noop_security_cookie": bool(self.call_boundary.auto_noop_security_cookie),
                 "speculative_indirect_tail_calls": bool(self.call_boundary.speculative_indirect_tail_calls),
                 "max_inferred_call_arity": int(self.call_boundary.max_inferred_call_arity),
+                "volatile_clobber_policy": _validate_volatile_clobber_policy(
+                    self.call_boundary.volatile_clobber_policy
+                ),
                 "custom_call_fn": self.call_boundary.custom_call_fn,
             },
             "budgets": {
