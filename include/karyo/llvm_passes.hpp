@@ -37,13 +37,20 @@ namespace passes {
 
 /// Replaces `addrspace(1)` loads from constant addresses (and 2-const or mixed 1-const/1-non-const
 /// `select` pointers) backed by `overlay` with `ConstantInt`/`ConstantFP`s, in-place static-alloca
-/// selects, or guarded 1-arm diamond loads, and folds single-block constant-overlay NUL-scan
-/// (`strlen`) self-loops whose base VA (or 2-const `select`) terminates at a uniform constant offset.
+/// selects, or guarded 1-arm diamond loads.
 /// When `trust_const` is true, assumes dynamic target-memory writes and unmarked calls do not modify
 /// `Constant`-marked overlay regions while still failing closed on static-VA overlapping writes.
 /// If `out_cfg_changed` is non-null, sets `*out_cfg_changed` to true iff any CFG edge was modified.
 uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay, bool trust_const = false,
                                 bool* out_cfg_changed = nullptr);
+
+/// Evaluates and folds bounded pure single-block loops whose only memory reads are non-volatile
+/// `addrspace(1)` integer loads from `Constant`-marked regions of `overlay` (including `strlen`,
+/// `wcslen`, `memcmp`, rolling checksums, and 2-const `select` bases with equal or unequal outcomes)
+/// up to `max_iters` iterations using `ir_semantics`. Fails closed on aliasing writes, poison/UB,
+/// or out-of-range reads.
+uint32_t fold_const_overlay_loops(llvm::Module& mod, Arch arch, const OverlayMap& overlay, uint32_t max_iters = 256,
+                                  bool trust_const = false, bool* out_cfg_changed = nullptr);
 
 /// Synthesizes provably-bounded constant-overlay LUT cones (single-load, compositional multi-load,
 /// `ICmp`-rooted S-box consumers, and Myhill-Nerode permuted state-chains over 0..3 inputs) into
@@ -274,6 +281,23 @@ struct OverlayFoldPass : llvm::PassInfoMixin<OverlayFoldPass> {
   llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
     bool cfg_changed = false;
     if (!overlay || passes::fold_overlay_constants(mod, arch, *overlay, trust_const, &cfg_changed) == 0) {
+      return llvm::PreservedAnalyses::all();
+    }
+    if (cfg_changed) return llvm::PreservedAnalyses::none();
+    llvm::PreservedAnalyses pa;
+    pa.preserveSet<llvm::CFGAnalyses>();
+    return pa;
+  }
+};
+
+struct FoldConstOverlayLoopsPass : llvm::PassInfoMixin<FoldConstOverlayLoopsPass> {
+  Arch arch = Arch::X86_64;
+  const OverlayMap* overlay = nullptr;
+  uint32_t max_iters = 256;
+  bool trust_const = false;
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    bool cfg_changed = false;
+    if (!overlay || passes::fold_const_overlay_loops(mod, arch, *overlay, max_iters, trust_const, &cfg_changed) == 0) {
       return llvm::PreservedAnalyses::all();
     }
     if (cfg_changed) return llvm::PreservedAnalyses::none();
@@ -581,6 +605,10 @@ bool is_karyo_pass_name(llvm::StringRef name);
 /// with standard LLVM NewPM pipelines and share cached `ModuleAnalysisManager`/`FunctionAnalysisManager`
 /// analyses.
 void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const OverlayMap* overlay = nullptr);
+
+/// Runs a standard LLVM NewPM module pass pipeline string on `mod` using fresh analysis managers.
+/// Returns false if `pipeline` fails to parse.
+bool run_llvm_pipeline(llvm::Module& mod, llvm::StringRef pipeline);
 
 /// Metadata for a dynamically loaded LLVM New PassManager pass plugin (`.so`).
 struct PassPluginInfo {

@@ -133,7 +133,7 @@ std::optional<BoolAtom> canonicalize_bool_atom(const llvm::Value* v, int depth =
 
   if (v->getType()->isIntegerTy(1)) {
     bool inv = false;
-    const llvm::Value* base = strip_not_i1(v, inv);
+    const llvm::Value* base = ir::strip_bool_nots(v, inv);
     if (!base || llvm::isa<llvm::UndefValue>(base)) return std::nullopt;
 
     if (const auto* tr = llvm::dyn_cast<llvm::TruncInst>(base);
@@ -1808,6 +1808,38 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
     precompute_compat(key.first, key.second);
   }
 
+  // Pass 1: recover safe full-width `NodeKey` registers first and prune any ancestor whose
+  // immutable `NodeKey` contradicts a recovered or already-known safe key register.
+  auto prune_compat_with_safe_keys = [&](const WalkNode* sn, const auto& reg_entries, bool allow_already_known,
+                                         auto&& recover_fn, std::vector<uint32_t>& compat_ancs,
+                                         std::vector<std::pair<uint32_t, VA>>* out_keys = nullptr) {
+    if (compat_ancs.empty()) return;
+    std::vector<std::pair<uint32_t, VA>> keys;
+    for (const auto& [coff, pr] : reg_entries) {
+      if (!is_safe_node_key_reg(coff, pr.first)) continue;
+      if (auto known = sn->term.open_site->state_snapshot.read_known_reg(coff, pb)) {
+        if (allow_already_known && (((*known) & ptr_mask) == (pr.first & ptr_mask))) {
+          keys.emplace_back(coff, pr.first & ptr_mask);
+        }
+      } else if (recover_fn(coff, pr.first, pr.second)) {
+        keys.emplace_back(coff, pr.first & ptr_mask);
+      }
+    }
+    if (!keys.empty()) {
+      compat_ancs = filter_compat_by_keys(compat_ancs, keys);
+      if (out_keys) *out_keys = std::move(keys);
+    }
+  };
+  auto recover_remaining_regs = [&](const WalkNode* sn, const auto& reg_entries,
+                                    const std::vector<uint32_t>& compat_ancs, auto&& recover_fn) {
+    for (const auto& [coff, pr] : reg_entries) {
+      if (!compat_ancs.empty() && !allows_compat_anc_reg_recovery(compat_ancs, coff, pr.first)) continue;
+      if (!sn->term.open_site->state_snapshot.read_known_reg(coff, pb).has_value()) {
+        recover_fn(coff, pr.first, pr.second);
+      }
+    }
+  };
+
   std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, VA>>> recovered_site_keys;
   for (uint64_t sid : state_recovery_sids) {
     const WalkNode* sn = walk.find_site_node(sid);
@@ -1829,27 +1861,17 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
         }
       }
     }
-    // Pass 1: recover safe full-width `NodeKey` registers first and prune any ancestor whose
-    // immutable `NodeKey` contradicts a recovered or already-known safe key register (so distinct
-    // VM instructions sharing a native handler do not block `RSP`, rolling keys, or memory recovery).
-    std::vector<std::pair<uint32_t, VA>> rec_keys;
+    auto rec_site = [&](uint32_t coff, uint64_t val, bool is_stk) {
+      return walk.recover_site_reg(sid, coff, val, is_stk);
+    };
+
     if (any_target_compat) {
       if (auto rit = valid_site_regs.find(sid); rit != valid_site_regs.end()) {
-        for (const auto& [coff, pr] : rit->second) {
-          if (!is_safe_node_key_reg(coff, pr.first)) continue;
-          if (auto known = sn->term.open_site->state_snapshot.read_known_reg(coff, pb)) {
-            if (((*known) & ptr_mask) == (pr.first & ptr_mask)) {
-              rec_keys.emplace_back(coff, pr.first & ptr_mask);
-            }
-          } else if (walk.recover_site_reg(sid, coff, pr.first, pr.second)) {
-            rec_keys.emplace_back(coff, pr.first & ptr_mask);
-          }
-        }
-      }
-      if (!rec_keys.empty()) {
-        all_compat_ancs = filter_compat_by_keys(all_compat_ancs, rec_keys);
+        std::vector<std::pair<uint32_t, VA>> rec_keys;
+        prune_compat_with_safe_keys(sn, rit->second, /*allow_already_known=*/true, rec_site, all_compat_ancs,
+                                    &rec_keys);
         any_target_compat = !all_compat_ancs.empty();
-        recovered_site_keys.emplace(sid, std::move(rec_keys));
+        if (!rec_keys.empty()) recovered_site_keys.emplace(sid, std::move(rec_keys));
       }
     }
     if (auto sp_it = valid_site_rsp.find(sid); sp_it != valid_site_rsp.end()) {
@@ -1862,14 +1884,7 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
       }
     }
     if (auto rit = valid_site_regs.find(sid); rit != valid_site_regs.end()) {
-      for (const auto& [coff, pr] : rit->second) {
-        if (any_target_compat && !allows_compat_anc_reg_recovery(all_compat_ancs, coff, pr.first)) {
-          continue;
-        }
-        if (!sn->term.open_site->state_snapshot.read_known_reg(coff, pb).has_value()) {
-          walk.recover_site_reg(sid, coff, pr.first, pr.second);
-        }
-      }
+      recover_remaining_regs(sn, rit->second, any_target_compat ? all_compat_ancs : std::vector<uint32_t>{}, rec_site);
     }
     if (eff_mem) {
       recover_probed_site_mem_bytes(env, walk, sid, *eff_mem, any_target_compat, all_compat_ancs,
@@ -1888,28 +1903,11 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
         compat = filter_compat_by_keys(compat, skit->second);
       }
     }
-    if (!compat.empty()) {
-      std::vector<std::pair<uint32_t, VA>> case_keys;
-      for (const auto& [coff, pr] : case_regs_vec) {
-        if (!is_safe_node_key_reg(coff, pr.first)) continue;
-        if (!sn->term.open_site->state_snapshot.read_known_reg(coff, pb).has_value()) {
-          if (walk.recover_site_case_reg(sid, target_va, coff, pr.first, pr.second)) {
-            case_keys.emplace_back(coff, pr.first & ptr_mask);
-          }
-        }
-      }
-      if (!case_keys.empty()) {
-        compat = filter_compat_by_keys(compat, case_keys);
-      }
-    }
-    for (const auto& [coff, pr] : case_regs_vec) {
-      if (!compat.empty() && !allows_compat_anc_reg_recovery(compat, coff, pr.first)) {
-        continue;
-      }
-      if (!sn->term.open_site->state_snapshot.read_known_reg(coff, pb).has_value()) {
-        walk.recover_site_case_reg(sid, target_va, coff, pr.first, pr.second);
-      }
-    }
+    auto rec_case = [&](uint32_t coff, uint64_t val, bool is_stk) {
+      return walk.recover_site_case_reg(sid, target_va, coff, val, is_stk);
+    };
+    prune_compat_with_safe_keys(sn, case_regs_vec, /*allow_already_known=*/false, rec_case, compat);
+    recover_remaining_regs(sn, case_regs_vec, compat, rec_case);
   }
 }
 

@@ -644,7 +644,7 @@ DifferentialTestResult Project::verify_by_emulation(VA va, const std::vector<Emu
       if (ws_ov) sum_ov = &*ws_ov;
     }
     if (!sum_ov) sum_ov = &image_->base_overlay();
-    auto sum = summarize_function(*disasm_, *sum_ov, va);
+    auto sum = karyo::summarize_function(*disasm_, *sum_ov, va);
     if (sum.analyzed && sum.stdcall_pop_bytes > 0 && sum.stdcall_pop_bytes <= UINT16_MAX) {
       return static_cast<uint16_t>(sum.stdcall_pop_bytes);
     }
@@ -916,6 +916,11 @@ std::vector<std::pair<VA, VA>> Project::external_ranges_from_pdata(VA entry_va,
   return out;
 }
 
+FunctionSummary Project::summarize_function(VA va, size_t max_blocks, const OverlayMap* overlay) const {
+  const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
+  return karyo::summarize_function(*disasm_, mem, va, max_blocks);
+}
+
 StaticCallGraph Project::call_graph(VA root_va, uint32_t max_depth, size_t max_nodes, const OverlayMap* overlay) const {
   StaticCallGraph graph;
   graph.root_va = root_va;
@@ -1185,7 +1190,7 @@ PatchReport Project::patch_binary(const std::string& output_pe_path, const std::
     if (ps.use_raw_state_shim && image_->arch() == Arch::X86) {
       auto fn_ov = workspace_->load_function_overlay(va);
       const OverlayMap& sum_ov = fn_ov ? *fn_ov : image_->base_overlay();
-      auto sum = summarize_function(*disasm_, sum_ov, va);
+      auto sum = karyo::summarize_function(*disasm_, sum_ov, va);
       if (sum.analyzed && sum.stdcall_pop_bytes > 0 && sum.stdcall_pop_bytes <= UINT16_MAX) {
         ps.stdcall_pop_bytes = static_cast<uint16_t>(sum.stdcall_pop_bytes);
       }

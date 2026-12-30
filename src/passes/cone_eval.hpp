@@ -20,10 +20,6 @@ namespace karyo::passes {
 bool is_provably_not_undef_or_poison(llvm::Value* root, const llvm::Instruction* ctx_inst,
                                      const llvm::DominatorTree& DT);
 
-/// Strips up to 4 outer boolean `not` (`xor i1 %x, true`) wrappers from `cond`, returning the
-/// underlying value and setting `out_flipped` to the parity of stripped negations.
-llvm::Value* strip_bool_nots(llvm::Value* cond, bool& out_flipped);
-
 /// Evaluates a pure integer/boolean SSA expression under bindings `env` (values standing for SSA values), through
 /// constants, `freeze`, casts, `select`, `icmp`, binary operators, scalar integer intrinsics (`fshl`, `fshr`,
 /// `bswap`, `bitreverse`, `ctlz`, `cttz`, `ctpop`, `abs`, `{s,u}{min,max}`), and the fields of

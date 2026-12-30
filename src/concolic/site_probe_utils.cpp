@@ -56,49 +56,6 @@ std::string get_site_md_bname(const llvm::CallInst* call) {
   return {};
 }
 
-const llvm::Value* strip_not_i1(const llvm::Value* v, bool& out_inv) {
-  out_inv = false;
-  while (v) {
-    if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v); bo && bo->getOpcode() == llvm::Instruction::Xor) {
-      const llvm::Value* op0 = bo->getOperand(0);
-      const llvm::Value* op1 = bo->getOperand(1);
-      if (const auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(op1); c1 && c1->isOne()) {
-        out_inv = !out_inv;
-        v = op0;
-        continue;
-      }
-      if (const auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(op0); c0 && c0->isOne()) {
-        out_inv = !out_inv;
-        v = op1;
-        continue;
-      }
-    }
-    if (const auto* ic = llvm::dyn_cast<llvm::ICmpInst>(v)) {
-      const auto pred = ic->getPredicate();
-      if (pred == llvm::ICmpInst::ICMP_EQ || pred == llvm::ICmpInst::ICMP_NE) {
-        const llvm::Value* op0 = ic->getOperand(0);
-        const llvm::Value* op1 = ic->getOperand(1);
-        const llvm::Value* inner = nullptr;
-        const llvm::ConstantInt* ci = nullptr;
-        if (const auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(op1); c1 && c1->getBitWidth() == 1) {
-          inner = op0;
-          ci = c1;
-        } else if (const auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(op0); c0 && c0->getBitWidth() == 1) {
-          inner = op1;
-          ci = c0;
-        }
-        if (inner && ci) {
-          if ((pred == llvm::ICmpInst::ICMP_EQ) != ci->isOne()) out_inv = !out_inv;
-          v = inner;
-          continue;
-        }
-      }
-    }
-    break;
-  }
-  return v;
-}
-
 bool cond_cone_has_undef_or_poison(const llvm::Value* root) {
   if (!root) return true;
   constexpr size_t kMaxNodes = 512;

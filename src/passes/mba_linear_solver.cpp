@@ -72,10 +72,47 @@ struct StratifiedNode {
       : op(o), lhs(l), rhs(r), aux(a), inv(iv), cval(std::move(cv)) {}
 };
 
-bool match_shift_factor(llvm::Value* v, unsigned bw, const llvm::BasicBlock* root_bb, llvm::Value*& base,
-                        unsigned& shift_k, const llvm::SmallPtrSetImpl<const llvm::Instruction*>& peel_set) {
+bool can_factor_shift_k(llvm::Value* v, unsigned bw, const llvm::BasicBlock* root_bb, unsigned k, unsigned depth,
+                        const llvm::SmallPtrSetImpl<const llvm::Instruction*>& peel_set) {
+  if (depth > 6) return false;
+  if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) return ci->isZero() || ci->getValue().countr_zero() >= k;
+  llvm::Value* base = nullptr;
+  unsigned found_k = 0;
+  if (match_shift_factor(v, bw, root_bb, base, found_k, &peel_set)) return found_k == k;
   auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
   if (!bo || bo->getParent() != root_bb || peel_set.contains(bo)) return false;
+  const unsigned opc = bo->getOpcode();
+  if (opc != llvm::Instruction::And && opc != llvm::Instruction::Or && opc != llvm::Instruction::Xor) return false;
+  return can_factor_shift_k(bo->getOperand(0), bw, root_bb, k, depth + 1, peel_set) &&
+         can_factor_shift_k(bo->getOperand(1), bw, root_bb, k, depth + 1, peel_set);
+}
+
+bool try_detect_bitwise_shift(llvm::Value* v, unsigned bw, const llvm::BasicBlock* root_bb, unsigned& out_k,
+                              unsigned depth, const llvm::SmallPtrSetImpl<const llvm::Instruction*>& peel_set) {
+  if (depth > 6) return false;
+  llvm::Value* base = nullptr;
+  if (match_shift_factor(v, bw, root_bb, base, out_k, &peel_set)) return true;
+  auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
+  if (!bo || bo->getParent() != root_bb || peel_set.contains(bo)) return false;
+  const unsigned opc = bo->getOpcode();
+  if (opc != llvm::Instruction::And && opc != llvm::Instruction::Or && opc != llvm::Instruction::Xor) return false;
+  for (unsigned s = 0; s < 2; ++s) {
+    unsigned cand_k = 0;
+    if (try_detect_bitwise_shift(bo->getOperand(s), bw, root_bb, cand_k, depth + 1, peel_set) &&
+        can_factor_shift_k(bo->getOperand(1 - s), bw, root_bb, cand_k, depth + 1, peel_set)) {
+      out_k = cand_k;
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool match_shift_factor(llvm::Value* v, unsigned bw, const llvm::BasicBlock* root_bb, llvm::Value*& base,
+                        unsigned& shift_k, const llvm::SmallPtrSetImpl<const llvm::Instruction*>* peel_set) {
+  auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
+  if (!bo || (root_bb && bo->getParent() != root_bb) || (peel_set && peel_set->contains(bo))) return false;
   const unsigned opc = bo->getOpcode();
   if (opc == llvm::Instruction::Shl) {
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
@@ -101,44 +138,7 @@ bool match_shift_factor(llvm::Value* v, unsigned bw, const llvm::BasicBlock* roo
   return false;
 }
 
-bool can_factor_shift_k(llvm::Value* v, unsigned bw, const llvm::BasicBlock* root_bb, unsigned k, unsigned depth,
-                        const llvm::SmallPtrSetImpl<const llvm::Instruction*>& peel_set) {
-  if (depth > 6) return false;
-  if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) return ci->isZero() || ci->getValue().countr_zero() >= k;
-  llvm::Value* base = nullptr;
-  unsigned found_k = 0;
-  if (match_shift_factor(v, bw, root_bb, base, found_k, peel_set)) return found_k == k;
-  auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
-  if (!bo || bo->getParent() != root_bb || peel_set.contains(bo)) return false;
-  const unsigned opc = bo->getOpcode();
-  if (opc != llvm::Instruction::And && opc != llvm::Instruction::Or && opc != llvm::Instruction::Xor) return false;
-  return can_factor_shift_k(bo->getOperand(0), bw, root_bb, k, depth + 1, peel_set) &&
-         can_factor_shift_k(bo->getOperand(1), bw, root_bb, k, depth + 1, peel_set);
-}
-
-bool try_detect_bitwise_shift(llvm::Value* v, unsigned bw, const llvm::BasicBlock* root_bb, unsigned& out_k,
-                              unsigned depth, const llvm::SmallPtrSetImpl<const llvm::Instruction*>& peel_set) {
-  if (depth > 6) return false;
-  llvm::Value* base = nullptr;
-  if (match_shift_factor(v, bw, root_bb, base, out_k, peel_set)) return true;
-  auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
-  if (!bo || bo->getParent() != root_bb || peel_set.contains(bo)) return false;
-  const unsigned opc = bo->getOpcode();
-  if (opc != llvm::Instruction::And && opc != llvm::Instruction::Or && opc != llvm::Instruction::Xor) return false;
-  for (unsigned s = 0; s < 2; ++s) {
-    unsigned cand_k = 0;
-    if (try_detect_bitwise_shift(bo->getOperand(s), bw, root_bb, cand_k, depth + 1, peel_set) &&
-        can_factor_shift_k(bo->getOperand(1 - s), bw, root_bb, cand_k, depth + 1, peel_set)) {
-      out_k = cand_k;
-      return true;
-    }
-  }
-  return false;
-}
-
-// Emits (`B != nullptr`) or dry-run counts (`B == nullptr`) `const_term + sum(c_i * v_i)`
-// with zero poison flags and <= 1 use per leaf.
-llvm::Value* emit_or_count_affine(const llvm::SmallVectorImpl<std::pair<llvm::Value*, llvm::APInt>>& terms,
+llvm::Value* emit_or_count_affine(llvm::ArrayRef<std::pair<llvm::Value*, llvm::APInt>> terms,
                                   const llvm::APInt& const_term, llvm::Type* ity, llvm::IRBuilder<>* B,
                                   unsigned& out_ops) {
   const unsigned bw = ity->getIntegerBitWidth();
@@ -166,7 +166,7 @@ llvm::Value* emit_or_count_affine(const llvm::SmallVectorImpl<std::pair<llvm::Va
   };
 
   if (terms.empty()) return mk_c(const_term);
-  if (std::all_of(terms.begin(), terms.end(), [](const auto& kv) { return kv.second.isAllOnes(); })) {
+  if (bw >= 2 && std::all_of(terms.begin(), terms.end(), [](const auto& kv) { return kv.second.isAllOnes(); })) {
     llvm::Value* sum = terms[0].first;
     for (size_t i = 1; i < terms.size(); ++i)
       sum = mk_add(sum, terms[i].first);
@@ -223,6 +223,8 @@ llvm::Value* emit_or_count_affine(const llvm::SmallVectorImpl<std::pair<llvm::Va
   if (!const_consumed && !const_term.isZero()) acc = mk_add(acc, mk_c(const_term));
   return acc;
 }
+
+namespace {
 
 // Emits (`B != nullptr`) or dry-run counts (`B == nullptr`) any of the 10 non-trivial 2-var Boolean ops
 // identified by 4-bit truth table `tt4` (bit `2*y + x` for `(x, y) in {0,1}^2`).
@@ -430,7 +432,7 @@ llvm::Value* try_simplify_stratified_linear_mba(llvm::Instruction* I, const llvm
       if (sh_k > 0) {
         llvm::Value* base = nullptr;
         unsigned fk = 0;
-        if (match_shift_factor(bo, bw, I->getParent(), base, fk, peel_set) && fk == sh_k) {
+        if (match_shift_factor(bo, bw, I->getParent(), base, fk, &peel_set) && fk == sh_k) {
           rec();
           res = build(base, true, 0, depth + 1);
         } else if (opc == llvm::Instruction::And || opc == llvm::Instruction::Or || opc == llvm::Instruction::Xor) {

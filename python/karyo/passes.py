@@ -41,6 +41,7 @@ class CustomPass:
 
 # Karyo custom helper passes
 OverlayFold = PassSpec("overlay_fold")
+FoldConstOverlayLoops = PassSpec("fold_const_overlay_loops")
 FoldLuts = PassSpec("fold_luts")
 StackPromote = PassSpec("stack_promote")
 PartialRegCleanup = PassSpec("partial_reg_cleanup")

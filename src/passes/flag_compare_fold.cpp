@@ -12,6 +12,7 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/PatternMatch.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -304,19 +305,14 @@ llvm::ConstantStruct* fold_trivial_overflow_intrinsic(const llvm::IntrinsicInst&
   }
   llvm::Value* a = ii.getArgOperand(0);
   llvm::Value* b = ii.getArgOperand(1);
-  auto is_bitwise_not_of = [](const llvm::Value* cand, const llvm::Value* x) -> bool {
-    const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cand);
-    if (!bo || bo->getOpcode() != llvm::Instruction::Xor) return false;
-    auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
-    auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-    return (c1 && c1->isAllOnesValue() && bo->getOperand(0) == x) ||
-           (c0 && c0->isAllOnesValue() && bo->getOperand(1) == x);
-  };
   llvm::Constant* elem0 = nullptr;
   switch (ii.getIntrinsicID()) {
     case llvm::Intrinsic::uadd_with_overflow:
     case llvm::Intrinsic::sadd_with_overflow:
-      if (is_bitwise_not_of(a, b) || is_bitwise_not_of(b, a)) {
+      using llvm::PatternMatch::m_Not;
+      using llvm::PatternMatch::m_Specific;
+      using llvm::PatternMatch::match;
+      if (match(a, m_Not(m_Specific(b))) || match(b, m_Not(m_Specific(a)))) {
         elem0 = llvm::ConstantInt::getAllOnesValue(sty->getElementType(0));
       }
       break;

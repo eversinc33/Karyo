@@ -49,7 +49,7 @@ Because `unmutate.py` relies purely on Karyo's generic CFG exploration, SLEIGH $
 | `--abi CC` | Optional explicit x86 calling convention (`cdecl`, `stdcall`, `fastcall`, `thiscall`; pair with `--num-args`). |
 | `--smt` | Use `DEOBF_SMT_PIPELINE` (Bitwuzla + CoBRA) instead of `DEOBF_STANDARD_PIPELINE`. |
 | `--resolve-indirect` | Run iterative indirect-jump CFG recovery before lifting (also enabled automatically if unresolved indirect branches are detected). |
-| `--concolic` | Use concolic exploration (auto-inlines outlined mutation gadgets, scattered `.text` code caves, and x86-32 `__chkstk`; also triggered automatically as fallback). |
+| `--concolic` | Use concolic exploration (auto-inlines outlined mutation gadgets & scattered `.text` code caves; also triggered automatically as fallback). |
 | `--only-sound` | Strict fail-closed mode: refuse to patch x86-32 functions with unproven indirect-call ABIs (e.g. when you plan to execute or emulate the patched binary). |
 
 > **Static analysis vs. executable patches:** By default, `unmutate.py` optimizes for **static analysis coverage** in IDA Pro / Hex-Rays—when an x86-32 indirect call's exact calling convention / stack-pop count cannot be proven, it falls back to default `cdecl` lowering (logged as `[concolic/analysis]`) so the function still decompiles cleanly for human inspection, even though that call site may not execute safely at runtime. Pass `--only-sound` to skip such functions and emit only ABI-verified, runnable patches.

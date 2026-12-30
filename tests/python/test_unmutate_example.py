@@ -214,3 +214,86 @@ def test_unmutate_example_rc5_loop_end_to_end(tmp_path: Path) -> None:
             assert (res_emu.final_regs["rax"] & 0xFFFFFFFF) == exp_a, (
                 f"{label} return value mismatch: got {res_emu.final_regs['rax']:#x}, expected {exp_a:#x}"
             )
+
+
+def test_project_summarize_function_and_fold_const_overlay_loops(tmp_path: Path) -> None:
+    """Verify `Project.summarize_function` (`thiscall`/`fastcall`/`__chkstk`/`to_call_effect`)
+    and `passes.FoldConstOverlayLoops` from Python.
+    """
+    # Code layout at 0x401000:
+    # +0x00: thiscall (`mov eax, [ecx+4]; ret 4`)
+    # +0x10: jmp +0x0B -> 0x401020 (fastcall thunk)
+    # +0x20: fastcall (`lea eax, [ecx+edx]; ret 8`)
+    # +0x30: MSVC x86-32 __chkstk probe
+    buf = bytearray(b"\xcc" * 0x80)
+    buf[0x00:0x06] = bytes([0x8B, 0x41, 0x04, 0xC2, 0x04, 0x00])
+    buf[0x10:0x15] = bytes([0xE9, 0x0B, 0x00, 0x00, 0x00])
+    buf[0x20:0x26] = bytes([0x8D, 0x04, 0x11, 0xC2, 0x08, 0x00])
+    buf[0x30:0x5B] = bytes([
+        0x51, 0x8D, 0x4C, 0x24, 0x04, 0x2B, 0xC8, 0x1B, 0xC0, 0xF7, 0xD0, 0x23, 0xC8,
+        0x8B, 0xC4, 0x25, 0x00, 0xF0, 0xFF, 0xFF, 0x3B, 0xC8, 0x72, 0x0A, 0x8B, 0xC1,
+        0x59, 0x94, 0x8B, 0x00, 0x89, 0x04, 0x24, 0xC3, 0x2D, 0x00, 0x10, 0x00, 0x00,
+        0x85, 0x00, 0xEB, 0xE9,
+    ])
+    proj = karyo.from_raw_code("x86", 0x00400000, 0x00401000, bytes(buf), tmp_path / "sum.karyo")
+
+    s_this = proj.summarize_function(0x00401000)
+    assert s_this.analyzed and s_this.complete
+    assert s_this.inferred_calling_conv == "thiscall"
+    assert s_this.stdcall_pop_bytes == 4
+    assert s_this.abi_input_regs == ["ECX"]
+    eff = s_this.to_call_effect(volatile_clobber_policy="zero")
+    assert eff is not None
+    assert eff.calling_conv == "thiscall"
+    assert eff.stdcall_pop_bytes == 4
+    assert eff.arity == 2
+
+    s_thunk = proj.summarize_function(0x00401010)
+    assert s_thunk.thunk_target == 0x00401020
+    assert s_thunk.inferred_calling_conv == "fastcall"
+    assert s_thunk.stdcall_pop_bytes == 8
+
+    s_chk = proj.summarize_function(0x00401030)
+    assert s_chk.is_chkstk_probe
+    assert s_chk.to_call_effect() is None
+
+    # Non-ABI input reg (`mov eax, [eax]; ret`) must fail closed in `to_call_effect()`.
+    proj_nonabi = karyo.from_raw_code("x86", 0x00400000, 0x00401000, bytes([0x8B, 0x00, 0xC3]), tmp_path / "na.karyo")
+    s_na = proj_nonabi.summarize_function(0x00401000)
+    assert s_na.non_abi_input_regs == ["EAX"]
+    assert s_na.to_call_effect(allow_observed_pop=True) is None
+
+    # Non-leaf Win64 callee with unknown stack args must NOT truncate arity to 4 (uses -1).
+    # sub rsp, 0x28; call +5; add rsp, 0x28; ret; <callee: ret>
+    w64_code = bytes([0x48, 0x83, 0xEC, 0x28, 0xE8, 0x05, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xC3, 0xC3])
+    proj64 = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, w64_code, tmp_path / "w64.karyo")
+    s_w64 = proj64.summarize_function(0x140001000)
+    assert s_w64.x64_max_stack_args is None
+    eff64 = s_w64.to_call_effect()
+    assert eff64 is not None and eff64.arity == -1
+
+    # Verify `passes.FoldConstOverlayLoops` pass descriptor works end-to-end.
+    ov = karyo.OverlayMap()
+    ov.add_const(0x140002000, b"hello\x00")
+    ir = karyo.module_from_ir(
+        """
+define i64 @len_hello() {
+entry:
+  br label %l
+l:
+  %i = phi i64 [ 0, %entry ], [ %ni, %l ]
+  %a = add i64 %i, 5368717312
+  %p = inttoptr i64 %a to ptr addrspace(1)
+  %c = load i8, ptr addrspace(1) %p, align 1
+  %z = icmp eq i8 %c, 0
+  %ni = add i64 %i, 1
+  br i1 %z, label %done, label %l
+done:
+  ret i64 %i
+}
+""",
+        arch="x86_64",
+        entry_va=0x140001000,
+    )
+    ir.run_passes([karyo.passes.FoldConstOverlayLoops(max_iters=32), karyo.passes.SimplifyCFG], overlay=ov)
+    assert "ret i64 5" in ir.text

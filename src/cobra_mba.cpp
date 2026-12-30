@@ -1,4 +1,5 @@
 #include <karyo/cobra_mba.hpp>
+#include <karyo/llvm_passes.hpp>
 
 #include "ExprParser.h"
 #include "cobra/core/Classification.h"
@@ -14,32 +15,12 @@
 
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PassManager.h>
-#include <llvm/Passes/PassBuilder.h>
 
 #include <exception>
 
 namespace karyo {
 
 namespace {
-
-void run_module_cleanup_pipeline(llvm::Module& mod, llvm::StringRef pipeline) {
-  llvm::LoopAnalysisManager LAM;
-  llvm::FunctionAnalysisManager FAM;
-  llvm::CGSCCAnalysisManager CGAM;
-  llvm::ModuleAnalysisManager MAM;
-  llvm::PassBuilder PB;
-  PB.registerModuleAnalyses(MAM);
-  PB.registerCGSCCAnalyses(CGAM);
-  PB.registerFunctionAnalyses(FAM);
-  PB.registerLoopAnalyses(LAM);
-  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
-  llvm::ModulePassManager MPM;
-  if (auto err = PB.parsePassPipeline(MPM, pipeline)) {
-    llvm::consumeError(std::move(err));
-    return;
-  }
-  MPM.run(mod, MAM);
-}
 
 const char* semantic_class_str(cobra::SemanticClass cls) {
   switch (cls) {
@@ -246,7 +227,7 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
 uint32_t CoBRAEngine::simplify_module(llvm::Module& mod, bool verify_smt, uint32_t max_vars, uint32_t min_ast_size,
                                       uint32_t total_timeout_ms, uint32_t max_exprs) {
   // Normalize common subexpressions (e.g. duplicate ZExt/SExt leaves) before tree extraction.
-  run_module_cleanup_pipeline(mod, "function(early-cse,instcombine<max-iterations=8;no-verify-fixpoint>)");
+  karyo::run_llvm_pipeline(mod, "function(early-cse,instcombine<max-iterations=8;no-verify-fixpoint>)");
 
   uint32_t total = 0;
   for (auto& F : mod) {
@@ -254,7 +235,7 @@ uint32_t CoBRAEngine::simplify_module(llvm::Module& mod, bool verify_smt, uint32
     total += cobra::RunCobraOnFunction(F, max_vars, min_ast_size, verify_smt, total_timeout_ms, max_exprs);
   }
   if (total > 0) {
-    run_module_cleanup_pipeline(mod, "function(instcombine<max-iterations=8;no-verify-fixpoint>,dce)");
+    karyo::run_llvm_pipeline(mod, "function(instcombine<max-iterations=8;no-verify-fixpoint>,dce)");
   }
   return total;
 }

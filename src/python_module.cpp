@@ -2054,6 +2054,79 @@ NB_MODULE(_karyo_native, m) {
       .def_prop_ro("edges", [](const karyo::StaticCallGraph& g) { return vec_to_tuple(g.edges); })
       .def_ro("bottom_up_order", &karyo::StaticCallGraph::bottom_up_order);
 
+  nb::class_<karyo::FunctionSummary>(m, "FunctionSummary")
+      .def_ro("entry_va", &karyo::FunctionSummary::entry_va)
+      .def_ro("analyzed", &karyo::FunctionSummary::analyzed)
+      .def_ro("complete", &karyo::FunctionSummary::complete)
+      .def_ro("is_noreturn", &karyo::FunctionSummary::is_noreturn)
+      .def_ro("writes_global_memory", &karyo::FunctionSummary::writes_global_memory)
+      .def_ro("is_chkstk_probe", &karyo::FunctionSummary::is_chkstk_probe)
+      .def_ro("stdcall_pop_bytes", &karyo::FunctionSummary::stdcall_pop_bytes)
+      .def_ro("has_consistent_ret_pop", &karyo::FunctionSummary::has_consistent_ret_pop)
+      .def_ro("observed_ret_pop", &karyo::FunctionSummary::observed_ret_pop)
+      .def_ro("end_va", &karyo::FunctionSummary::end_va)
+      .def_ro("thunk_target", &karyo::FunctionSummary::thunk_target)
+      .def_ro("x64_max_stack_args", &karyo::FunctionSummary::x64_max_stack_args)
+      .def_ro("regs_written", &karyo::FunctionSummary::regs_written)
+      .def_ro("regs_preserved", &karyo::FunctionSummary::regs_preserved)
+      .def_ro("abi_input_regs", &karyo::FunctionSummary::abi_input_regs)
+      .def_ro("non_abi_input_regs", &karyo::FunctionSummary::non_abi_input_regs)
+      .def_ro("inferred_calling_conv", &karyo::FunctionSummary::inferred_calling_conv)
+      .def(
+          "to_call_effect",
+          [](const karyo::FunctionSummary& fs, const std::string& symbol_name,
+             const std::string& volatile_clobber_policy, bool allow_observed_pop) -> std::optional<karyo::CallEffect> {
+            if (!fs.analyzed || fs.is_chkstk_probe || !fs.non_abi_input_regs.empty()) return std::nullopt;
+            const auto vpol = parse_volatile_clobber_policy(volatile_clobber_policy);
+            auto make_sym = [&]() -> std::string {
+              if (!symbol_name.empty()) return symbol_name;
+              std::ostringstream ss;
+              ss << karyo::intrinsics::kSymVaPrefix.data() << std::hex << fs.entry_va;
+              return ss.str();
+            };
+            if (fs.inferred_calling_conv == "win64") {
+              if (!fs.complete && !allow_observed_pop) return std::nullopt;
+              karyo::CallEffect eff;
+              eff.symbol_name = make_sym();
+              eff.arity = fs.x64_max_stack_args.has_value() ? (4 + *fs.x64_max_stack_args) : -1;
+              eff.calling_conv = karyo::CallingConv::Auto;
+              eff.is_noreturn = fs.is_noreturn;
+              eff.clobber_writable_image = fs.writes_global_memory;
+              eff.volatile_clobber_policy = vpol;
+              return eff;
+            }
+            std::optional<uint32_t> pop;
+            if (fs.complete && fs.has_consistent_ret_pop) {
+              pop = fs.stdcall_pop_bytes;
+            } else if (allow_observed_pop && fs.observed_ret_pop.has_value()) {
+              pop = *fs.observed_ret_pop;
+            } else {
+              return std::nullopt;
+            }
+            const std::string& cc_s = fs.inferred_calling_conv;
+            if (cc_s.empty()) return std::nullopt;
+            if (cc_s != "cdecl" && (*pop % 4) != 0) return std::nullopt;
+            karyo::CallEffect eff;
+            eff.symbol_name = make_sym();
+            eff.stdcall_pop_bytes = *pop;
+            eff.calling_conv = parse_calling_conv(cc_s);
+            if (cc_s == "fastcall") {
+              eff.arity = 2 + static_cast<int>(*pop / 4);
+            } else if (cc_s == "thiscall") {
+              eff.arity = 1 + static_cast<int>(*pop / 4);
+            } else if (cc_s == "stdcall") {
+              eff.arity = static_cast<int>(*pop / 4);
+            } else {
+              eff.arity = -1;
+            }
+            eff.is_noreturn = fs.is_noreturn;
+            eff.clobber_writable_image = fs.writes_global_memory;
+            eff.volatile_clobber_policy = vpol;
+            return eff;
+          },
+          nb::arg("symbol_name") = "", nb::arg("volatile_clobber_policy") = "opaque",
+          nb::arg("allow_observed_pop") = false);
+
   nb::class_<NativeSession>(m, "NativeSession");
 
   nb::class_<NativeConcolicReport>(m, "NativeConcolicReport")
@@ -3253,6 +3326,13 @@ NB_MODULE(_karyo_native, m) {
           },
           nb::arg("root_va"), nb::arg("max_depth") = 6, nb::arg("max_nodes") = 256,
           nb::arg("overlay").none() = nullptr)
+      .def(
+          "summarize_function",
+          [](const karyo::Project& p, karyo::VA va, size_t max_blocks, const karyo::OverlayMap* ov) {
+            nb::gil_scoped_release rel;
+            return p.summarize_function(va, max_blocks, ov);
+          },
+          nb::arg("va"), nb::arg("max_blocks") = 64, nb::arg("overlay").none() = nullptr)
       .def(
           "verify_by_emulation",
           [](karyo::Project& p, karyo::VA va, nb::object cases_obj, const karyo::LiftedModule* cand_mod,

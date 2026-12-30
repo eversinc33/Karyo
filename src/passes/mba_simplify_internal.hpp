@@ -1,7 +1,9 @@
 #pragma once
 
 #include <llvm/ADT/APInt.h>
+#include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
@@ -10,11 +12,23 @@
 #include <llvm/IR/Value.h>
 
 #include <cstdint>
+#include <utility>
 
 namespace karyo::passes::mba_detail {
 
 // Returns the multiplicative inverse of odd `a` modulo `2^a.getBitWidth()`.
 llvm::APInt mod_inverse_odd(const llvm::APInt& a);
+
+// Matches `v == (base << shift_k)` via `shl`, `mul` by power-of-2 > 1, or `add x, x` (`shift_k == 1`).
+// When `root_bb` / `peel_set` are non-null, restricts matches to `root_bb` outside `peel_set`.
+bool match_shift_factor(llvm::Value* v, unsigned bw, const llvm::BasicBlock* root_bb, llvm::Value*& base,
+                        unsigned& shift_k, const llvm::SmallPtrSetImpl<const llvm::Instruction*>* peel_set = nullptr);
+
+// Emits (`B != nullptr`) or dry-run counts (`B == nullptr`) `const_term + sum(c_i * v_i)`
+// with zero poison flags and <= 1 use per leaf.
+llvm::Value* emit_or_count_affine(llvm::ArrayRef<std::pair<llvm::Value*, llvm::APInt>> terms,
+                                  const llvm::APInt& const_term, llvm::Type* ity, llvm::IRBuilder<>* B,
+                                  unsigned& out_ops);
 
 // Matches `cand == ~base` via direct bitwise NOT, `x - 1 == ~(-x)`, or `(~K) - x == ~(x + K)`.
 bool is_not_of(llvm::Value* cand, llvm::Value* base, llvm::Value** shared_var = nullptr,

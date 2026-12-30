@@ -353,6 +353,7 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   ctx_.lm.run_passes(r2, &ctx_.overlay);
   passes::prune_dead_clobber_ranges(*mod_);
   passes::fold_overlay_constants(*mod_, ctx_.arch, ctx_.overlay);
+  passes::fold_const_overlay_loops(*mod_, ctx_.arch, ctx_.overlay);
 
   // Check for surviving synthetic stack accesses, attach `!karyo.local_frame`, and localize.
   remap_ext_stack_helpers_and_frame();
@@ -394,6 +395,7 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   byte_changed |= (passes::eliminate_dead_alloca_stores(*mod_) > 0);
   if (byte_changed) {
     passes::fold_overlay_constants(*mod_, ctx_.arch, ctx_.overlay);
+    passes::fold_const_overlay_loops(*mod_, ctx_.arch, ctx_.overlay);
     ctx_.lm.run_passes(round3_pipe, &ctx_.overlay);
   }
   bool post_clean = resolve_folded_constant_indirect_calls();

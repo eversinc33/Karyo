@@ -81,7 +81,7 @@ uint32_t canonicalize_correlated_select_phis(llvm::Function& F, const llvm::Domi
       llvm::Value* back_v = phi.getIncomingValueForBlock(Back);
       if (!pre_ci || !back_v || llvm::isa<llvm::Constant>(back_v)) continue;
       bool flipped = false;
-      llvm::Value* base_c = strip_bool_nots(back_v, flipped);
+      llvm::Value* base_c = ir::strip_bool_nots(back_v, flipped);
       if (!base_c || llvm::isa<llvm::Constant>(base_c) || !base_c->getType()->isIntegerTy(1)) continue;
       const unsigned eff_pre_bool = (pre_ci->isOne() ^ flipped) ? 1u : 0u;
       existing_bphis.try_emplace(GroupKey{base_c, eff_pre_bool}, std::make_pair(&phi, flipped));
@@ -168,7 +168,7 @@ uint32_t canonicalize_correlated_select_phis(llvm::Function& F, const llvm::Domi
       if (!extract_back_select(back_v, raw_cond, vt, vf)) continue;
 
       bool flipped = false;
-      llvm::Value* base_c = strip_bool_nots(raw_cond, flipped);
+      llvm::Value* base_c = ir::strip_bool_nots(raw_cond, flipped);
       if (!base_c || llvm::isa<llvm::Constant>(base_c) || !base_c->getType()->isIntegerTy(1)) continue;
       if (auto* ci = llvm::dyn_cast<llvm::Instruction>(base_c); ci && !DT.dominates(ci, Back->getTerminator())) {
         continue;

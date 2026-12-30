@@ -45,9 +45,6 @@ bool is_ret_like_tail(const llvm::CallInst* call);
 /// Reads the block name stored in `!karyo.site` metadata on `call`, or empty.
 std::string get_site_md_bname(const llvm::CallInst* call);
 
-/// Strips boolean negations (`xor i1 x, 1` / `icmp eq/ne x, 0/1`), setting `out_inv`.
-const llvm::Value* strip_not_i1(const llvm::Value* v, bool& out_inv);
-
 /// Returns true iff the SSA cone of `root` may produce undef or poison before a `FreezeInst`.
 bool cond_cone_has_undef_or_poison(const llvm::Value* root);
 

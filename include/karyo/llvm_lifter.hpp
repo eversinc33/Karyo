@@ -142,9 +142,10 @@ class LiftedModule {
   static std::unique_ptr<LiftedModule> from_ir_like(const LiftedModule& orig, const std::string& ir_text);
 
   /// Runs an LLVM New PassManager pipeline string (e.g. "mem2reg,instcombine,gvn,dce" or "default<O2>").
-  /// Also recognizes the 27 Karyo helper passes registered in `include/karyo/llvm_passes.hpp`
+  /// Also recognizes the 29 Karyo helper passes registered in `include/karyo/llvm_passes.hpp`
   /// (with optional `<key=val;...>` parameters on supported passes):
-  ///   "overlay_fold<trust_const=0|1>", "fold_luts<max_combos=N;trust_const=0|1>", "stack_promote",
+  ///   "overlay_fold<trust_const=0|1>", "fold_const_overlay_loops<max_iters=N;trust_const=0|1>",
+  ///   "fold_luts<max_combos=N;trust_const=0|1>", "stack_promote",
   ///   "partial_reg_cleanup", "path_specialize<max_hops=N;max_iters=N>", "mba_simplify", "branch_cond_prop",
   ///   "finite_set_prop", "flag_compare_fold",
   ///   "cobra_mba<verify_smt=0|1;max_vars=N;min_ast_size=N;total_timeout_ms=N;max_exprs=N>",
@@ -153,7 +154,8 @@ class LiftedModule {
   ///   "localize_stack_frame", "compact_stack_frame", "scalarize_allocas<max_bytes=N;assume_isolated_slots=0|1>",
   ///   "prune_dead_clobber_ranges", "prune_covered_switches", "canonicalize_constant_calls", "strip_dead_timing",
   ///   "strip_site_bundles", "stub_open_sites_for_preview<zero_clobber_regs=0|1>",
-  ///   "prove_loop_invariants<max_loop_blocks=N;max_iters=N>".
+  ///   "prove_loop_invariants<max_loop_blocks=N;max_iters=N>",
+  ///   "promote_symbolic_stack_window<max_window_bytes=N;min_accesses=N;assume_disjoint_bases=0|1>".
   IRMetrics run_passes(const std::string& pipeline, const OverlayMap* overlay = nullptr);
 
   /// Attaches LLVM's native `range(iN lo, hi)` parameter attribute to integer argument `arg_index`

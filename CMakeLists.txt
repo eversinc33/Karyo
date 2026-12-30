@@ -154,6 +154,7 @@ add_library(karyo_passes STATIC
   src/lifter/llvm_lifter.cpp
   src/llvm_passes.cpp
   src/passes/overlay_fold.cpp
+  src/passes/fold_const_overlay_loops.cpp
   src/passes/stack_arena_promote.cpp
   src/passes/promote_symbolic_stack_window.cpp
   src/passes/forward_alloca_loads.cpp

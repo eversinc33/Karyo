@@ -70,21 +70,21 @@ karyo_base
  ├── karyo_workspace   (workspace.cpp + SQLite3/zstd)
  └── karyo_ir_analysis (read-only IR analysis)
       └── karyo_smt    (read-only Bitwuzla SMT)
-           └── karyo_passes (lifter, COFF, 27 passes, CoBRA, ir_verbs)
+           └── karyo_passes (lifter, COFF, 29 passes, CoBRA, ir_verbs)
                 ├── karyo_concolic (+ karyo_emulator)
                 └── karyo_trace_lifter (+ karyo_emulator)
                      └── karyo_project (+ patcher, workspace, emulator)
 ```
 
 ### Module & File Layout
-- **`karyo_base`:** `overlay`, `pe_image`, `coff_symbols`, `win32_abi_db` (+ `win32_abi_db_table.inc`), `disasm`, `func_summary`, `sleigh_engine`, `pcode_normalize`, `x86_semantics`, `pcode_lowering`, `intrinsics`.
+- **`karyo_base`:** `overlay`, `pe_image`, `abi_spec`, `coff_symbols`, `win32_abi_db` (+ `win32_abi_db_table.inc`), `disasm`, `func_summary`, `sleigh_engine`, `pcode_normalize`, `x86_semantics`, `pcode_lowering`, `intrinsics`.
 - **`karyo_ir_analysis`:** `ir_semantics.{hpp,cpp}`, `alloca_analysis.{hpp,cpp}` (`classify_alloca_ptr_escapes`, canonical `!karyo.local_frame` codec), `finite_domain.hpp` + `finite_domain{,_structural}.cpp`, `iat_binding.{hpp,cpp}`, `lut_synth.{hpp,cpp}`, `ir_diagnostics.hpp` + `ir_diag_{sites,memory,loads}.cpp`.
 - **`karyo_smt`:** `smt_ir_eval.{hpp,cpp}`, `src/smt/`: `smt_internal.hpp`, `cone_slice.cpp`, `concrete_eval.cpp`, `translator.cpp`, `verify_equiv.cpp`, `opaque_predicates.cpp`, `branch_comparisons.cpp`, `indirect_branches.cpp`.
 - **`karyo_passes`:**
   - Lifter & top-level: `src/lifter/{lifted_module,llvm_lifter,coff_codegen}.cpp`, `llvm_passes.cpp`, `ir_verbs.cpp`, `cobra_mba.cpp`.
-  - `src/passes/`: `overlay_fold.cpp`, `stack_arena_promote.cpp`, `forward_alloca_loads.cpp`, `dead_alloca_stores.cpp`, `dead_alloca.cpp`, `fold_luts.cpp`, `fold_luts_analysis.cpp`, `fold_luts_fusion.cpp`, `localize_stack_frame.cpp`, `attach_provenance_allocas.cpp`, `compact_stack_frame.cpp`, `scalarize_allocas.cpp`.
+  - `src/passes/`: `overlay_fold.cpp`, `fold_const_overlay_loops.cpp`, `stack_arena_promote.cpp`, `promote_symbolic_stack_window.cpp`, `forward_alloca_loads.cpp`, `dead_alloca_stores.cpp`, `dead_alloca.cpp`, `fold_luts.cpp`, `fold_luts_analysis.cpp`, `fold_luts_fusion.cpp`, `localize_stack_frame.cpp`, `attach_provenance_allocas.cpp`, `compact_stack_frame.cpp`, `scalarize_allocas.cpp`.
   - `src/passes/` (cont.): `branch_cond_prop.cpp`, `branch_cond_prop_{cones,cfg}.cpp`, `mba_simplify.cpp`, `mba_linear_solver.cpp`, `mba_split_limbs_and_ivs.cpp`, `reg_phi_passes.cpp`, `path_specialize.cpp`, `finite_set_prop.cpp`, `cone_eval.cpp`, `flag_compare_fold.cpp`, `ir_cleanup_passes.cpp`, `cfg_rewrite.cpp`, `indirect_branch_pass.cpp`, `opaque_predicate_pass.cpp`, `branch_comparison_pass.cpp`, `region_slice.cpp`, `loop_invariants.cpp`.
-- **`karyo_concolic` (`src/concolic/`):** `value_graph`, `eval_state`, `value_facts`, `value_facts_const`, `eval_walk_env`, `block_eval`, `block_eval_bounds`, `block_eval_mem`, `eval_walk`, `eval_walk_{join,calls}`, `eval_lift`, `state`, `post_opt`, `site_mem_bundle`, `site_probe`, `site_probe_utils`, `walk_profile`, `explorer`.
+- **`karyo_concolic` (`src/concolic/`):** `value_graph`, `eval_state`, `value_facts`, `value_facts_const`, `eval_walk_env`, `block_eval`, `block_eval_bounds`, `block_eval_mem`, `eval_walk`, `eval_walk_{join,calls}`, `abi_marshal`, `eval_lift`, `state`, `post_opt`, `site_mem_bundle`, `site_probe`, `site_probe_utils`, `walk_profile`, `explorer`.
 - **`karyo_trace_lifter` (`src/trace/`):** `pcode_cache`, `stepper`, `observers`, `taint_lift`, `concrete_oracle` — cached flat-POD SLEIGH P-Code concrete observer, lazy-taint straight-line LLVM trace slicer (`!karyo.trace_slice`), and COW 4KB-page perturbation oracle (`ConcreteForkOracle`).
 
 ---
@@ -115,15 +115,16 @@ Single semantic source of truth: **SLEIGH P-Code → Pre-LLVM Normalization → 
    - **Dual ABIs & `FuncAbiSpec` (`abi_spec.{hpp,cpp}`):** Declarative `FuncAbiSpec` (`CallingConv`: `Auto`/`Cdecl`/`StdCall`/`ThisCall`/`FastCall`/`VectorCall`; `AbiValKind`: `Gpr`/`Gpr64`/`F32`/`F64`/`Vec128`/`Void`) for both static (`LiftOptions::abi`) and concolic (`ConcolicOptions::abi`) lifters: Win64 `ccc` (`RCX/RDX/R8/R9`, `XMM0..3` `f32`/`f64`, stack `[RSP+0x28+]`, `RAX`/`XMM0` incl. `<2 x i64>` return), Win64 `vectorcall` (positional slots `0..5` in `XMM0..5` incl. `<2 x i64>`), x86-32 `vectorcall` (`inreg` `ECX`/`EDX` + independent `XMM0..5`, stack `f32`/`f64` callee-cleaned), and x86-32 `cdecl`/`stdcall`/`thiscall`/`fastcall` (`Vec128` in `XMM0..2`, 16B-aligned stack `Vec128`); fails closed on Win64 `ccc` `Vec128` params, `vectorcall` stack `Vec128`, non-`vectorcall` x86-32 `f32`/`f64`, and `raw_state_abi` + custom `FuncAbiSpec`. COFF `@@N` vectorcall demangling (`vectorcall_arg_bytes`, separate from `stack_bytes`) works across `PEPatcher`. Or `karyo.raw_state_abi` GPR struct (with opt-in `raw_state_stack_param` / `stack_param=True` lifting `(ptr noalias %state, ptr %karyo_stack)` so caller-stack loads/stores avoid uninitialized-alloca folding).
 
 ### 4.4 LLVM Deobfuscation Passes & Helpers
-`include/karyo/llvm_passes.hpp` registers **27 NewPM module passes** (`<key=val;...>` params) plus LLVM 19 pass plugins (`load_pass_plugin` / `loaded_pass_plugins` → `PassPluginInfo`, registered before `register*Analyses`).
+`include/karyo/llvm_passes.hpp` registers **29 NewPM module passes** (`<key=val;...>` params) plus LLVM 19 pass plugins (`load_pass_plugin` / `loaded_pass_plugins` → `PassPluginInfo`, registered before `register*Analyses`).
 - `LiftedModule::run_passes` disables SLP/loop vectorization and interleaving unless explicitly named, and normalizes bare `instcombine` to `instcombine<max-iterations=8;no-verify-fixpoint>`.
 - Removed legacy names: `cobra-simplify` (use `cobra_mba`), `promote_vm_context` (use `promote_memory_arena`).
 
-#### Registered NewPM Module Passes (27)
+#### Registered NewPM Module Passes (29)
 
 | Pass (`name<params>`) | Contract & Soundness Boundary |
 | :--- | :--- |
-| `overlay_fold<trust_const=0\|1>` | Folds `addrspace(1)` constant, 2-const `select`, and 1-const/1-alloca `select` loads plus single-block constant-overlay NUL-scan (`strlen`) self-loops (single-const or uniform-length 2-const `select` bases) via `OverlayMap`. Fails closed on aliasing `TargetWriteSummary` writes/unmarked calls (exempts `karyo.preserves_const_overlay`); `trust_const=1` bypasses dynamic barriers only. |
+| `overlay_fold<trust_const=0\|1>` | Folds `addrspace(1)` constant, 2-const `select`, and 1-const/1-alloca `select` loads (or guarded 1-arm diamond loads) via `OverlayMap`. Fails closed on aliasing `TargetWriteSummary` writes/unmarked calls (exempts `karyo.preserves_const_overlay`); `trust_const=1` bypasses dynamic barriers only. |
+| `fold_const_overlay_loops<max_iters=N;trust_const=0\|1>` | Evaluates and folds bounded pure single-block loops whose only memory reads are non-volatile `addrspace(1)` integer loads from `Constant`-marked `OverlayMap` regions (`strlen`, `wcslen`, `memcmp`, rolling checksums, and equal- or unequal-outcome 2-const `select` bases) up to `max_iters` (default `256`) via `ir_semantics`; fails closed on aliasing `TargetWriteSummary` writes, poison/UB, or out-of-range reads. |
 | `fold_luts<max_combos=N;trust_const=0\|1>` | Synthesizes 0–4 input `Constant`-overlay LUTs (`fold_luts_analysis.cpp`, `lut_synth.cpp`; default `max_combos=65536`, `DominatorTree` + poison + write-guarded) and fuses bit-parallel/digit-lane/slice/equality ops (`fold_luts_fusion.cpp`). Run before `gvn`/`instcombine`/`default<O3>`. |
 | `stack_promote` | Promotes constant-offset `rsp`/`esp`-relative slots (incl. aligned prologues and declared stack-passed `FuncAbiSpec` param slots) to `addrspace(0)` allocas. Lowers `karyo.raw_state_abi` caller slots via `state[sp_state_slot(arch)]` into `addrspace(1)`. |
 | `partial_reg_cleanup` | Simplifies x86 bitmask idioms from partial register writes and canonicalizes guarded variable-count rotate/funnel-shift OR idioms (`rol`/`ror`/`shld`/`shrd`) into poison-free `llvm.fshl`/`llvm.fshr`. |
@@ -214,7 +215,7 @@ Single semantic source of truth: **SLEIGH P-Code → Pre-LLVM Normalization → 
   - `diagnose_indirect_sites` (`ir_diag_sites.cpp`): `blocked_by_unknown_write`, `blocked_by_mutable_memory`, `dispatch_key_widened`, `finite_domain_overflow`, `blocked_by_call_return`, `symbolic_arg_dependent`.
   - `inspect_global_memory` (`ir_diag_memory.cpp`): VA-span clusters (`readonly_table`, `atomic_lock`, `arena_candidate`, `shared_global`).
   - `diagnose_residual_loads` (`ir_diag_loads.cpp`): `phi_ptr`, `aliased_by_unknown_write`, `non_const_overlay`, `cone_too_wide`, `arg_or_global_deref`, `synth_or_table_unfolded`.
-- **Project:** `pdata_callees_in_range`, `external_ranges_from_pdata`, and `call_graph` (bounded static graph with leaf-first `bottom_up_order`).
+- **Project:** `pdata_callees_in_range`, `external_ranges_from_pdata`, `call_graph` (bounded static graph with leaf-first `bottom_up_order`), and `summarize_function` (`FunctionSummary`: Mod/Ref, `stdcall_pop_bytes`, `observed_ret_pop`, `abi_input_regs`, `non_abi_input_regs`, `inferred_calling_conv`, `thunk_target`, `is_chkstk_probe`, and `to_call_effect`).
 
 ### 4.5 LLVM IR → Bitwuzla SMT Engine
 - **Read-only (`src/smt/`):** `SmtEngine` accepts only `const llvm::Module&`; finds entries via `karyo.entry_func` and reuses `ir_semantics`, `finite_domain`, `iat_binding`.
@@ -245,7 +246,7 @@ target.karyo/
 ## 6. Agent-First Interface (OOP Python API + `SKILL.md`)
 
 No MCP, no CLI—agents use `import karyo` (`python/karyo/`):
-- **`project.py` (`Project`):** `create(..., discover_functions=...)`, `imports` (`stub_va`), `iat_callee_effects`, `pdata_callees_in_range`, `external_ranges_from_pdata`, `call_graph`, `func_containing`, `emulate(..., input_case=..., protect_ranges=..., cpuid=..., fast_forward=..., break_on_pc_hits=...)`, `capture_trace_snapshot`, `trace_observe`, `lift_trace`, `concrete_oracle`.
+- **`project.py` (`Project`):** `create(..., discover_functions=...)`, `imports` (`stub_va`), `iat_callee_effects`, `pdata_callees_in_range`, `external_ranges_from_pdata`, `call_graph`, `summarize_function`, `func_containing`, `emulate(..., input_case=..., protect_ranges=..., cpuid=..., fast_forward=..., break_on_pc_hits=...)`, `capture_trace_snapshot`, `trace_observe`, `lift_trace`, `concrete_oracle`.
 - **`trace.py`:** `TraceSnapshot` (`find_value`), `InjectSpec` (`.reg`/`.mem`, `at_step`/`at_pc`/`xor_delta`), `CaptureSpec` (`.reg`/`.mem`/`.reg_at_pc`/`.mem_at_pc`), `TraceStopSpec`, `TraceObservationReport`, `TraceLiftResult` (`eval_concrete`, `verify_against_oracle`), `ConcreteForkOracle` (`advance_to`, `snapshot`, `eval`, `eval_batch`), `BreakpointHitSpec`.
 - **`function.py` (`Function`):** Lifting, isolated `replace_ir`, `compile_coff(out_path=None, *, allow_preview=False, embed_const_overlay=None)`, `emulate`, `verify_by_emulation` (`VectorDiffResult`).
 - **`ir.py` (`LiftedIR`):**

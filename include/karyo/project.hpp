@@ -3,6 +3,7 @@
 #include <karyo/concolic_explorer.hpp>
 #include <karyo/disasm.hpp>
 #include <karyo/emulator.hpp>
+#include <karyo/func_summary.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/overlay.hpp>
 #include <karyo/pe_image.hpp>
@@ -177,6 +178,10 @@ class Project {
   /// returning deterministic leaf-first `bottom_up_order` for modular multi-function devirtualization.
   StaticCallGraph call_graph(VA root_va, uint32_t max_depth = 6, size_t max_nodes = 256,
                              const OverlayMap* overlay = nullptr) const;
+
+  /// Computes a static Mod/Ref, calling-convention, thunk, `__chkstk` probe, and stack-cleanup
+  /// summary for `va` using bounded CFG disassembly (`max_blocks`).
+  FunctionSummary summarize_function(VA va, size_t max_blocks = 64, const OverlayMap* overlay = nullptr) const;
 
   /// Explores a batch of functions sharing the decoded SLEIGH P-Code block cache across all items.
   std::vector<ConcolicReport> explore_concolic_batch(const std::vector<ConcolicOptions>& batch_opts,

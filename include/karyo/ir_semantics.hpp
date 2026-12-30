@@ -534,4 +534,53 @@ inline llvm::StringRef normalize_extern_sym_name(llvm::StringRef sym) {
 /// Reads authoritative `[image_base, image_end)` bounds from `!karyo.image_bounds` named metadata if valid.
 std::optional<std::pair<VA, VA>> read_image_bounds(const llvm::Module& mod);
 
+/// Peels `xor i1 x, true` and `icmp eq/ne i1 x, 0/1` inversions from a boolean `i1` value,
+/// setting `out_flipped` to the parity of stripped negations.
+inline const llvm::Value* strip_bool_nots(const llvm::Value* v, bool& out_flipped, unsigned max_depth = 16) {
+  out_flipped = false;
+  for (unsigned depth = 0; depth < max_depth && v; ++depth) {
+    if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v); bo && bo->getOpcode() == llvm::Instruction::Xor) {
+      const llvm::Value* op0 = bo->getOperand(0);
+      const llvm::Value* op1 = bo->getOperand(1);
+      if (const auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(op1); c1 && c1->getBitWidth() == 1 && c1->isOne()) {
+        out_flipped = !out_flipped;
+        v = op0;
+        continue;
+      }
+      if (const auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(op0); c0 && c0->getBitWidth() == 1 && c0->isOne()) {
+        out_flipped = !out_flipped;
+        v = op1;
+        continue;
+      }
+    }
+    if (const auto* ic = llvm::dyn_cast<llvm::ICmpInst>(v)) {
+      const auto pred = ic->getPredicate();
+      if (pred == llvm::ICmpInst::ICMP_EQ || pred == llvm::ICmpInst::ICMP_NE) {
+        const llvm::Value* op0 = ic->getOperand(0);
+        const llvm::Value* op1 = ic->getOperand(1);
+        const llvm::Value* inner = nullptr;
+        const llvm::ConstantInt* ci = nullptr;
+        if (const auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(op1); c1 && c1->getBitWidth() == 1) {
+          inner = op0;
+          ci = c1;
+        } else if (const auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(op0); c0 && c0->getBitWidth() == 1) {
+          inner = op1;
+          ci = c0;
+        }
+        if (inner && ci) {
+          if ((pred == llvm::ICmpInst::ICMP_EQ) != ci->isOne()) out_flipped = !out_flipped;
+          v = inner;
+          continue;
+        }
+      }
+    }
+    break;
+  }
+  return v;
+}
+
+inline llvm::Value* strip_bool_nots(llvm::Value* v, bool& out_flipped, unsigned max_depth = 16) {
+  return const_cast<llvm::Value*>(strip_bool_nots(static_cast<const llvm::Value*>(v), out_flipped, max_depth));
+}
+
 }  // namespace karyo::ir

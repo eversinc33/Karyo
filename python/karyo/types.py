@@ -27,6 +27,7 @@ if TYPE_CHECKING:
         EmulationResult as EmulationResult,
         ExperimentDiff as ExperimentDiff,
         FuncAbi as FuncAbi,
+        FunctionSummary as FunctionSummary,
         GlobalMemoryCluster as GlobalMemoryCluster,
         IndirectSiteBlocker as IndirectSiteBlocker,
         IRBasicBlock as IRBasicBlock,
@@ -76,6 +77,7 @@ else:
     EmulationResult = _native.EmulationResult
     ExperimentDiff = _native.ExperimentDiff
     FuncAbi = _native.FuncAbi
+    FunctionSummary = _native.FunctionSummary
     GlobalMemoryCluster = _native.GlobalMemoryCluster
     IndirectSiteBlocker = _native.IndirectSiteBlocker
     IRBasicBlock = _native.IRBasicBlock

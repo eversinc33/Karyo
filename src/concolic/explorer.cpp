@@ -26,7 +26,6 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/IR/PassManager.h>
-#include <llvm/Passes/PassBuilder.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 
 #include <algorithm>
@@ -50,26 +49,6 @@ namespace karyo::concolic {
 
 namespace {
 
-bool run_llvm_pipeline(llvm::Module& m, const char* pipeline) {
-  llvm::PassBuilder pb;
-  llvm::LoopAnalysisManager lam;
-  llvm::FunctionAnalysisManager fam;
-  llvm::CGSCCAnalysisManager cgam;
-  llvm::ModuleAnalysisManager mam;
-  pb.registerModuleAnalyses(mam);
-  pb.registerCGSCCAnalyses(cgam);
-  pb.registerFunctionAnalyses(fam);
-  pb.registerLoopAnalyses(lam);
-  pb.crossRegisterProxies(lam, fam, cgam, mam);
-  llvm::ModulePassManager mpm;
-  if (auto err = pb.parsePassPipeline(mpm, pipeline)) {
-    llvm::consumeError(std::move(err));
-    return false;
-  }
-  mpm.run(m, mam);
-  return true;
-}
-
 void run_fast_clone_opt(llvm::Module& m, Arch arch, const OverlayMap& overlay, bool allow_alloca_fwd) {
   if (allow_alloca_fwd) {
     passes::forward_alloca_loads(m);
@@ -80,24 +59,14 @@ void run_fast_clone_opt(llvm::Module& m, Arch arch, const OverlayMap& overlay, b
   constexpr const char* kFastClonePasses =
       "function(simplifycfg,sroa,early-cse,instcombine<max-iterations=8;no-verify-fixpoint>,adce,sroa,sccp,gvn,"
       "correlated-propagation,simplifycfg)";
-  if (!run_llvm_pipeline(m, kFastClonePasses)) {
-    llvm::PassBuilder pb;
-    llvm::LoopAnalysisManager lam;
-    llvm::FunctionAnalysisManager fam;
-    llvm::CGSCCAnalysisManager cgam;
-    llvm::ModuleAnalysisManager mam;
-    pb.registerModuleAnalyses(mam);
-    pb.registerCGSCCAnalyses(cgam);
-    pb.registerFunctionAnalyses(fam);
-    pb.registerLoopAnalyses(lam);
-    pb.crossRegisterProxies(lam, fam, cgam, mam);
-    pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O1).run(m, mam);
+  if (!karyo::run_llvm_pipeline(m, kFastClonePasses)) {
+    karyo::run_llvm_pipeline(m, "default<O1>");
   }
 
   if (passes::fold_overlay_constants(m, arch, overlay) > 0) {
     constexpr const char* kPostFoldPasses =
         "function(sccp,instcombine<max-iterations=8;no-verify-fixpoint>,simplifycfg)";
-    run_llvm_pipeline(m, kPostFoldPasses);
+    karyo::run_llvm_pipeline(m, kPostFoldPasses);
   }
 }
 

@@ -270,19 +270,4 @@ bool is_provably_not_undef_or_poison(llvm::Value* root, const llvm::Instruction*
   return true;
 }
 
-llvm::Value* strip_bool_nots(llvm::Value* cond, bool& out_flipped) {
-  using namespace llvm::PatternMatch;
-  out_flipped = false;
-  for (unsigned depth = 0; depth < 4 && cond; ++depth) {
-    llvm::Value* inner = nullptr;
-    if (match(cond, m_Not(m_Value(inner)))) {
-      cond = inner;
-      out_flipped = !out_flipped;
-    } else {
-      break;
-    }
-  }
-  return cond;
-}
-
 }  // namespace karyo::passes

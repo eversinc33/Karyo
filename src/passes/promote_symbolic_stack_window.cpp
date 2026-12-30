@@ -75,6 +75,44 @@ bool is_byte_exact_scalar_type(const llvm::Type* ty, const llvm::DataLayout& dl,
   return true;
 }
 
+// Peels constant `add` / `sub` (and optionally `or disjoint`) offsets off `int_v`, returning the
+// stripped base value and accumulating the signed offset into `acc` when `acc != nullptr`.
+llvm::Value* peel_const_offset_ops(llvm::Value* int_v, unsigned ptr_bits, bool allow_disjoint_or,
+                                   int64_t* acc = nullptr) {
+  llvm::Value* cur = int_v;
+  for (unsigned depth = 0; depth < 16; ++depth) {
+    auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur);
+    if (!bo) break;
+    const unsigned opc = bo->getOpcode();
+    const bool is_add_like =
+        opc == llvm::Instruction::Add ||
+        (allow_disjoint_or && opc == llvm::Instruction::Or && llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint());
+    if (is_add_like) {
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
+        if (acc && !checked_add_i64_mod(*acc, ci->getSExtValue(), ptr_bits, *acc)) return nullptr;
+        cur = bo->getOperand(0);
+        continue;
+      }
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0))) {
+        if (acc && !checked_add_i64_mod(*acc, ci->getSExtValue(), ptr_bits, *acc)) return nullptr;
+        cur = bo->getOperand(1);
+        continue;
+      }
+    } else if (opc == llvm::Instruction::Sub) {
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
+        if (acc) {
+          llvm::APInt neg = -ci->getValue();
+          if (neg.isMinSignedValue() || !checked_add_i64_mod(*acc, neg.getSExtValue(), ptr_bits, *acc)) return nullptr;
+        }
+        cur = bo->getOperand(0);
+        continue;
+      }
+    }
+    break;
+  }
+  return cur;
+}
+
 // Resolves `int_v` into `(root_base, signed_const_off)` where `root_base` is an `Argument` or
 // entry-block non-`Add`/`Sub`-const instruction (excluding local-alloca-derived values).
 std::optional<BaseOffset> resolve_entry_base_offset(llvm::Value* int_v, int64_t extra_off, llvm::Function& F,
@@ -82,32 +120,8 @@ std::optional<BaseOffset> resolve_entry_base_offset(llvm::Value* int_v, int64_t 
                                                     bool has_p2i_alloca) {
   if (!int_v || !int_v->getType()->isIntegerTy(ptr_bits)) return std::nullopt;
   int64_t acc = extra_off;
-  llvm::Value* cur = int_v;
-  for (unsigned depth = 0; depth < 16; ++depth) {
-    if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
-      if (bo->getOpcode() == llvm::Instruction::Add) {
-        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
-          if (!checked_add_i64_mod(acc, ci->getSExtValue(), ptr_bits, acc)) return std::nullopt;
-          cur = bo->getOperand(0);
-          continue;
-        }
-        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0))) {
-          if (!checked_add_i64_mod(acc, ci->getSExtValue(), ptr_bits, acc)) return std::nullopt;
-          cur = bo->getOperand(1);
-          continue;
-        }
-      } else if (bo->getOpcode() == llvm::Instruction::Sub) {
-        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
-          llvm::APInt neg = -ci->getValue();
-          if (neg.isMinSignedValue()) return std::nullopt;
-          if (!checked_add_i64_mod(acc, neg.getSExtValue(), ptr_bits, acc)) return std::nullopt;
-          cur = bo->getOperand(0);
-          continue;
-        }
-      }
-    }
-    break;
-  }
+  llvm::Value* cur = peel_const_offset_ops(int_v, ptr_bits, /*allow_disjoint_or=*/false, &acc);
+  if (!cur) return std::nullopt;
 
   if (llvm::isa<llvm::Constant>(cur)) return std::nullopt;
   if (llvm::isa<llvm::Argument>(cur)) return BaseOffset{cur, acc};
@@ -141,29 +155,7 @@ bool is_other_arg_const_ptr(llvm::Value* ptr_op, const llvm::Argument* other_arg
   int64_t extra = 0;
   llvm::Value* iv = ir::unwrap_target_int_offset(ptr_op, dl, extra);
   if (!iv || !iv->getType()->isIntegerTy(ptr_bits)) return false;
-  llvm::Value* cur = iv;
-  for (unsigned depth = 0; depth < 16; ++depth) {
-    if (cur == other_arg) return true;
-    auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur);
-    if (!bo) break;
-    const unsigned opc = bo->getOpcode();
-    if (opc == llvm::Instruction::Add ||
-        (opc == llvm::Instruction::Or && llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint())) {
-      if (llvm::isa<llvm::ConstantInt>(bo->getOperand(1))) {
-        cur = bo->getOperand(0);
-        continue;
-      }
-      if (llvm::isa<llvm::ConstantInt>(bo->getOperand(0))) {
-        cur = bo->getOperand(1);
-        continue;
-      }
-    } else if (opc == llvm::Instruction::Sub && llvm::isa<llvm::ConstantInt>(bo->getOperand(1))) {
-      cur = bo->getOperand(0);
-      continue;
-    }
-    break;
-  }
-  return cur == other_arg;
+  return peel_const_offset_ops(iv, ptr_bits, /*allow_disjoint_or=*/true) == other_arg;
 }
 
 // Under `assume_disjoint_bases`, returns true iff `ptr_op` is an `addrspace(1)` pointer rooted

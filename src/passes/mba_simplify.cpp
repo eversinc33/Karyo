@@ -92,16 +92,17 @@ struct LinearForm {
 LinearForm collect_linear(llvm::Value* root, unsigned bw, bool allow_multi_use_root,
                           bool allow_multi_use_addsub = false, const llvm::Instruction* ctx_inst = nullptr,
                           const llvm::DominatorTree* dt = nullptr, int max_depth = 8,
-                          bool* out_saw_poison_flag = nullptr, bool* out_dropped_non_noundef = nullptr) {
+                          bool* out_saw_poison_flag = nullptr, bool* out_dropped_non_noundef = nullptr,
+                          const llvm::BasicBlock* exclusive_parent_bb = nullptr, bool root_exclusive = true) {
   LinearForm lf;
   lf.const_term = llvm::APInt::getZero(bw);
   if (out_saw_poison_flag) *out_saw_poison_flag = false;
   if (out_dropped_non_noundef) *out_dropped_non_noundef = false;
   std::vector<std::pair<llvm::Value*, llvm::APInt>> raw;
 
-  std::function<void(llvm::Value*, llvm::APInt, int, std::vector<std::pair<llvm::Value*, llvm::APInt>>&, llvm::APInt&,
-                     unsigned&)>
-      walk = [&](llvm::Value* v, llvm::APInt coeff, int depth,
+  std::function<void(llvm::Value*, llvm::APInt, int, bool, std::vector<std::pair<llvm::Value*, llvm::APInt>>&,
+                     llvm::APInt&, unsigned&)>
+      walk = [&](llvm::Value* v, llvm::APInt coeff, int depth, bool exclusive,
                  std::vector<std::pair<llvm::Value*, llvm::APInt>>& dst_raw, llvm::APInt& dst_const,
                  unsigned& dst_nz_consts) {
         if (coeff.isZero()) {
@@ -138,33 +139,36 @@ LinearForm collect_linear(llvm::Value* root, unsigned bw, bool allow_multi_use_r
               }
             }
             if (is_add_sub || is_mul_const) {
-              const bool single_or_root = (depth == 0 && allow_multi_use_root) || bo->hasOneUse();
+              const bool single_or_root = exclusive_parent_bb
+                                              ? (exclusive && bo->hasOneUse() && bo->getParent() == exclusive_parent_bb)
+                                              : ((depth == 0 && allow_multi_use_root) || bo->hasOneUse());
               auto expand_into = [&](std::vector<std::pair<llvm::Value*, llvm::APInt>>& target_raw,
-                                     llvm::APInt& target_const, unsigned& target_nz_consts) {
+                                     llvm::APInt& target_const, unsigned& target_nz_consts, bool child_excl) {
                 if (out_saw_poison_flag && ir::extract_binop_flags(bo) != ir::kEvalNone) {
                   *out_saw_poison_flag = true;
                 }
                 if (is_mul_const) {
-                  walk(mul_dyn, coeff * mul_c, depth + 1, target_raw, target_const, target_nz_consts);
+                  walk(mul_dyn, coeff * mul_c, depth + 1, child_excl, target_raw, target_const, target_nz_consts);
                 } else if (bo->getOpcode() == llvm::Instruction::Add || is_disjoint_or) {
-                  walk(bo->getOperand(0), coeff, depth + 1, target_raw, target_const, target_nz_consts);
-                  walk(bo->getOperand(1), coeff, depth + 1, target_raw, target_const, target_nz_consts);
+                  walk(bo->getOperand(0), coeff, depth + 1, child_excl, target_raw, target_const, target_nz_consts);
+                  walk(bo->getOperand(1), coeff, depth + 1, child_excl, target_raw, target_const, target_nz_consts);
                 } else {
-                  walk(bo->getOperand(0), coeff, depth + 1, target_raw, target_const, target_nz_consts);
-                  walk(bo->getOperand(1), -coeff, depth + 1, target_raw, target_const, target_nz_consts);
+                  walk(bo->getOperand(0), coeff, depth + 1, child_excl, target_raw, target_const, target_nz_consts);
+                  walk(bo->getOperand(1), -coeff, depth + 1, child_excl, target_raw, target_const, target_nz_consts);
                 }
               };
               if (single_or_root) {
-                expand_into(dst_raw, dst_const, dst_nz_consts);
+                expand_into(dst_raw, dst_const, dst_nz_consts, true);
                 return;
               }
-              if ((allow_multi_use_addsub || is_mul_const) && depth < std::min(max_depth, 6) && ctx_inst && dt) {
+              const int probe_cap = exclusive_parent_bb ? max_depth : std::min(max_depth, 6);
+              if ((allow_multi_use_addsub || is_mul_const) && depth < probe_cap && ctx_inst && dt) {
                 std::vector<std::pair<llvm::Value*, llvm::APInt>> probe_raw;
                 llvm::APInt probe_const = llvm::APInt::getZero(bw);
                 unsigned probe_nz_consts = 0;
                 bool prev_pf = out_saw_poison_flag ? *out_saw_poison_flag : false;
                 bool prev_drop = out_dropped_non_noundef ? *out_dropped_non_noundef : false;
-                expand_into(probe_raw, probe_const, probe_nz_consts);
+                expand_into(probe_raw, probe_const, probe_nz_consts, false);
                 bool safe_leaves = true;
                 for (const auto& [pv, pc] : probe_raw) {
                   if (!pc.isZero() && !llvm::isGuaranteedNotToBeUndefOrPoison(pv, /*AC=*/nullptr, ctx_inst, dt)) {
@@ -187,7 +191,7 @@ LinearForm collect_linear(llvm::Value* root, unsigned bw, bool allow_multi_use_r
         }
         dst_raw.emplace_back(v, coeff);
       };
-  walk(root, llvm::APInt(bw, 1), 0, raw, lf.const_term, lf.nonzero_const_count);
+  walk(root, llvm::APInt(bw, 1), 0, root_exclusive, raw, lf.const_term, lf.nonzero_const_count);
 
   for (auto& [val, coeff] : raw) {
     bool found = false;
@@ -207,36 +211,12 @@ LinearForm collect_linear(llvm::Value* root, unsigned bw, bool allow_multi_use_r
 }
 
 llvm::Value* build_linear(const LinearForm& lf, llvm::Type* ity, llvm::IRBuilder<>& B) {
-  llvm::Value* acc = nullptr;
-  auto add_term = [&](llvm::Value* v, const llvm::APInt& coeff) {
-    if (coeff.isZero()) return;
-    if (coeff.isOne()) {
-      acc = acc ? B.CreateAdd(acc, v) : v;
-    } else if (coeff.isAllOnes()) {
-      acc = acc ? B.CreateSub(acc, v) : B.CreateNeg(v);
-    } else if (coeff.isPowerOf2()) {
-      llvm::Value* scaled = B.CreateShl(v, llvm::ConstantInt::get(ity, coeff.logBase2()));
-      acc = acc ? B.CreateAdd(acc, scaled) : scaled;
-    } else {
-      llvm::Value* prod = B.CreateMul(v, llvm::ConstantInt::get(ity, coeff));
-      acc = acc ? B.CreateAdd(acc, prod) : prod;
-    }
-  };
-  // Emit positive-coefficient terms first so `a - b` is preferred over `(-b) + a`.
+  llvm::SmallVector<std::pair<llvm::Value*, llvm::APInt>, 8> nonzero;
   for (const auto& [v, c] : lf.terms) {
-    if (!c.isZero() && !c.isAllOnes()) add_term(v, c);
+    if (!c.isZero()) nonzero.emplace_back(v, c);
   }
-  for (const auto& [v, c] : lf.terms) {
-    if (c.isAllOnes()) add_term(v, c);
-  }
-  if (!lf.const_term.isZero()) {
-    llvm::Value* cv = llvm::ConstantInt::get(ity, lf.const_term);
-    acc = acc ? B.CreateAdd(acc, cv) : cv;
-  }
-  if (!acc) {
-    acc = llvm::ConstantInt::get(ity, 0);
-  }
-  return acc;
+  unsigned ops = 0;
+  return passes::mba_detail::emit_or_count_affine(nonzero, lf.const_term, ity, &B, ops);
 }
 
 void normalize_linear(LinearForm& form) {
@@ -899,92 +879,8 @@ llvm::Value* try_simplify_select_linear_form(llvm::Instruction* I, LinearForm& l
   // Collect a select arm's linear form without exposing potentially-`undef` leaves through
   // any multi-use or non-local subexpression whose SSA result may still be observed elsewhere.
   auto collect_arm_linear = [&](llvm::Value* arm, bool arm_exclusive) -> LinearForm {
-    LinearForm out;
-    out.const_term = llvm::APInt::getZero(bw);
-    std::vector<std::pair<llvm::Value*, llvm::APInt>> raw;
-
-    std::function<void(llvm::Value*, llvm::APInt, int, bool, std::vector<std::pair<llvm::Value*, llvm::APInt>>&,
-                       llvm::APInt&)>
-        walk = [&](llvm::Value* v, llvm::APInt coeff, int depth, bool exclusive,
-                   std::vector<std::pair<llvm::Value*, llvm::APInt>>& dst_raw, llvm::APInt& dst_const) {
-          if (coeff.isZero()) return;
-          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
-            dst_const += coeff * ci->getValue();
-            return;
-          }
-          if (depth < 8 && dst_raw.size() < 24) {
-            if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
-              const bool is_disjoint_or =
-                  bo->getOpcode() == llvm::Instruction::Or && llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint();
-              const bool is_add_sub = bo->getOpcode() == llvm::Instruction::Add || is_disjoint_or ||
-                                      bo->getOpcode() == llvm::Instruction::Sub;
-              llvm::Value* mul_dyn = nullptr;
-              llvm::APInt mul_c;
-              bool is_mul_const = false;
-              if (bo->getOpcode() == llvm::Instruction::Mul) {
-                if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
-                  mul_dyn = bo->getOperand(0);
-                  mul_c = ci->getValue();
-                  is_mul_const = true;
-                } else if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0))) {
-                  mul_dyn = bo->getOperand(1);
-                  mul_c = ci->getValue();
-                  is_mul_const = true;
-                }
-              }
-              if (is_add_sub || is_mul_const) {
-                const bool node_exclusive = exclusive && bo->hasOneUse() && bo->getParent() == I->getParent();
-                auto expand_into = [&](std::vector<std::pair<llvm::Value*, llvm::APInt>>& target_raw,
-                                       llvm::APInt& target_const, bool child_excl) {
-                  if (bo->getOpcode() == llvm::Instruction::Add || is_disjoint_or) {
-                    walk(bo->getOperand(0), coeff, depth + 1, child_excl, target_raw, target_const);
-                    walk(bo->getOperand(1), coeff, depth + 1, child_excl, target_raw, target_const);
-                  } else if (bo->getOpcode() == llvm::Instruction::Sub) {
-                    walk(bo->getOperand(0), coeff, depth + 1, child_excl, target_raw, target_const);
-                    walk(bo->getOperand(1), -coeff, depth + 1, child_excl, target_raw, target_const);
-                  } else {
-                    walk(mul_dyn, coeff * mul_c, depth + 1, child_excl, target_raw, target_const);
-                  }
-                };
-                if (node_exclusive) {
-                  expand_into(dst_raw, dst_const, true);
-                  return;
-                }
-                std::vector<std::pair<llvm::Value*, llvm::APInt>> probe_raw;
-                llvm::APInt probe_const = llvm::APInt::getZero(bw);
-                expand_into(probe_raw, probe_const, false);
-                bool safe_leaves = true;
-                for (const auto& [pv, pc] : probe_raw) {
-                  if (!pc.isZero() && !llvm::isGuaranteedNotToBeUndefOrPoison(pv, /*AC=*/nullptr, I, &DT)) {
-                    safe_leaves = false;
-                    break;
-                  }
-                }
-                if (safe_leaves && dst_raw.size() + probe_raw.size() <= 24) {
-                  dst_const += probe_const;
-                  for (auto& p : probe_raw)
-                    dst_raw.push_back(std::move(p));
-                  return;
-                }
-              }
-            }
-          }
-          dst_raw.emplace_back(v, coeff);
-        };
-
-    walk(arm, llvm::APInt(bw, 1), 0, arm_exclusive, raw, out.const_term);
-    for (auto& [val, coeff] : raw) {
-      bool found = false;
-      for (auto& [ev, ec] : out.terms) {
-        if (ev == val) {
-          ec += coeff;
-          out.had_duplicate_var = true;
-          found = true;
-          break;
-        }
-      }
-      if (!found) out.terms.emplace_back(val, coeff);
-    }
+    LinearForm out = collect_linear(arm, bw, /*allow_multi_use_root=*/false, /*allow_multi_use_addsub=*/true, I, &DT, 8,
+                                    nullptr, nullptr, I->getParent(), arm_exclusive);
     normalize_linear(out);
     return out;
   };
@@ -1566,25 +1462,12 @@ llvm::Value* try_simplify_zext_to_sext(llvm::Instruction* I, const llvm::Dominat
   const unsigned M = bo->getType()->getIntegerBitWidth();
   if (M < 2 || M > 128) return nullptr;
 
-  auto match_dbl = [](llvm::Value* v, llvm::Value*& inner, llvm::Instruction*& dbl_inst) -> bool {
-    auto* d = llvm::dyn_cast<llvm::BinaryOperator>(v);
-    if (!d) return false;
-    const llvm::APInt* c = nullptr;
-    if (d->getOpcode() == llvm::Instruction::Shl && match(d->getOperand(1), m_APInt(c)) && c->isOne()) {
-      inner = d->getOperand(0);
-      dbl_inst = d;
-      return true;
-    }
-    if (d->getOpcode() == llvm::Instruction::Mul && match(d, m_c_Mul(m_Value(inner), m_APInt(c))) && *c == 2) {
-      dbl_inst = d;
-      return true;
-    }
-    if (d->getOpcode() == llvm::Instruction::Add && d->getOperand(0) == d->getOperand(1)) {
-      inner = d->getOperand(0);
-      dbl_inst = d;
-      return true;
-    }
-    return false;
+  auto match_dbl = [&](llvm::Value* v, llvm::Value*& inner, llvm::Instruction*& dbl_inst) -> bool {
+    unsigned shift_k = 0;
+    if (!passes::mba_detail::match_shift_factor(v, M, /*root_bb=*/nullptr, inner, shift_k) || shift_k != 1)
+      return false;
+    dbl_inst = llvm::cast<llvm::Instruction>(v);
+    return true;
   };
 
   auto match_sign_mask = [&](llvm::Value* v, llvm::Value* x, unsigned N,

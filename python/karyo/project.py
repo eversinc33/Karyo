@@ -33,6 +33,7 @@ from .types import (
     DifferentialTestResult,
     EmulationResult,
     ExperimentDiff,
+    FunctionSummary,
     InputCase,
     PatchReport,
     PDataCalleeInfo,
@@ -671,6 +672,18 @@ class Project:
         root_va = self._resolve_va(root)
         ov_handle = overlay._handle if overlay is not None else None
         return self._handle.call_graph(root_va, int(max_depth), int(max_nodes), ov_handle)
+
+    def summarize_function(
+        self,
+        target: Union[int, str, Function],
+        *,
+        max_blocks: int = 64,
+        overlay: Optional[OverlayMap] = None,
+    ) -> FunctionSummary:
+        """Compute a static Mod/Ref, calling-convention, thunk, `__chkstk`, and stack-cleanup summary."""
+        va = self._resolve_va(target)
+        ov_handle = overlay._handle if overlay is not None else None
+        return self._handle.summarize_function(va, int(max_blocks), ov_handle)
 
     def patch_binary(
         self,

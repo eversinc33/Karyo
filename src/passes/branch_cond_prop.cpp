@@ -1331,7 +1331,7 @@ uint32_t fold_select_arms_under_cond_eqs(llvm::Function& F, const llvm::Dominato
           }
         }
         bool sel_cond_flipped = false;
-        llvm::Value* sel_base_cond = passes::strip_bool_nots(sel->getCondition(), sel_cond_flipped);
+        llvm::Value* sel_base_cond = ir::strip_bool_nots(sel->getCondition(), sel_cond_flipped);
         auto single_user_is = [](const llvm::Value* v, const llvm::Instruction* usr) {
           for (const llvm::User* u : v->users()) {
             if (u != usr) return false;
@@ -1366,7 +1366,7 @@ uint32_t fold_select_arms_under_cond_eqs(llvm::Function& F, const llvm::Dominato
               if (auto cv = passes::try_eval_under_env(sub_sel->getCondition(), eq_env, &c_may_p, &c_is_p);
                   cv && !c_is_p) {
                 bool sub_flipped = false;
-                llvm::Value* sub_base = passes::strip_bool_nots(sub_sel->getCondition(), sub_flipped);
+                llvm::Value* sub_base = ir::strip_bool_nots(sub_sel->getCondition(), sub_flipped);
                 const bool poison_ok =
                     !forbid_poison ||
                     (!c_may_p && (sub_base == sel_base_cond ||
@@ -1546,7 +1546,7 @@ uint32_t fold_correlated_selects_and_diamond_phis(llvm::Function& F, const llvm:
                                      bool record_two_arm) {
           if (!raw_cond || llvm::isa<llvm::Constant>(raw_cond) || !raw_cond->getType()->isIntegerTy(1)) return;
           bool flipped = false;
-          llvm::Value* base_c = passes::strip_bool_nots(raw_cond, flipped);
+          llvm::Value* base_c = ir::strip_bool_nots(raw_cond, flipped);
           if (!base_c || llvm::isa<llvm::Constant>(base_c) || !base_c->getType()->isIntegerTy(1)) return;
           if (base_c == raw_cond) diamond_noundef.insert(base_c);
 
@@ -1796,7 +1796,7 @@ uint32_t fold_correlated_selects_and_diamond_phis(llvm::Function& F, const llvm:
           llvm::Value* other = bo->getOperand(1 - side);
           if (llvm::isa<llvm::Constant>(guard) || llvm::isa<llvm::Constant>(other)) continue;
           bool flipped = false;
-          llvm::Value* base_c = passes::strip_bool_nots(guard, flipped);
+          llvm::Value* base_c = ir::strip_bool_nots(guard, flipped);
           auto it = cond_map.find(base_c);
           if (it == cond_map.end() || !is_cond_safe_at(base_c, bo)) continue;
 
@@ -1835,7 +1835,7 @@ uint32_t fold_correlated_selects_and_diamond_phis(llvm::Function& F, const llvm:
       }
 
       bool flipped = false;
-      llvm::Value* base_c = passes::strip_bool_nots(sel->getCondition(), flipped);
+      llvm::Value* base_c = ir::strip_bool_nots(sel->getCondition(), flipped);
       if (!base_c || llvm::isa<llvm::Constant>(base_c) || !base_c->getType()->isIntegerTy(1)) continue;
       if (!is_cond_safe_at(base_c, sel)) continue;
 

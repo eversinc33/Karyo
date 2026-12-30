@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <karyo/func_summary.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/smt_engine.hpp>
@@ -1862,11 +1863,14 @@ entry:
   }
 }
 
-TEST(GeneralPassUpgradesTest, OverlayFoldNulScanLoopsPositiveAndNegative) {
+TEST(GeneralPassUpgradesTest, FoldConstOverlayLoopsPositiveAndNegative) {
   karyo::OverlayMap ov;
   // 0x140002028: "FizzBuzz\0" (len 8)
   // 0x140002040: "Fizz\0" (len 4)
   // 0x14000205c: " \0" (len 1), 0x140002060: "\n\0" (len 1)
+  // 0x140002080: UTF-16LE L"AB\0" (6 bytes, wcslen == 2)
+  // 0x1400020A0: 4-byte table {10, 20, 30, 40} (sum == 100)
+  // 0x1400020B0: "ABCD", 0x1400020C0: "ABXD" (first diff at idx 2)
   const std::string fb = std::string("FizzBuzz\0", 9);
   const std::string fz = std::string("Fizz\0", 5);
   const std::string sp = std::string(" \0", 2);
@@ -1875,9 +1879,13 @@ TEST(GeneralPassUpgradesTest, OverlayFoldNulScanLoopsPositiveAndNegative) {
   ov.add_region(0x140002040ULL, std::vector<uint8_t>(fz.begin(), fz.end()), karyo::MemoryMutability::Constant);
   ov.add_region(0x14000205CULL, std::vector<uint8_t>(sp.begin(), sp.end()), karyo::MemoryMutability::Constant);
   ov.add_region(0x140002060ULL, std::vector<uint8_t>(nl.begin(), nl.end()), karyo::MemoryMutability::Constant);
+  ov.add_region(0x140002080ULL, std::vector<uint8_t>{'A', 0, 'B', 0, 0, 0}, karyo::MemoryMutability::Constant);
+  ov.add_region(0x1400020A0ULL, std::vector<uint8_t>{10, 20, 30, 40}, karyo::MemoryMutability::Constant);
+  ov.add_region(0x1400020B0ULL, std::vector<uint8_t>{'A', 'B', 'C', 'D'}, karyo::MemoryMutability::Constant);
+  ov.add_region(0x1400020C0ULL, std::vector<uint8_t>{'A', 'B', 'X', 'D'}, karyo::MemoryMutability::Constant);
 
-  // 1. Positive: O3-reordered `%nxt = add %phi, 1` BEFORE `%addr = add %phi, BASE_VA`, plus
-  //    2-const `select` + `or disjoint 1` (both NUL at offset 0) and `zext i1` init on "Fizz\0".
+  // 1. Positive: O3-reordered `%nxt = add %phi, 1`, 2-const `select + or disjoint 1`, and
+  //    `zext i1` init on "Fizz\0"; confirm pure `overlay_fold` does NOT touch loops.
   {
     const std::string ir = R"(
 define i64 @strlen_pos(i1 %c, i1 %b) {
@@ -1922,8 +1930,12 @@ done:
 )";
     auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(m, nullptr);
+    bool ov_cfg = false;
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(m->module(), karyo::Arch::X86_64, ov, false, &ov_cfg), 0u);
+    EXPECT_FALSE(ov_cfg);
     bool cfg_changed = false;
-    EXPECT_EQ(karyo::passes::fold_overlay_constants(m->module(), karyo::Arch::X86_64, ov, false, &cfg_changed), 3u);
+    EXPECT_EQ(karyo::passes::fold_const_overlay_loops(m->module(), karyo::Arch::X86_64, ov, 256, false, &cfg_changed),
+              3u);
     EXPECT_TRUE(cfg_changed);
     m->run_passes("function(simplifycfg,instcombine<max-iterations=4;no-verify-fixpoint>)");
     std::string err;
@@ -1932,10 +1944,102 @@ done:
     EXPECT_NE(m->to_ir_string().find("ret i64 14"), std::string::npos) << m->to_ir_string();
   }
 
-  // 2. Adversarial negatives: `zext i1` init (max_init=1) with nul_off=0, unequal 2-const select
-  //    lengths ("Fizz\0" vs "FizzBuzz\0"), and aliasing store must ALL fail closed.
+  // 2. Positive general loops: unequal-length 2-const `select` (correlated safely even without `noundef`),
+  //    UTF-16 `wcslen`, multi-PHI checksum accumulator, and dual-pointer `memcmp` loop.
+  {
+    const std::string ir_gen = R"(
+define i64 @unequal_select_strlen(i1 %c) {
+entry:
+  %sel = select i1 %c, i64 5368717352, i64 5368717376
+  br label %l1
+l1:
+  %p1 = phi i64 [ 0, %entry ], [ %n1, %l1 ]
+  %n1 = add i64 %p1, 1
+  %a1 = add i64 %sel, %p1
+  %ptr1 = inttoptr i64 %a1 to ptr addrspace(1)
+  %ch1 = load i8, ptr addrspace(1) %ptr1, align 1
+  %z1 = icmp eq i8 %ch1, 0
+  br i1 %z1, label %done, label %l1
+done:
+  ret i64 %p1
+}
+
+define i64 @wcslen_const() {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
+  %off = shl i64 %i, 1
+  %addr = add i64 %off, 5368717440
+  %p = inttoptr i64 %addr to ptr addrspace(1)
+  %w = load i16, ptr addrspace(1) %p, align 2
+  %z = icmp eq i16 %w, 0
+  %ni = add i64 %i, 1
+  br i1 %z, label %done, label %loop
+done:
+  ret i64 %i
+}
+
+define i32 @checksum_const() {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi i32 [ 0, %entry ], [ %nacc, %loop ]
+  %addr = add i64 %i, 5368717472
+  %p = inttoptr i64 %addr to ptr addrspace(1)
+  %b = load i8, ptr addrspace(1) %p, align 1
+  %bz = zext i8 %b to i32
+  %nacc = add i32 %acc, %bz
+  %ni = add i64 %i, 1
+  %donec = icmp eq i64 %ni, 4
+  br i1 %donec, label %done, label %loop
+done:
+  ret i32 %nacc
+}
+
+define i64 @memcmp_const() {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
+  %pa = inttoptr i64 5368717488 to ptr addrspace(1)
+  %pb = inttoptr i64 5368717504 to ptr addrspace(1)
+  %ga = getelementptr i8, ptr addrspace(1) %pa, i64 %i
+  %gb = getelementptr i8, ptr addrspace(1) %pb, i64 %i
+  %va = load i8, ptr addrspace(1) %ga, align 1
+  %vb = load i8, ptr addrspace(1) %gb, align 1
+  %diff = icmp ne i8 %va, %vb
+  %ni = add i64 %i, 1
+  br i1 %diff, label %done, label %loop
+done:
+  ret i64 %i
+}
+)";
+    auto mg = karyo::LiftedModule::from_ir(ir_gen, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mg, nullptr);
+    mg->run_passes(
+        "fold_const_overlay_loops<max_iters=64;trust_const=0>,function(simplifycfg,instcombine<max-iterations=4;no-"
+        "verify-fixpoint>)",
+        &ov);
+    std::string err;
+    ASSERT_TRUE(mg->verify(&err)) << err << "\n" << mg->to_ir_string();
+    const std::string out = mg->to_ir_string();
+    EXPECT_NE(out.find("select i1"), std::string::npos) << out;
+    EXPECT_NE(out.find("i64 8, i64 4"), std::string::npos) << out;
+    EXPECT_NE(out.find("ret i64 2"), std::string::npos) << out;
+    EXPECT_NE(out.find("ret i32 100"), std::string::npos) << out;
+    EXPECT_EQ(out.find("load i8"), std::string::npos) << out;
+    EXPECT_EQ(out.find("load i16"), std::string::npos) << out;
+    // Invalid parameter parsing must throw.
+    EXPECT_THROW(mg->run_passes("fold_const_overlay_loops<max_iters=0>", &ov), std::runtime_error);
+    EXPECT_THROW(mg->run_passes("fold_const_overlay_loops<bad=1>", &ov), std::runtime_error);
+  }
+
+  // 3. Adversarial negatives: `zext i1` init reading past NUL into unmapped memory, aliasing
+  //    static store (even with `trust_const=true`), max_iters exceeded, and 2 independent `i1` leaves.
   const char* neg_cases[] = {
-      // zext i1 init (max_init=1) > nul_off=0
+      // zext i1 init (max_init=1) reads unmapped byte after "\0"
       R"(
 define i64 @neg_init_past_nul(i1 %b) {
 entry:
@@ -1945,23 +2049,6 @@ l1:
   %p1 = phi i64 [ %zi, %entry ], [ %n1, %l1 ]
   %n1 = add i64 %p1, 1
   %a1 = add i64 %p1, 5368717405
-  %ptr1 = inttoptr i64 %a1 to ptr addrspace(1)
-  %ch1 = load i8, ptr addrspace(1) %ptr1, align 1
-  %z1 = icmp eq i8 %ch1, 0
-  br i1 %z1, label %done, label %l1
-done:
-  ret i64 %p1
-})",
-      // 2-const select arms with different NUL offsets (4 vs 8)
-      R"(
-define i64 @neg_diff_lens(i1 %c) {
-entry:
-  %sel = select i1 %c, i64 5368717352, i64 5368717376
-  br label %l1
-l1:
-  %p1 = phi i64 [ 0, %entry ], [ %n1, %l1 ]
-  %n1 = add i64 %p1, 1
-  %a1 = add i64 %sel, %p1
   %ptr1 = inttoptr i64 %a1 to ptr addrspace(1)
   %ch1 = load i8, ptr addrspace(1) %ptr1, align 1
   %z1 = icmp eq i8 %ch1, 0
@@ -1987,14 +2074,54 @@ l1:
 done:
   ret i64 %p1
 })",
+      // Two independent boolean leaves must fail closed
+      R"(
+define i64 @neg_two_leaves(i1 %c1, i1 %c2) {
+entry:
+  %sel = select i1 %c1, i64 5368717352, i64 5368717376
+  %zi = zext i1 %c2 to i64
+  br label %l1
+l1:
+  %p1 = phi i64 [ %zi, %entry ], [ %n1, %l1 ]
+  %n1 = add i64 %p1, 1
+  %a1 = add i64 %sel, %p1
+  %ptr1 = inttoptr i64 %a1 to ptr addrspace(1)
+  %ch1 = load i8, ptr addrspace(1) %ptr1, align 1
+  %z1 = icmp eq i8 %ch1, 0
+  br i1 %z1, label %done, label %l1
+done:
+  ret i64 %p1
+})",
   };
   for (const char* nir : neg_cases) {
     auto mn = karyo::LiftedModule::from_ir(nir, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mn, nullptr);
-    EXPECT_EQ(karyo::passes::fold_overlay_constants(mn->module(), karyo::Arch::X86_64, ov, /*trust_const=*/true), 0u)
+    EXPECT_EQ(karyo::passes::fold_const_overlay_loops(mn->module(), karyo::Arch::X86_64, ov, 256, /*trust_const=*/true),
+              0u)
         << mn->to_ir_string();
   }
-  // 3. Adversarial negative: narrow `i32` `inttoptr` wrapping base in `gep` form must NOT
+  // 4. Negative: `max_iters` cap exceeded ("FizzBuzz\0" needs 9 iterations, cap=4).
+  {
+    const std::string ir_cap = R"(
+define i64 @neg_cap() {
+entry:
+  br label %l1
+l1:
+  %p1 = phi i64 [ 0, %entry ], [ %n1, %l1 ]
+  %n1 = add i64 %p1, 1
+  %a1 = add i64 %p1, 5368717352
+  %ptr1 = inttoptr i64 %a1 to ptr addrspace(1)
+  %ch1 = load i8, ptr addrspace(1) %ptr1, align 1
+  %z1 = icmp eq i8 %ch1, 0
+  br i1 %z1, label %done, label %l1
+done:
+  ret i64 %p1
+})";
+    auto mc = karyo::LiftedModule::from_ir(ir_cap, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mc, nullptr);
+    EXPECT_EQ(karyo::passes::fold_const_overlay_loops(mc->module(), karyo::Arch::X86_64, ov, 4, true), 0u);
+  }
+  // 5. Adversarial negative: narrow `i32` `inttoptr` wrapping base in `gep` form must NOT
   //    evaluate arithmetic at 64-bit width (`0x1000` vs `0x100001000`).
   {
     karyo::OverlayMap ov_narrow;
@@ -2022,8 +2149,184 @@ done:
 )";
     auto mn = karyo::LiftedModule::from_ir(ir_narrow, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mn, nullptr);
-    EXPECT_EQ(karyo::passes::fold_overlay_constants(mn->module(), karyo::Arch::X86_64, ov_narrow, true), 0u)
+    EXPECT_EQ(karyo::passes::fold_const_overlay_loops(mn->module(), karyo::Arch::X86_64, ov_narrow, 256, true), 0u)
         << mn->to_ir_string();
+  }
+  // 6. Adversarial soundness: potentially-`undef` `i1 %c` with 2 live-outs must freeze the
+  //    correlation condition so both live-outs cannot diverge on `undef`.
+  {
+    const std::string ir_two_lo = R"(
+define i64 @undef_two_liveouts(i1 %c) {
+entry:
+  %sel = select i1 %c, i64 5368717352, i64 5368717376
+  br label %l1
+l1:
+  %p1 = phi i64 [ 0, %entry ], [ %n1, %l1 ]
+  %n1 = add i64 %p1, 1
+  %a1 = add i64 %sel, %p1
+  %ptr1 = inttoptr i64 %a1 to ptr addrspace(1)
+  %ch1 = load i8, ptr addrspace(1) %ptr1, align 1
+  %z1 = icmp eq i8 %ch1, 0
+  br i1 %z1, label %done, label %l1
+done:
+  %diff = sub i64 %n1, %p1
+  ret i64 %diff
+}
+)";
+    auto mu = karyo::LiftedModule::from_ir(ir_two_lo, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mu, nullptr);
+    EXPECT_EQ(karyo::passes::fold_const_overlay_loops(mu->module(), karyo::Arch::X86_64, ov, 256, false), 1u);
+    const std::string ir_out = mu->to_ir_string();
+    EXPECT_NE(ir_out.find("freeze i1"), std::string::npos) << ir_out;
+    std::string err;
+    ASSERT_TRUE(mu->verify(&err)) << err << "\n" << ir_out;
+  }
+  // 7. Adversarial soundness: folding Loop 1 turns a dynamic store into a static overlapping store
+  //    that must invalidate `TargetWriteSummary` and block Loop 2 even under `trust_const=true`.
+  {
+    const std::string ir_stale_tws = R"(
+define i64 @stale_tws_two_loops() {
+entry:
+  br label %l1
+l1:
+  %p1 = phi i64 [ 0, %entry ], [ %n1, %l1 ]
+  %n1 = add i64 %p1, 1
+  %a1 = add i64 %p1, 5368717376
+  %ptr1 = inttoptr i64 %a1 to ptr addrspace(1)
+  %ch1 = load i8, ptr addrspace(1) %ptr1, align 1
+  %z1 = icmp eq i8 %ch1, 0
+  br i1 %z1, label %mid, label %l1
+mid:
+  store i8 65, ptr addrspace(1) %ptr1, align 1
+  br label %l2
+l2:
+  %p2 = phi i64 [ 0, %mid ], [ %n2, %l2 ]
+  %n2 = add i64 %p2, 1
+  %a2 = add i64 %p2, 5368717376
+  %ptr2 = inttoptr i64 %a2 to ptr addrspace(1)
+  %ch2 = load i8, ptr addrspace(1) %ptr2, align 1
+  %z2 = icmp eq i8 %ch2, 0
+  br i1 %z2, label %done, label %l2
+done:
+  ret i64 %p2
+}
+)";
+    auto ms = karyo::LiftedModule::from_ir(ir_stale_tws, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(ms, nullptr);
+    EXPECT_EQ(karyo::passes::fold_const_overlay_loops(ms->module(), karyo::Arch::X86_64, ov, 256, /*trust_const=*/true),
+              1u)
+        << ms->to_ir_string();
+    std::string err;
+    ASSERT_TRUE(ms->verify(&err)) << err << "\n" << ms->to_ir_string();
+  }
+}
+
+TEST(GeneralPassUpgradesTest, FunctionSummaryCallingConvThunkAndChkstk) {
+  karyo::Disassembler dis32(karyo::Arch::X86);
+
+  // 1. x86-32 `thiscall` (`mov eax, [ecx+4]; ret 4`)
+  {
+    karyo::OverlayMap ov;
+    ov.add_region(0x00401000ULL, {0x8B, 0x41, 0x04, 0xC2, 0x04, 0x00}, karyo::MemoryMutability::Constant, ".text");
+    auto s = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+    ASSERT_TRUE(s.analyzed);
+    EXPECT_TRUE(s.complete);
+    EXPECT_TRUE(s.has_consistent_ret_pop);
+    EXPECT_EQ(s.stdcall_pop_bytes, 4u);
+    EXPECT_EQ(s.observed_ret_pop, std::optional<uint32_t>(4u));
+    EXPECT_EQ(s.inferred_calling_conv, "thiscall");
+    EXPECT_EQ(s.abi_input_regs, (std::vector<std::string>{"ECX"}));
+    EXPECT_FALSE(s.is_chkstk_probe);
+    EXPECT_EQ(s.end_va, 0x00401006ULL);
+  }
+
+  // 2. x86-32 `fastcall` (`lea eax, [ecx+edx]; ret 8`) + leading direct `jmp` thunk
+  {
+    karyo::OverlayMap ov;
+    // Thunk at 0x401000 -> jmp 0x401010 (rel32 = +11)
+    ov.add_region(0x00401000ULL, {0xE9, 0x0B, 0x00, 0x00, 0x00}, karyo::MemoryMutability::Constant, ".text");
+    // Target at 0x401010: lea eax, [ecx+edx]; ret 8
+    ov.add_region(0x00401010ULL, {0x8D, 0x04, 0x11, 0xC2, 0x08, 0x00}, karyo::MemoryMutability::Constant, ".text");
+    auto s = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+    ASSERT_TRUE(s.analyzed);
+    EXPECT_TRUE(s.complete);
+    EXPECT_EQ(s.thunk_target, std::optional<karyo::VA>(0x00401010ULL));
+    EXPECT_EQ(s.stdcall_pop_bytes, 8u);
+    EXPECT_EQ(s.inferred_calling_conv, "fastcall");
+    EXPECT_EQ(s.abi_input_regs, (std::vector<std::string>{"ECX", "EDX"}));
+  }
+
+  // 3. Non-leaf x86-32 function with `call` + `ret 4`: `stdcall_pop_bytes` fails closed (0),
+  //    while `observed_ret_pop` records `4` and `inferred_calling_conv` reports `stdcall`.
+  {
+    karyo::OverlayMap ov;
+    // sub esp, 4; call 0x401020; add esp, 4; ret 4
+    ov.add_region(0x00401000ULL, {0x83, 0xEC, 0x04, 0xE8, 0x18, 0x00, 0x00, 0x00, 0x83, 0xC4, 0x04, 0xC2, 0x04, 0x00},
+                  karyo::MemoryMutability::Constant, ".text");
+    auto s = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+    ASSERT_TRUE(s.analyzed);
+    EXPECT_EQ(s.stdcall_pop_bytes, 0u);
+    EXPECT_FALSE(s.has_consistent_ret_pop);
+    EXPECT_EQ(s.observed_ret_pop, std::optional<uint32_t>(4u));
+    EXPECT_EQ(s.inferred_calling_conv, "stdcall");
+  }
+
+  // 4. Classic MSVC x86-32 `__chkstk` probe helper
+  {
+    // push ecx; lea ecx, [esp+4]; sub ecx, eax; sbb eax, eax; not eax; and ecx, eax;
+    // mov eax, esp; and eax, 0xfffff000;
+    // loop: cmp ecx, eax; jb probe; mov eax, ecx; pop ecx; xchg eax, esp; mov eax, [eax]; mov [esp], eax; ret;
+    // probe: sub eax, 0x1000; test [eax], eax; jmp loop
+    const std::vector<uint8_t> chkstk = {
+        0x51,                          // push ecx
+        0x8D, 0x4C, 0x24, 0x04,        // lea ecx, [esp+4]
+        0x2B, 0xC8,                    // sub ecx, eax
+        0x1B, 0xC0,                    // sbb eax, eax
+        0xF7, 0xD0,                    // not eax
+        0x23, 0xC8,                    // and ecx, eax
+        0x8B, 0xC4,                    // mov eax, esp
+        0x25, 0x00, 0xF0, 0xFF, 0xFF,  // and eax, 0xfffff000
+        // loop (offset 20):
+        0x3B, 0xC8,        // cmp ecx, eax
+        0x72, 0x0A,        // jb probe (+10 -> offset 34)
+        0x8B, 0xC1,        // mov eax, ecx
+        0x59,              // pop ecx
+        0x94,              // xchg eax, esp
+        0x8B, 0x00,        // mov eax, [eax]
+        0x89, 0x04, 0x24,  // mov [esp], eax
+        0xC3,              // ret
+        // probe (offset 34):
+        0x2D, 0x00, 0x10, 0x00, 0x00,  // sub eax, 0x1000
+        0x85, 0x00,                    // test [eax], eax
+        0xEB, 0xE9,                    // jmp loop (-23 -> offset 20)
+    };
+    karyo::OverlayMap ov;
+    ov.add_region(0x00401000ULL, chkstk, karyo::MemoryMutability::Constant, ".text");
+    auto s = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+    ASSERT_TRUE(s.analyzed);
+    EXPECT_TRUE(s.is_chkstk_probe);
+    EXPECT_TRUE(s.inferred_calling_conv.empty());
+    EXPECT_EQ(s.end_va, 0x00401000ULL + chkstk.size());
+  }
+
+  // 5. EDX-only `fastcall` (`mov eax, edx; ret 4`) and non-`__chkstk` leaf with `cmp 0x1000` + `test [ecx], eax`
+  {
+    karyo::OverlayMap ov;
+    // mov eax, edx; ret 4
+    ov.add_region(0x00401000ULL, {0x89, 0xD0, 0xC2, 0x04, 0x00}, karyo::MemoryMutability::Constant, ".text");
+    auto s = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+    ASSERT_TRUE(s.analyzed);
+    EXPECT_EQ(s.inferred_calling_conv, "fastcall");
+    EXPECT_EQ(s.abi_input_regs, (std::vector<std::string>{"EDX"}));
+  }
+  {
+    karyo::OverlayMap ov;
+    // push ebp; mov ebp, esp; cmp eax, 0x1000; test [ecx], eax; pop ebp; ret 4 (no SP pivot, ret 4 -> NOT __chkstk)
+    ov.add_region(0x00401000ULL, {0x55, 0x89, 0xE5, 0x3D, 0x00, 0x10, 0x00, 0x00, 0x85, 0x01, 0x5D, 0xC2, 0x04, 0x00},
+                  karyo::MemoryMutability::Constant, ".text");
+    auto s = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+    ASSERT_TRUE(s.analyzed);
+    EXPECT_FALSE(s.is_chkstk_probe);
   }
 }
 

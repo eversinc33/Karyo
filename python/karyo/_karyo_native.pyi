@@ -637,6 +637,32 @@ class StaticCallGraph:
     bottom_up_order: Final[List[int]]
 
 
+class FunctionSummary:
+    entry_va: Final[int]
+    analyzed: Final[bool]
+    complete: Final[bool]
+    is_noreturn: Final[bool]
+    writes_global_memory: Final[bool]
+    is_chkstk_probe: Final[bool]
+    stdcall_pop_bytes: Final[int]
+    has_consistent_ret_pop: Final[bool]
+    observed_ret_pop: Final[Optional[int]]
+    end_va: Final[int]
+    thunk_target: Final[Optional[int]]
+    x64_max_stack_args: Final[Optional[int]]
+    regs_written: Final[List[str]]
+    regs_preserved: Final[List[str]]
+    abi_input_regs: Final[List[str]]
+    non_abi_input_regs: Final[List[str]]
+    inferred_calling_conv: Final[str]
+    def to_call_effect(
+        self,
+        symbol_name: str = "",
+        volatile_clobber_policy: str = "opaque",
+        allow_observed_pop: bool = False,
+    ) -> Optional[CallEffect]: ...
+
+
 class NativeIndirectResolveReport:
     cfg: Final[CFG]
     module: Final[LiftedModule]
@@ -1294,6 +1320,12 @@ class Project:
         max_nodes: int = 256,
         overlay: Optional[OverlayMap] = None,
     ) -> StaticCallGraph: ...
+    def summarize_function(
+        self,
+        va: int,
+        max_blocks: int = 64,
+        overlay: Optional[OverlayMap] = None,
+    ) -> FunctionSummary: ...
     def differential_test_patched(
         self, va: int, patched_path: str, num_vectors: int = 24
     ) -> DifferentialTestResult: ...

@@ -283,8 +283,15 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
   bool any_truncated = false;
   std::optional<uint32_t> consistent_ret_pop;
   bool pop_conflict = false;
+  std::optional<uint32_t> observed_ret_pop;
+  bool observed_pop_conflict = false;
   bool unknown_x64_caller_stack = false;
   int max_x64_stack_args = 0;
+  size_t total_insns = 0;
+  bool saw_call = false;
+  bool saw_page_stride_imm = false;
+  bool saw_mem_probe_test = false;
+  bool any_sp_pivoted = false;
 
   auto is_noreturn_trap = [](const InstructionInfo& ins) -> bool {
     std::string mn = to_upper(ins.mnemonic);
@@ -298,8 +305,8 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
   constexpr int kMaxTailDepth = 4;
   std::vector<std::pair<VA, int>> work;
   std::unordered_set<VA> visited_entries;
-  std::unordered_map<VA, uint8_t> tail_entry_def;
-  uint8_t read_before_write_mask = 0;
+  std::unordered_map<VA, uint16_t> tail_entry_def;
+  uint16_t read_before_write_mask = 0;
   work.emplace_back(entry_va, 0);
   visited_entries.insert(entry_va);
   tail_entry_def[entry_va] = 0;
@@ -315,6 +322,13 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
     }
     sum.analyzed = true;
     if (cfg.budget_truncated) any_truncated = true;
+    if (wi == 0) {
+      if (auto ebit = cfg.blocks.find(entry_va); ebit != cfg.blocks.end() && ebit->second.instructions.size() == 1) {
+        if (auto tt = resolve_tail_jump_target(ebit->second.instructions[0], mem, arch)) {
+          sum.thunk_target = *tt;
+        }
+      }
+    }
 
     std::unordered_map<VA, SpTrack> entry_sp;
     std::deque<VA> sp_q;
@@ -357,33 +371,46 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
       }
     }
 
-    // Track volatile non-parameter GPRs read before being defined on entry-reachable paths
-    // (including across followed tail-jump thunks, implicit register reads, and width/CMOV guards).
-    auto non_abi_bit = [&](std::string_view canon) -> uint8_t {
+    // Track volatile non-parameter and register-parameter GPRs read before being defined on
+    // entry-reachable paths (including across followed tail-jump thunks, implicit register reads,
+    // and width/CMOV guards). Bits 0..2 = non-ABI regs; bits 3..6 = ABI param regs.
+    auto tracked_bit = [&](std::string_view canon) -> uint16_t {
       if (arch == Arch::X86_64) {
         if (canon == "RAX") return 1u << 0;
         if (canon == "R10") return 1u << 1;
         if (canon == "R11") return 1u << 2;
+        if (canon == "RCX") return 1u << 3;
+        if (canon == "RDX") return 1u << 4;
+        if (canon == "R8") return 1u << 5;
+        if (canon == "R9") return 1u << 6;
       } else {
         if (canon == "EAX") return 1u << 0;
+        if (canon == "ECX") return 1u << 3;
+        if (canon == "EDX") return 1u << 4;
       }
       return 0;
     };
-    auto is_full_non_abi_reg = [&](const std::string& raw_reg) -> uint8_t {
+    auto is_full_tracked_reg = [&](const std::string& raw_reg) -> uint16_t {
       const std::string u = to_upper(raw_reg);
       if (arch == Arch::X86_64) {
         if (u == "RAX" || u == "EAX") return 1u << 0;
         if (u == "R10" || u == "R10D") return 1u << 1;
         if (u == "R11" || u == "R11D") return 1u << 2;
+        if (u == "RCX" || u == "ECX") return 1u << 3;
+        if (u == "RDX" || u == "EDX") return 1u << 4;
+        if (u == "R8" || u == "R8D") return 1u << 5;
+        if (u == "R9" || u == "R9D") return 1u << 6;
       } else {
         if (u == "EAX") return 1u << 0;
+        if (u == "ECX") return 1u << 3;
+        if (u == "EDX") return 1u << 4;
       }
       return 0;
     };
-    const uint8_t all_non_abi_mask = (arch == Arch::X86_64) ? 0x07u : 0x01u;
-    auto step_non_abi_writes = [&](const InstructionInfo& ins, const std::string& mn, uint8_t& cur_def) -> bool {
+    const uint16_t all_tracked_mask = (arch == Arch::X86_64) ? 0x007Fu : 0x0019u;
+    auto step_tracked_writes = [&](const InstructionInfo& ins, const std::string& mn, uint16_t& cur_def) -> bool {
       if (ins.is_call || mn == "SYSCALL" || mn == "SYSENTER" || mn == "INT") {
-        cur_def = all_non_abi_mask;
+        cur_def = all_tracked_mask;
         return true;
       }
       if (mn.rfind("CMOV", 0) == 0) {
@@ -391,19 +418,19 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
       }
       for (const auto& op : ins.operands) {
         if (op.type == "reg" && (op.access == "write" || op.access == "readwrite") && op.size_bits >= 32) {
-          cur_def |= is_full_non_abi_reg(op.reg);
+          cur_def |= is_full_tracked_reg(op.reg);
         }
       }
       for (const std::string& imp_reg : disasm.implicit_written_regs(ins.raw_bytes.data(), ins.raw_bytes.size())) {
-        cur_def |= is_full_non_abi_reg(imp_reg);
+        cur_def |= is_full_tracked_reg(imp_reg);
       }
       return false;
     };
 
-    std::unordered_map<VA, uint8_t> entry_def;
-    std::unordered_map<VA, uint8_t> exit_def;
+    std::unordered_map<VA, uint16_t> entry_def;
+    std::unordered_map<VA, uint16_t> exit_def;
     std::deque<VA> def_q;
-    const uint8_t init_def = tail_entry_def.contains(cur_entry) ? tail_entry_def[cur_entry] : 0;
+    const uint16_t init_def = tail_entry_def.contains(cur_entry) ? tail_entry_def[cur_entry] : 0;
     entry_def[cur_entry] = init_def;
     def_q.push_back(cur_entry);
     while (!def_q.empty()) {
@@ -411,10 +438,10 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
       def_q.pop_front();
       auto bit = cfg.blocks.find(bva);
       if (bit == cfg.blocks.end()) continue;
-      uint8_t cur_def = entry_def[bva];
+      uint16_t cur_def = entry_def[bva];
       for (const auto& ins : bit->second.instructions) {
         std::string mn = to_upper(ins.mnemonic);
-        if (step_non_abi_writes(ins, mn, cur_def)) break;
+        if (step_tracked_writes(ins, mn, cur_def)) break;
       }
       exit_def[bva] = cur_def;
       for (VA succ : bit->second.successors) {
@@ -423,7 +450,7 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
           entry_def[succ] = cur_def;
           def_q.push_back(succ);
         } else {
-          const uint8_t joined = static_cast<uint8_t>(sit->second & cur_def);
+          const uint16_t joined = static_cast<uint16_t>(sit->second & cur_def);
           if (joined != sit->second) {
             sit->second = joined;
             def_q.push_back(succ);
@@ -434,7 +461,7 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
     for (const auto& [bva, def_in] : entry_def) {
       auto bit = cfg.blocks.find(bva);
       if (bit == cfg.blocks.end()) continue;
-      uint8_t cur_def = def_in;
+      uint16_t cur_def = def_in;
       for (const auto& ins : bit->second.instructions) {
         std::string mn = to_upper(ins.mnemonic);
         if (ins.is_ret || mn == "RET" || mn == "RETN" || mn == "RETF" || mn == "RETFD" || mn == "RETFQ") {
@@ -447,25 +474,25 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
         if (!self_zero) {
           for (const auto& op : ins.operands) {
             if (op.type == "reg" && (op.access == "read" || op.access == "readwrite")) {
-              const uint8_t b = non_abi_bit(canonical_gpr(op.reg, arch));
+              const uint16_t b = tracked_bit(canonical_gpr(op.reg, arch));
               if (b && !(cur_def & b)) read_before_write_mask |= b;
             } else if (op.type == "mem") {
               if (!op.base_reg.empty()) {
-                const uint8_t b = non_abi_bit(canonical_gpr(op.base_reg, arch));
+                const uint16_t b = tracked_bit(canonical_gpr(op.base_reg, arch));
                 if (b && !(cur_def & b)) read_before_write_mask |= b;
               }
               if (!op.index_reg.empty()) {
-                const uint8_t b = non_abi_bit(canonical_gpr(op.index_reg, arch));
+                const uint16_t b = tracked_bit(canonical_gpr(op.index_reg, arch));
                 if (b && !(cur_def & b)) read_before_write_mask |= b;
               }
             }
           }
           for (const std::string& imp_r : disasm.implicit_read_regs(ins.raw_bytes.data(), ins.raw_bytes.size())) {
-            const uint8_t b = non_abi_bit(canonical_gpr(imp_r, arch));
+            const uint16_t b = tracked_bit(canonical_gpr(imp_r, arch));
             if (b && !(cur_def & b)) read_before_write_mask |= b;
           }
         }
-        if (step_non_abi_writes(ins, mn, cur_def)) break;
+        if (step_tracked_writes(ins, mn, cur_def)) break;
       }
     }
 
@@ -479,7 +506,7 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
           if (!cfg.blocks.contains(*tail_tgt)) {
             if (sp_clean) {
               resolved_tail_jmp = true;
-              const uint8_t out_def = exit_def.contains(bva) ? exit_def[bva] : 0;
+              const uint16_t out_def = exit_def.contains(bva) ? exit_def[bva] : 0;
               if (visited_entries.insert(*tail_tgt).second) {
                 tail_entry_def[*tail_tgt] = out_def;
                 work.emplace_back(*tail_tgt, depth + 1);
@@ -524,18 +551,41 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
 
       SpTrack inst_sp = entry_sp[bva];
       for (const auto& ins : bb.instructions) {
+        ++total_insns;
+        sum.end_va = std::max(sum.end_va, ins.va + ins.length);
         std::string mn = to_upper(ins.mnemonic);
+        if (ins.is_call) saw_call = true;
+        if (arch == Arch::X86) {
+          if (mn == "SUB" || mn == "CMP" || mn == "ADD") {
+            for (const auto& op : ins.operands) {
+              if (op.type == "imm" && op.imm == 0x1000ULL) saw_page_stride_imm = true;
+            }
+          } else if (mn == "TEST" || mn == "OR") {
+            for (const auto& op : ins.operands) {
+              if (op.type == "mem") saw_mem_probe_test = true;
+            }
+          }
+        }
 
         if (ins.is_ret || mn == "RET" || mn == "RETN" || mn == "RETF" || mn == "RETFD" || mn == "RETFQ") {
           const bool is_far_ret = (mn == "RETF" || mn == "RETFD" || mn == "RETFQ");
+          uint32_t pop_b = 0;
+          if (!ins.operands.empty() && ins.operands[0].type == "imm") {
+            pop_b = static_cast<uint32_t>(ins.operands[0].imm);
+          }
+          if (!is_far_ret) {
+            if (!observed_ret_pop.has_value()) {
+              observed_ret_pop = pop_b;
+            } else if (*observed_ret_pop != pop_b) {
+              observed_pop_conflict = true;
+            }
+          } else {
+            observed_pop_conflict = true;
+          }
           if (is_far_ret || inst_sp.unknown || inst_sp.pivoted || inst_sp.delta != 0) {
             pop_conflict = true;
             if (arch == Arch::X86_64) unknown_x64_caller_stack = true;
           } else {
-            uint32_t pop_b = 0;
-            if (!ins.operands.empty() && ins.operands[0].type == "imm") {
-              pop_b = static_cast<uint32_t>(ins.operands[0].imm);
-            }
             if (!consistent_ret_pop.has_value()) {
               consistent_ret_pop = pop_b;
             } else if (*consistent_ret_pop != pop_b) {
@@ -715,6 +765,7 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
         }
 
         step_sp_delta(disasm, ins, arch, inst_sp);
+        if (inst_sp.pivoted) any_sp_pivoted = true;
       }
     }
   }
@@ -723,15 +774,50 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
     if (read_before_write_mask & (1u << 0)) sum.non_abi_input_regs.emplace_back("RAX");
     if (read_before_write_mask & (1u << 1)) sum.non_abi_input_regs.emplace_back("R10");
     if (read_before_write_mask & (1u << 2)) sum.non_abi_input_regs.emplace_back("R11");
+    if (read_before_write_mask & (1u << 3)) sum.abi_input_regs.emplace_back("RCX");
+    if (read_before_write_mask & (1u << 4)) sum.abi_input_regs.emplace_back("RDX");
+    if (read_before_write_mask & (1u << 5)) sum.abi_input_regs.emplace_back("R8");
+    if (read_before_write_mask & (1u << 6)) sum.abi_input_regs.emplace_back("R9");
   } else {
     if (read_before_write_mask & (1u << 0)) sum.non_abi_input_regs.emplace_back("EAX");
+    if (read_before_write_mask & (1u << 3)) sum.abi_input_regs.emplace_back("ECX");
+    if (read_before_write_mask & (1u << 4)) sum.abi_input_regs.emplace_back("EDX");
+  }
+
+  if (arch == Arch::X86 && observed_ret_pop.has_value() && !observed_pop_conflict) {
+    sum.observed_ret_pop = *observed_ret_pop;
   }
 
   const bool incomplete = any_truncated || has_unresolved_ind || has_unfollowed_exit;
+  sum.complete = !incomplete;
+
+  if (arch == Arch::X86 && sum.complete && total_insns > 0 && total_insns <= 48 && !saw_call &&
+      (read_before_write_mask & (1u << 0)) != 0 && saw_page_stride_imm && saw_mem_probe_test && any_sp_pivoted &&
+      sum.observed_ret_pop.value_or(0) == 0) {
+    sum.is_chkstk_probe = true;
+  }
+
+  if (arch == Arch::X86_64) {
+    if (sum.analyzed) sum.inferred_calling_conv = "win64";
+  } else if (sum.observed_ret_pop.has_value() && !sum.is_chkstk_probe) {
+    const bool reads_ecx = (read_before_write_mask & (1u << 3)) != 0;
+    const bool reads_edx = (read_before_write_mask & (1u << 4)) != 0;
+    if (reads_edx) {
+      sum.inferred_calling_conv = "fastcall";
+    } else if (reads_ecx) {
+      sum.inferred_calling_conv = "thiscall";
+    } else if (*sum.observed_ret_pop > 0) {
+      sum.inferred_calling_conv = "stdcall";
+    } else {
+      sum.inferred_calling_conv = "cdecl";
+    }
+  }
+
   if (incomplete) {
     sum.is_noreturn = false;
     sum.writes_global_memory = true;
     sum.stdcall_pop_bytes = 0;
+    sum.has_consistent_ret_pop = false;
     sum.regs_preserved.clear();
     for (const char* g_raw : state_gpr_order(arch)) {
       sum.regs_written.emplace_back(g_raw);
@@ -742,6 +828,7 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
   sum.is_noreturn = !has_return && saw_explicit_trap && !has_non_trap_exit;
   if (arch == Arch::X86 && consistent_ret_pop.has_value() && !pop_conflict) {
     sum.stdcall_pop_bytes = *consistent_ret_pop;
+    sum.has_consistent_ret_pop = true;
   }
   if (arch == Arch::X86_64 && !unknown_x64_caller_stack) {
     sum.x64_max_stack_args = max_x64_stack_args;
