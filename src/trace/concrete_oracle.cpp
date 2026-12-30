@@ -1,6 +1,8 @@
 #include "trace_internal.hpp"
 
 #include <algorithm>
+#include <iomanip>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -10,6 +12,21 @@ namespace {
 
 bool is_supported_oracle_bit_width(uint32_t bit_width) {
   return bit_width == 8 || bit_width == 16 || bit_width == 32 || bit_width == 64;
+}
+
+void check_oracle_stop(const trace_detail::StepperResult& sr, const TraceStopSpec& stop) {
+  const bool explicit_stop = !stop.stop_pcs.empty() || stop.stop_on_write_addr.has_value();
+  if (sr.stop_reason == "unsupported") {
+    throw std::runtime_error("ConcreteForkOracle: " +
+                             (sr.error.empty() ? "unsupported P-Code operation in trace stepper" : sr.error));
+  }
+  if (sr.stop_reason == "unmapped" || sr.stop_reason == "halt" || (sr.stop_reason == "max_steps" && explicit_stop)) {
+    std::ostringstream oss;
+    oss << "ConcreteForkOracle: terminated early with stop_reason='" << sr.stop_reason << "' at 0x" << std::hex
+        << sr.final_pc << std::dec << " after " << sr.stats.steps_executed << " steps";
+    if (!sr.error.empty()) oss << " (" << sr.error << ")";
+    throw std::runtime_error(oss.str());
+  }
 }
 
 struct DirtyResetGuard {
@@ -28,6 +45,7 @@ struct ConcreteForkOracle::Impl {
   std::shared_ptr<PCodeTraceCache> cache;
   trace_detail::PagedMemory mem;
   trace_detail::RegFile base_regs;
+  CpuidMap cpuid;
 };
 
 ConcreteForkOracle::ConcreteForkOracle(Arch arch, const TraceSnapshot& base_snapshot,
@@ -40,6 +58,7 @@ ConcreteForkOracle::ConcreteForkOracle(Arch arch, const TraceSnapshot& base_snap
   impl_->cache = cache ? std::move(cache) : std::make_shared<PCodeTraceCache>(arch);
   impl_->mem.init_from_overlay(base_snapshot.memory, arch);
   impl_->base_regs.load_from_snapshot(base_snapshot, impl_->cache->impl());
+  impl_->cpuid = base_snapshot.cpuid;
   impl_->entry_pc =
       (base_snapshot.entry_pc != 0)
           ? trace_detail::mask_va(base_snapshot.entry_pc, arch)
@@ -62,12 +81,10 @@ TraceLiftStats ConcreteForkOracle::advance_to(const TraceStopSpec& stop) {
   impl_->mem.reset_dirty();
   DirtyResetGuard reset_on_exit{impl_->mem};
   trace_detail::RegFile next_regs = impl_->base_regs;
-  trace_detail::StepperResult sr = trace_detail::run_trace_stepper(
-      impl_->arch, impl_->cache->impl(), impl_->mem, next_regs, impl_->entry_pc, stop, nullptr, nullptr, nullptr);
-  if (sr.stop_reason == "unsupported") {
-    throw std::runtime_error("ConcreteForkOracle: " +
-                             (sr.error.empty() ? "unsupported P-Code operation in trace stepper" : sr.error));
-  }
+  trace_detail::StepperResult sr =
+      trace_detail::run_trace_stepper(impl_->arch, impl_->cache->impl(), impl_->mem, next_regs, impl_->entry_pc, stop,
+                                      nullptr, nullptr, nullptr, &impl_->cpuid);
+  check_oracle_stop(sr, stop);
   impl_->base_regs = std::move(next_regs);
   impl_->mem.commit_dirty_to_base();
   reset_on_exit.active = false;
@@ -81,6 +98,7 @@ TraceSnapshot ConcreteForkOracle::snapshot() const {
   snap.entry_pc = impl_->entry_pc;
   impl_->base_regs.export_canonical_regs(impl_->cache->impl(), snap.regs);
   snap.memory = impl_->mem.to_overlay();
+  snap.cpuid = impl_->cpuid;
   return snap;
 }
 
@@ -133,15 +151,11 @@ std::map<std::string, uint64_t> ConcreteForkOracle::eval(const std::vector<Injec
 
   trace_detail::StepperResult step_res =
       trace_detail::run_trace_stepper(impl_->arch, impl_->cache->impl(), impl_->mem, regs, impl_->entry_pc, stop,
-                                      nullptr, nullptr, use_hooks ? &hooks : nullptr);
+                                      nullptr, nullptr, use_hooks ? &hooks : nullptr, &impl_->cpuid);
   if (!hooks.inject_error.empty()) {
     throw std::runtime_error("ConcreteForkOracle: " + hooks.inject_error);
   }
-  if (step_res.stop_reason == "unsupported") {
-    throw std::runtime_error("ConcreteForkOracle: " + (step_res.error.empty()
-                                                           ? "unsupported P-Code operation in trace stepper"
-                                                           : step_res.error));
-  }
+  check_oracle_stop(step_res, stop);
   step_res.stats.inject_hits = hooks.inject_hits;
 
   std::map<std::string, uint64_t> outputs;
@@ -162,7 +176,7 @@ std::map<std::string, uint64_t> ConcreteForkOracle::eval(const std::vector<Injec
       }
     } else if (cap.kind == CaptureKind::Mem) {
       uint64_t mem_val = 0;
-      if (impl_->mem.read_u64(cap.addr, static_cast<uint8_t>(bytes), mem_val)) {
+      if (impl_->mem.read_u64(trace_detail::mask_va(cap.addr, impl_->arch), static_cast<uint8_t>(bytes), mem_val)) {
         val = trace_detail::mask_bits(mem_val, cap.bit_width);
       }
     } else if (cap.kind == CaptureKind::RegAtPc || cap.kind == CaptureKind::MemAtPc) {

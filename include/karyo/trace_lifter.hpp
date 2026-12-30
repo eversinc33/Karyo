@@ -27,6 +27,12 @@ struct TraceSnapshot {
   OverlayMap memory;
   /// Optional caller metadata (e.g. iteration index, input/output pointers).
   std::map<std::string, uint64_t> tags;
+  /// Optional concrete `cpuid` leaf overrides inherited from `capture_trace_snapshot` and honored by
+  /// `TraceLifter` / `ConcreteForkOracle`.
+  CpuidMap cpuid;
+  /// Breakpoint/watchpoint hits recorded during `capture_trace_snapshot` (via `break_on_pcs`,
+  /// `break_on_pc_hits`, or `watch_pcs`).
+  std::vector<BreakpointHit> bp_hits;
 
   /// Builds a snapshot from a completed `MicroEmulator` run layered onto `base_overlay` (or `image`).
   static TraceSnapshot from_emulation(const PEImage& image, const EmulationResult& emu,
@@ -180,6 +186,9 @@ struct TraceLiftOptions {
   std::string function_name = "trace_slice";
   bool collect_builtin_observers = false;
   TraceObserverSpec observer;
+  /// Optional fail-fast cap on emitted symbolic LLVM ops during `lift_trace` (0 = unlimited).
+  /// When exceeded, stepping stops immediately with `stop_reason == "taint_budget"`.
+  uint64_t max_tainted_ops = 0;
 };
 
 struct TaintedBranchSite {
@@ -206,7 +215,7 @@ struct TraceLiftStats {
 struct TraceLiftResult {
   bool ok = false;
   std::string error;
-  /// One of: "stop_pc", "stop_write", "max_steps", "sym_branch", "unmapped", "halt", "unsupported".
+  /// One of: "stop_pc", "stop_write", "max_steps", "sym_branch", "taint_budget", "unmapped", "halt", "unsupported".
   std::string stop_reason;
   VA final_pc = 0;
   /// Straight-line LLVM IR module tagged with `!karyo.trace_slice`.

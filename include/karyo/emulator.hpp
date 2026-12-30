@@ -70,6 +70,8 @@ struct EmulationOptions {
   std::vector<std::pair<VA, size_t>> snapshot_ranges;
   bool map_teb_peb = true;
   std::optional<VA> stack_base_override;
+  /// Stack size in bytes (0 = default `MicroEmulator::kDefaultStackSize`, rounded up to 4 KB pages).
+  size_t stack_size = 0;
   std::vector<std::pair<VA, size_t>> watch_write_ranges;
   size_t max_write_events = 4096;
   std::vector<std::pair<VA, size_t>> watch_read_ranges;
@@ -185,6 +187,13 @@ class MicroEmulator {
   static const VA kTebBase32;
   static const VA kPebBase32;
   static constexpr size_t kTebPebSize = 0x2000;
+  static constexpr size_t kTebPebSize32 = 0x1000;
+  static constexpr VA kKUserSharedDataVa = VA{0x7FFE} << 16;
+  static constexpr size_t kKUserSharedDataSize = 0x1000;
+
+  /// Resolves the validated page-aligned `[out_base, out_base + out_size)` stack window for `opts`.
+  static bool resolve_stack_layout(Arch arch, const EmulationOptions& opts, VA& out_base, size_t& out_size,
+                                   std::string* out_err = nullptr);
 
   explicit MicroEmulator(Arch arch);
   ~MicroEmulator();

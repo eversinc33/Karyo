@@ -100,14 +100,15 @@ struct TaintState::BuilderHolder {
 };
 
 TaintState::TaintState(Arch arch, llvm::LLVMContext& ctx, llvm::Module& mod, llvm::Function* fn,
-                       BranchPolicy branch_policy, MemoryTaintPolicy mem_policy)
+                       BranchPolicy branch_policy, MemoryTaintPolicy mem_policy, uint64_t max_tainted_ops)
     : arch_(arch),
       ctx_(ctx),
       mod_(mod),
       fn_(fn),
       branch_policy_(branch_policy),
       mem_policy_(mem_policy),
-      builder_(std::make_unique<BuilderHolder>(ctx)) {
+      builder_(std::make_unique<BuilderHolder>(ctx)),
+      max_tainted_ops_(max_tainted_ops) {
   if (fn_ != nullptr && !fn_->empty()) {
     builder_->ir.SetInsertPoint(&fn_->getEntryBlock());
   }
@@ -506,8 +507,13 @@ bool TaintState::handle_callother(const FlatOp& op, std::string_view userop_name
   }
 
   const llvm::StringRef uname(userop_name.data(), userop_name.size());
-  if (uname == "rdtsc" || uname == "rdtscp" || uname == "RDTSC" || uname == "RDTSCP") {
+  if (uname == "rdtsc" || uname == "rdtscp" || uname == "RDTSC" || uname == "RDTSCP" || uname == "cpuid" ||
+      uname == "CPUID" || uname == "rdrand" || uname == "rdrandIsValid" || uname == "rdseed" ||
+      uname == "rdseedIsValid") {
     write_varnode_val(op.out, nullptr);
+    if ((uname == "rdrand" || uname == "rdseed") && arch_ == Arch::X86_64 && is_x64_gpr32_reg_vn(op.out)) {
+      clear_reg_taint(op.out.offset + 4, 4);
+    }
     return true;
   }
   const unsigned arity = karyo::pure_pcode_userop_arity(uname);
@@ -601,7 +607,7 @@ void TaintState::record_tainted_branch(uint64_t step, VA pc, bool concrete_taken
   tainted_branches_.push_back(TaintedBranchSite{step, pc, concrete_taken, rstr});
   if (branch_policy_ == BranchPolicy::AssertGuard && cond_val != nullptr && cond_val->getType()->isIntegerTy()) {
     llvm::Value* guard = nullptr;
-    if (rstr == "indirect_branch") {
+    if (rstr == "indirect_branch" || rstr == "cpuid_input") {
       llvm::Value* expected = llvm::ConstantInt::get(cond_val->getType(), concrete_target);
       guard = builder().CreateICmpEQ(cond_val, expected);
     } else if (cond_val->getType()->isIntegerTy(1)) {
@@ -610,6 +616,7 @@ void TaintState::record_tainted_branch(uint64_t step, VA pc, bool concrete_taken
       llvm::Value* zero = llvm::ConstantInt::get(cond_val->getType(), 0);
       guard = concrete_taken ? builder().CreateICmpNE(cond_val, zero) : builder().CreateICmpEQ(cond_val, zero);
     }
+    ++tainted_ops_emitted_;
     guard_conditions_.push_back(guard);
   }
 }
@@ -753,7 +760,7 @@ TraceLiftResult TraceLifter::lift_trace(const TraceSnapshot& snap, const TraceLi
 
   auto* entry_bb = llvm::BasicBlock::Create(ctx, "entry", fn);
 
-  trace_detail::TaintState taint(arch_, ctx, mod, fn, opts.branch_policy, opts.mem_policy);
+  trace_detail::TaintState taint(arch_, ctx, mod, fn, opts.branch_policy, opts.mem_policy, opts.max_tainted_ops);
   taint.builder().SetInsertPoint(entry_bb);
 
   // Seed immediate symbolic injects and register delayed injects & mid-trace captures in hooks.
@@ -801,15 +808,16 @@ TraceLiftResult TraceLifter::lift_trace(const TraceSnapshot& snap, const TraceLi
           ? start_pc
           : trace_detail::mask_va(
                 regs.read_u64(cache_->impl().ip_reg_offset, static_cast<uint8_t>(cache_->impl().ip_reg_size)), arch_);
-  trace_detail::StepperResult step_res = trace_detail::run_trace_stepper(
-      arch_, cache_->impl(), mem, regs, effective_start_pc, opts.stop, obs_ptr, &taint, use_hooks ? &hooks : nullptr);
+  trace_detail::StepperResult step_res =
+      trace_detail::run_trace_stepper(arch_, cache_->impl(), mem, regs, effective_start_pc, opts.stop, obs_ptr, &taint,
+                                      use_hooks ? &hooks : nullptr, &snap.cpuid);
   if (!hooks.inject_error.empty()) {
     res.error = std::move(hooks.inject_error);
     return res;
   }
   step_res.stats.inject_hits = hooks.inject_hits;
 
-  if (step_res.stop_reason == "unsupported") {
+  if (step_res.stop_reason == "unsupported" || step_res.stop_reason == "taint_budget") {
     if (obs_ptr != nullptr) {
       std::map<std::string, uint64_t> final_regs;
       regs.export_canonical_regs(cache_->impl(), final_regs);

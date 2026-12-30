@@ -117,6 +117,7 @@ TraceSnapshot TraceSnapshot::from_emulation(const PEImage& image, const Emulatio
   snap.entry_pc = emu.final_pc;
   snap.regs = emu.final_regs;
   snap.memory = base_overlay ? base_overlay->clone() : image.base_overlay().clone();
+  snap.bp_hits = emu.bp_hits;
   emu.apply_snapshots_to_overlay(snap.memory, MemoryMutability::Mutable, "trace_snap");
   return snap;
 }
@@ -253,6 +254,20 @@ std::shared_ptr<const trace_detail::FlatBlock> PCodeTraceCache::Impl::get_or_lif
         break;
       }
       if (pi.length == 0) break;
+
+      // Collapse SLEIGH's multi-branch `cpuid_*` RAM-pointer dispatch into a single canonical
+      // `CPUI_CALLOTHER("cpuid")` op handled directly by `run_trace_stepper`.
+      for (const auto& op : pi.ops) {
+        if (op.opcode == ghidra::CPUI_CALLOTHER && !op.inputs.empty() && op.inputs[0].space == VarnodeSpace::Const &&
+            sleigh.userop_name(static_cast<uint32_t>(op.inputs[0].offset)) == "cpuid") {
+          PCodeOp canon;
+          canon.opcode = ghidra::CPUI_CALLOTHER;
+          canon.inputs.push_back(op.inputs[0]);
+          pi.ops.clear();
+          pi.ops.push_back(std::move(canon));
+          break;
+        }
+      }
 
       const bool terminates = single_insn || insn_ends_flat_block(pi);
       const VA next_va = trace_detail::mask_va(cur_va + pi.length, arch);

@@ -174,6 +174,7 @@ class Function:
         watch_read_ranges: Optional[Sequence[tuple[int, int]]] = None,
         max_read_events: int = 4096,
         capture_read_regs: bool = False,
+        stack_size: Optional[int] = None,
     ) -> EmulationResult:
         return self._project.emulate(
             self.va,
@@ -199,6 +200,7 @@ class Function:
             watch_read_ranges=watch_read_ranges,
             max_read_events=max_read_events,
             capture_read_regs=capture_read_regs,
+            stack_size=stack_size,
         )
 
     def verify_by_emulation(

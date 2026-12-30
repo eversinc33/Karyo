@@ -40,6 +40,8 @@ constexpr int KARYO_UC_HOOK_MEM_READ = 1024;
 constexpr int KARYO_UC_HOOK_MEM_WRITE = 2048;
 constexpr int KARYO_UC_HOOK_INSN = 2;
 constexpr int KARYO_UC_X86_INS_CPUID = 113;
+constexpr uint32_t KARYO_UC_CTL_SET_CPU_MODEL = (1u << 30) | (1u << 26) | 7u;
+constexpr int KARYO_UC_CPU_X86_HASWELL = 19;
 
 // Unicorn 2.1 x86 register IDs (verified from system unicorn/x86_const.py)
 constexpr int KARYO_UC_REG_CS = 11;
@@ -93,6 +95,7 @@ constexpr int KARYO_UC_REG_R14 = 112;
 constexpr int KARYO_UC_REG_R15 = 113;
 
 uc_err uc_open(unsigned int arch, unsigned int mode, uc_engine** uc);
+uc_err uc_ctl(uc_engine* uc, uint32_t control, ...);
 uc_err uc_close(uc_engine* uc);
 const char* uc_strerror(uc_err code);
 uc_err uc_mem_map(uc_engine* uc, uint64_t address, size_t size, uint32_t perms);
@@ -731,6 +734,54 @@ bool compare_emulation_outputs(Arch arch, const EmulationResult& ra, const Emula
 MicroEmulator::MicroEmulator(Arch arch) : arch_(arch) {}
 MicroEmulator::~MicroEmulator() = default;
 
+bool MicroEmulator::resolve_stack_layout(Arch arch, const EmulationOptions& opts, VA& out_base, size_t& out_size,
+                                         std::string* out_err) {
+  constexpr size_t kMinStackSize = 0x2000;
+  size_t sz = opts.stack_size;
+  if (sz == 0) {
+    sz = kDefaultStackSize;
+  } else {
+    if (sz < kMinStackSize) {
+      if (out_err) *out_err = "Invalid stack_size: must be at least 0x2000 bytes";
+      return false;
+    }
+    if (sz > std::numeric_limits<size_t>::max() - 0xFFFULL) {
+      if (out_err) *out_err = "Invalid stack_size: page-alignment overflow";
+      return false;
+    }
+    sz = (sz + 0xFFFULL) & ~0xFFFULL;
+  }
+
+  VA base = 0;
+  if (opts.stack_base_override.has_value()) {
+    base = *opts.stack_base_override & ~0xFFFULL;
+  } else if (sz <= kDefaultStackSize) {
+    base = kDefaultStackBase;
+  } else {
+    // Grow large stacks strictly below `PEImage::kSyntheticImportBase` so they never collide with
+    // synthetic IAT stubs, the return sentinel, 32-bit GDT/PEB/TEB pages, or `KUSER_SHARED_DATA`.
+    const VA large_top = PEImage::kSyntheticImportBase - 0x100000ULL;
+    constexpr VA kMinAutoStackBase = VA{16} << 20;
+    if (sz > large_top - kMinAutoStackBase) {
+      if (out_err) *out_err = "Invalid stack_size: exceeds available auto-placed stack space";
+      return false;
+    }
+    base = large_top - sz;
+  }
+
+  // Keep `base + sz` strictly below 4 GB on x86-32 (so 32-bit `TEB.StackBase` never wraps to 0)
+  // and below the top unmapped guard page on x86-64.
+  const uint64_t max_end =
+      (arch == Arch::X86) ? ((uint64_t{1} << 32) - 0x1000ULL) : (std::numeric_limits<uint64_t>::max() - 0xFFFULL);
+  if (base >= max_end || static_cast<uint64_t>(sz) > max_end - base) {
+    if (out_err) *out_err = "Invalid stack_size: stack range overflows address space";
+    return false;
+  }
+  out_base = base;
+  out_size = sz;
+  return true;
+}
+
 EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const OverlayMap* overlay,
                                        const EmulationOptions& opts) const {
   EmulationResult res;
@@ -752,11 +803,19 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
     return true;
   };
 
+  // Enable Haswell CPU model so AES-NI, PCLMULQDQ, RDTSCP, RDRAND, and BMI1/2 execute natively.
+  if (!check_uc(uc_ctl(guard.uc, KARYO_UC_CTL_SET_CPU_MODEL, KARYO_UC_CPU_X86_HASWELL), "uc_ctl(CPU_MODEL)")) {
+    return res;
+  }
+
   // Coalesce all required page-aligned [start, end) intervals before calling uc_mem_map once per
   // contiguous range (avoids thousands of per-page uc_mem_map calls on large 10+ MB PE images),
   // while tracking per-page W^X permissions so PE sections retain their actual protection bits.
-  const uint64_t stack_base = opts.stack_base_override.value_or(kDefaultStackBase);
-  const size_t stack_size = kDefaultStackSize;
+  uint64_t stack_base = 0;
+  size_t stack_size = 0;
+  if (!resolve_stack_layout(arch_, opts, stack_base, stack_size, &res.error)) {
+    return res;
+  }
   const uint64_t ret_sentinel = kRetSentinelVa;
 
   struct PermInterval {
@@ -857,10 +916,11 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       queue_map(kTebBase64, kTebPebSize);
       queue_map(kPebBase64, kTebPebSize);
     } else {
-      queue_map(kTebBase32, kTebPebSize);
-      queue_map(kPebBase32, kTebPebSize);
+      queue_map(kTebBase32, kTebPebSize32);
+      queue_map(kPebBase32, kTebPebSize32);
       queue_map(kGdtBase32, 0x1000);
     }
+    queue_perm(kKUserSharedDataVa, kKUserSharedDataSize, KARYO_UC_PROT_READ);
   }
   if (opts.stub_iat && !image.imports().empty()) {
     size_t stub_region_sz = image.imports().size() * PEImage::kSyntheticImportStride + 0x1000;
@@ -1007,7 +1067,7 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       if (!check_uc(uc_mem_write(guard.uc, kPebBase64, peb.data(), peb.size()), "uc_mem_write(PEB)")) return res;
       if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_GS_BASE, &kTebBase64), "uc_reg_write(GS_BASE)")) return res;
     } else {
-      std::vector<uint8_t> teb(kTebPebSize, 0);
+      std::vector<uint8_t> teb(kTebPebSize32, 0);
       uint32_t seh_end = std::numeric_limits<uint32_t>::max();
       uint32_t stack_top = static_cast<uint32_t>(stack_base + stack_size);
       uint32_t stack_limit = static_cast<uint32_t>(stack_base);
@@ -1019,7 +1079,7 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       std::memcpy(teb.data() + 0x18, &teb_self, 4);
       std::memcpy(teb.data() + 0x30, &peb_addr, 4);
 
-      std::vector<uint8_t> peb(kTebPebSize, 0);
+      std::vector<uint8_t> peb(kTebPebSize32, 0);
       uint32_t img_base = static_cast<uint32_t>(image.image_base());
       std::memcpy(peb.data() + 0x08, &img_base, 4);
 
@@ -1031,7 +1091,7 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       auto cs_desc = encode_x86_gdt_desc(0, 0xFFFFFU, 0x9A, 0xC);
       auto ds_desc = encode_x86_gdt_desc(0, 0xFFFFFU, 0x92, 0xC);
       auto fs_desc =
-          encode_x86_gdt_desc(static_cast<uint32_t>(kTebBase32), static_cast<uint32_t>(kTebPebSize - 1), 0x92, 0x4);
+          encode_x86_gdt_desc(static_cast<uint32_t>(kTebBase32), static_cast<uint32_t>(kTebPebSize32 - 1), 0x92, 0x4);
       std::memcpy(gdt.data() + 1 * 8, cs_desc.data(), 8);
       std::memcpy(gdt.data() + 2 * 8, ds_desc.data(), 8);
       std::memcpy(gdt.data() + 7 * 8, fs_desc.data(), 8);
@@ -1053,6 +1113,22 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       if (fs_err != KARYO_UC_ERR_OK && fs_err != KARYO_UC_ERR_ARG) {
         if (!check_uc(fs_err, "uc_reg_write(FS_BASE)")) return res;
       }
+    }
+
+    // Populate minimal read-only Windows KUSER_SHARED_DATA page before overlay writes.
+    std::vector<uint8_t> kusd(kKUserSharedDataSize, 0);
+    const uint32_t tick_mult = uint32_t{0xFA0} << 16;
+    const uint32_t nt_product_win_nt = 1u;
+    const uint32_t nt_major = 10u;
+    const uint32_t nt_minor = 0u;
+    std::memcpy(kusd.data() + 0x004, &tick_mult, 4);
+    std::memcpy(kusd.data() + 0x264, &nt_product_win_nt, 4);
+    kusd[0x268] = 1u;
+    std::memcpy(kusd.data() + 0x26C, &nt_major, 4);
+    std::memcpy(kusd.data() + 0x270, &nt_minor, 4);
+    if (!check_uc(uc_mem_write(guard.uc, kKUserSharedDataVa, kusd.data(), kusd.size()),
+                  "uc_mem_write(KUSER_SHARED_DATA)")) {
+      return res;
     }
   }
 
@@ -1515,18 +1591,24 @@ void MicroEmulator::marshal_input_case(Arch arch, const EmulationInputCase& ic, 
     for (const auto& [mva, mbytes] : ic.mem) {
       add_occupied(mva, mbytes.size());
     }
-    const VA stack_base = opts.stack_base_override.value_or(kDefaultStackBase);
-    add_occupied(stack_base, kDefaultStackSize);
+    VA stack_base = 0;
+    size_t stack_size = 0;
+    std::string stack_err;
+    if (!resolve_stack_layout(arch, opts, stack_base, stack_size, &stack_err)) {
+      throw std::invalid_argument(stack_err);
+    }
+    add_occupied(stack_base, stack_size);
     add_occupied(kRetSentinelVa, 0x1000);
     if (opts.map_teb_peb) {
       if (arch == Arch::X86_64) {
         add_occupied(kTebBase64, kTebPebSize);
         add_occupied(kPebBase64, kTebPebSize);
       } else {
-        add_occupied(kTebBase32, kTebPebSize);
-        add_occupied(kPebBase32, kTebPebSize);
+        add_occupied(kTebBase32, kTebPebSize32);
+        add_occupied(kPebBase32, kTebPebSize32);
         add_occupied(kGdtBase32, 0x1000);
       }
+      add_occupied(kKUserSharedDataVa, kKUserSharedDataSize);
     }
     std::sort(occupied.begin(), occupied.end());
 

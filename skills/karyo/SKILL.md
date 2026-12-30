@@ -273,13 +273,16 @@ snap = proj.capture_trace_snapshot(
     break_on_pc_hits=[karyo.BreakpointHitSpec(round_header_va, stop_on_hit=1)],
     max_insns=20_000_000,
     stub_iat=True,
+    stack_size=0x400000,  # optional custom stack size (default 512 KB); `snap.bp_hits` & `snap.cpuid` preserved
 )
 obs = proj.trace_observe(snap, karyo.TraceStopSpec(max_steps=5_000_000, stop_pcs=[round_end_va]), collect_builtins=True)
 # Built-in `obs.shifts` (with `.src`), `obs.mul_clusters`, `obs.pc_hit_counts`, `obs.mem_summary`, plus optional
 # `perturbations=[InjectSpec.reg(..., xor_delta=True, at_pc=...)]` for differential blinding/sensitivity checks.
+# Supports `cpuid` (honoring `snap.cpuid` with Haswell defaults) and deterministic `rdrand`/`rdseed`.
 # Fail-closed stepper: any unmodeled P-Code op, width, or `CALLOTHER` userop halts with `obs.stop_reason == "unsupported"`
-# and a diagnostic `obs.error` (never silently writing zeros). `lift_trace` returns `res.ok == False`, `res.ir is None`,
-# and `ConcreteForkOracle.eval`/`advance_to` raise `RuntimeError` (rolling back checkpoint state transactionally).
+# and a diagnostic `obs.error` (never silently writing zeros). `lift_trace(..., max_tainted_ops=...)` returns `res.ok == False`,
+# `res.ir is None` on `"unsupported"` or `"taint_budget"`, and `ConcreteForkOracle.eval`/`advance_to` raise `RuntimeError`
+# on `"unsupported"`, `"unmapped"`, `"halt"`, or missed explicit `stop_pcs`/`stop_on_write_addr` (rolling back checkpoint state).
 res = proj.lift_trace(
     snap,
     injects=[

@@ -237,3 +237,84 @@ def test_python_trace_stepper_fails_closed_on_unsupported_op(tmp_path):
     with pytest.raises(RuntimeError, match="aesenc"):
         oracle.advance_to(stop)
     assert oracle.entry_pc == CODE_BASE
+
+
+def test_python_b2b_emulator_and_trace_fixes(tmp_path):
+    # 1. InjectSpec.reg / InjectSpec.mem accept explicit `override_snapshot` kwarg.
+    inj_r = InjectSpec.reg("x", "rax", concrete_value=42, override_snapshot=False)
+    assert inj_r.override_snapshot is False
+    inj_m = InjectSpec.mem("m", 0x1000, concrete_value=7, override_snapshot=False)
+    assert inj_m.override_snapshot is False
+    inj_def = InjectSpec.reg("y", "rbx", concrete_value=9)
+    assert inj_def.override_snapshot is True
+
+    # 2. Haswell AES-NI + KUSER_SHARED_DATA + custom stack_size + preserved `snap.bp_hits`/`snap.cpuid`
+    #    + TraceLifter `cpuid`/`rdrand` + `max_tainted_ops` + ConcreteForkOracle fail-closed on fault.
+    #   0: 66 0f 3a df c1 01       aeskeygenassist xmm0, xmm1, 1
+    #   6: 8b 04 25 6c 02 fe 7f    mov eax, dword ptr [0x7FFE026C]
+    #  13: 48 81 ec 00 00 20 00    sub rsp, 0x200000
+    #  20: 48 89 04 24             mov [rsp], rax
+    #  24: 48 81 c4 00 00 20 00    add rsp, 0x200000
+    #  31: 0f a2                   cpuid
+    #  33: 0f c7 f1                rdrand ecx
+    #  36: c3                      ret
+    code = bytes([
+        0x66, 0x0F, 0x3A, 0xDF, 0xC1, 0x01,
+        0x8B, 0x04, 0x25, 0x6C, 0x02, 0xFE, 0x7F,
+        0x48, 0x81, 0xEC, 0x00, 0x00, 0x20, 0x00,
+        0x48, 0x89, 0x04, 0x24,
+        0x48, 0x81, 0xC4, 0x00, 0x00, 0x20, 0x00,
+        0x0F, 0xA2,
+        0x0F, 0xC7, 0xF1,
+        0xC3,
+    ])
+    proj = karyo.from_raw_code("x86_64", 0x140000000, CODE_BASE, code, str(tmp_path / "ws_b2b"))
+    custom_cpuid = {10: (0xAAAA0001, 0xBBBB0002, 0xCCCC0003, 0xDDDD0004)}
+
+    snap = proj.capture_trace_snapshot(
+        CODE_BASE,
+        stack_size=0x400000,
+        cpuid=custom_cpuid,
+        watch_pcs=[CODE_BASE + 6],
+        break_on_pc_hits=[BreakpointHitSpec(CODE_BASE + 31, 1)],
+    )
+    assert len(snap.bp_hits) >= 1
+    assert any(h.pc == CODE_BASE + 6 for h in snap.bp_hits)
+    assert snap.entry_pc == CODE_BASE + 31
+    assert snap.regs["rax"] == 10
+    assert (10, None) in snap.cpuid or 10 in snap.cpuid
+
+    # TraceLifter honors `snap.cpuid` and `rdrand`.
+    obs = proj.trace_observe(snap, TraceStopSpec(max_steps=10, stop_pcs=[CODE_BASE + 36]), collect_builtins=False)
+    assert obs.stop_reason == "stop_pc", obs.error
+    assert obs.final_regs["rax"] == 0xAAAA0001
+    assert obs.final_regs["rbx"] == 0xBBBB0002
+    assert obs.final_regs["rdx"] == 0xDDDD0004
+    assert obs.final_regs["rcx"] != 0
+
+    # `max_tainted_ops` fails fast with `taint_budget`.
+    loop_code = bytes([0x48, 0x83, 0xC0, 0x01, 0x48, 0x83, 0xF0, 0x55, 0xEB, 0xF6])
+    proj_loop = karyo.from_raw_code("x86_64", 0x140000000, CODE_BASE, loop_code, str(tmp_path / "ws_loop"))
+    sl = proj_loop.capture_trace_snapshot(CODE_BASE, regs={"rax": 1}, stop_va=CODE_BASE, max_insns=0)
+    res_bud = proj_loop.lift_trace(
+        sl,
+        injects=[InjectSpec.reg("x", "rax")],
+        captures=[CaptureSpec.reg("out", "rax")],
+        stop=TraceStopSpec(max_steps=50000),
+        max_tainted_ops=8,
+    )
+    assert not res_bud.ok
+    assert res_bud.stop_reason == "taint_budget"
+    assert res_bud.ir is None
+
+    # ConcreteForkOracle fails closed when explicit stop_pc is never reached within max_steps.
+    oracle = proj_loop.concrete_oracle(sl)
+    with pytest.raises(RuntimeError, match="max_steps"):
+        oracle.eval([], [CaptureSpec.reg("out", "rax")], TraceStopSpec(max_steps=5, stop_pcs=[CODE_BASE + 99]))
+
+    # Function.emulate forwards `stack_size`, and invalid `stack_size` raises in `capture_trace_snapshot`.
+    fn = proj.add_function(CODE_BASE, name="aes_kusd")
+    emu_fn = fn.emulate(stack_size=0x400000, cpuid=custom_cpuid)
+    assert emu_fn.halted_cleanly
+    with pytest.raises(RuntimeError, match="stack_size"):
+        proj.capture_trace_snapshot(CODE_BASE, stack_size=0x1000)

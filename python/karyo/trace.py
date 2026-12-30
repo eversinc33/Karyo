@@ -64,6 +64,7 @@ class TraceSnapshot:
         regs: Optional[Dict[str, int]] = None,
         memory: Optional[OverlayMap] = None,
         tags: Optional[Dict[str, int]] = None,
+        cpuid: Optional[Dict[Union[int, Tuple[int, int]], Sequence[int]]] = None,
     ):
         if handle is not None:
             self._handle = handle
@@ -77,6 +78,8 @@ class TraceSnapshot:
                 h.memory = memory._handle if isinstance(memory, OverlayMap) else memory
             if tags is not None:
                 h.tags = {str(k): int(v) for k, v in tags.items()}
+            if cpuid is not None:
+                h.cpuid = cpuid
             self._handle = h
 
     @classmethod
@@ -133,6 +136,18 @@ class TraceSnapshot:
     @tags.setter
     def tags(self, value: Dict[str, int]) -> None:
         self._handle.tags = {str(k): int(v) for k, v in value.items()}
+
+    @property
+    def cpuid(self) -> Dict[Any, Tuple[int, int, int, int]]:
+        return dict(self._handle.cpuid)
+
+    @cpuid.setter
+    def cpuid(self, value: Dict[Union[int, Tuple[int, int]], Sequence[int]]) -> None:
+        self._handle.cpuid = value
+
+    @property
+    def bp_hits(self) -> Tuple[Any, ...]:
+        return tuple(self._handle.bp_hits)
 
     def reg(self, name: str) -> Optional[int]:
         """Look up a register value by name (case-insensitive fallback)."""
@@ -214,6 +229,7 @@ class InjectSpec:
         bit_width: int = 64,
         concrete_value: Optional[int] = None,
         *,
+        override_snapshot: Optional[bool] = None,
         at_step: int = 0,
         at_pc: Optional[int] = None,
         at_pc_hit: int = 1,
@@ -226,7 +242,7 @@ class InjectSpec:
             reg_name=str(reg_name),
             bit_width=int(bit_width),
             concrete_value=int(concrete_value) if concrete_value is not None else None,
-            override_snapshot=concrete_value is not None,
+            override_snapshot=override_snapshot,
             at_step=int(at_step),
             at_pc=int(at_pc) if at_pc is not None else None,
             at_pc_hit=int(at_pc_hit),
@@ -241,6 +257,7 @@ class InjectSpec:
         bit_width: int = 64,
         concrete_value: Optional[int] = None,
         *,
+        override_snapshot: Optional[bool] = None,
         at_step: int = 0,
         at_pc: Optional[int] = None,
         at_pc_hit: int = 1,
@@ -253,7 +270,7 @@ class InjectSpec:
             addr=int(addr),
             bit_width=int(bit_width),
             concrete_value=int(concrete_value) if concrete_value is not None else None,
-            override_snapshot=concrete_value is not None,
+            override_snapshot=override_snapshot,
             at_step=int(at_step),
             at_pc=int(at_pc) if at_pc is not None else None,
             at_pc_hit=int(at_pc_hit),

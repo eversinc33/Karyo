@@ -6,8 +6,10 @@
 #include <opcodes.hh>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 
@@ -206,9 +208,58 @@ uint32_t apply_inject_now(Arch arch, const InjectSpec& inj, llvm::Value* sym_arg
   return 1;
 }
 
+constexpr uint32_t pack_le4(const char s[5]) {
+  return static_cast<uint32_t>(static_cast<uint8_t>(s[0])) | (static_cast<uint32_t>(static_cast<uint8_t>(s[1])) << 8) |
+         (static_cast<uint32_t>(static_cast<uint8_t>(s[2])) << 16) |
+         (static_cast<uint32_t>(static_cast<uint8_t>(s[3])) << 24);
+}
+
+std::array<uint32_t, 4> default_x86_cpuid(uint32_t leaf, uint32_t subleaf) {
+  constexpr uint32_t kExtBase = uint32_t{1} << 31;
+  switch (leaf) {
+    case 0u:
+      return {0x0Du, pack_le4("Genu"), pack_le4("ntel"), pack_le4("ineI")};
+    case 1u: {
+      // Haswell signature + SSE3/PCLMULQDQ/SSSE3/SSE4.1/SSE4.2/MOVBE/POPCNT/AES-NI/XSAVE/OSXSAVE/AVX/F16C/RDRAND.
+      constexpr uint32_t kEax = (0x3u << 16) | (0x6u << 8) | 0xC3u;
+      constexpr uint32_t kEbx = (0x10u << 16) | (0x8u << 8);
+      constexpr uint32_t kEcx = (1u << 0) | (1u << 1) | (1u << 9) | (1u << 12) | (1u << 13) | (1u << 19) | (1u << 20) |
+                                (1u << 22) | (1u << 23) | (1u << 25) | (1u << 26) | (1u << 27) | (1u << 28) |
+                                (1u << 29) | (1u << 30);
+      constexpr uint32_t kEdx = (1u << 0) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 8) | (1u << 11) | (1u << 15) |
+                                (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26);
+      return {kEax, kEbx, kEcx, kEdx};
+    }
+    case 7u:
+      if (subleaf == 0u) {
+        // FSGSBASE / BMI1 / AVX2 / SMEP / BMI2 / ERMS / RDSEED.
+        constexpr uint32_t kEbx = (1u << 0) | (1u << 3) | (1u << 5) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 18);
+        return {0u, kEbx, 0u, 0u};
+      }
+      return {0u, 0u, 0u, 0u};
+    case kExtBase:
+      return {kExtBase | 8u, 0u, 0u, 0u};
+    case kExtBase | 1u: {
+      // LAHF_LM / LZCNT (ECX), SYSCALL / NX / RDTSCP / LM (EDX).
+      constexpr uint32_t kEcx = (1u << 0) | (1u << 5);
+      constexpr uint32_t kEdx = (1u << 11) | (1u << 20) | (1u << 27) | (1u << 29);
+      return {0u, 0u, kEcx, kEdx};
+    }
+    default:
+      return {0u, 0u, 0u, 0u};
+  }
+}
+
+uint64_t deterministic_rdrand_u64(uint64_t step, VA pc, bool is_rdseed) {
+  std::seed_seq seq{static_cast<uint32_t>(step), static_cast<uint32_t>(step >> 32), static_cast<uint32_t>(pc),
+                    static_cast<uint32_t>(pc >> 32), static_cast<uint32_t>(is_rdseed ? 2u : 1u)};
+  std::mt19937_64 rng(seq);
+  return rng();
+}
+
 StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMemory& mem, RegFile& regs, VA start_pc,
                                 const TraceStopSpec& stop, ObserverState* observer, TaintState* taint,
-                                StepperHooks* hooks) {
+                                StepperHooks* hooks, const CpuidMap* cpuid) {
   const auto t_start = std::chrono::steady_clock::now();
 
   StepperResult res;
@@ -731,6 +782,7 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
                       (void)write_vn_bytes(skipped.out, dst_out_buf, regs, uniq_mem.data(), mem, arch);
                     }
                     taint->write_varnode_val(skipped.out, sel);
+                    taint->note_tainted_op();
                     idx = insn.op_end;
                     break;
                   }
@@ -853,7 +905,76 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
               }
             }
 
-            if (uname == "rdtsc" || uname == "rdtscp" || uname == "RDTSC" || uname == "RDTSCP") {
+            if (uname == "cpuid" || uname == "CPUID") {
+              const uint8_t rw = (arch == Arch::X86_64) ? 8 : 4;
+              const uint64_t rcx_off = (arch == Arch::X86_64) ? 0x08ULL : 0x04ULL;
+              const uint64_t rdx_off = (arch == Arch::X86_64) ? 0x10ULL : 0x08ULL;
+              const uint64_t rbx_off = (arch == Arch::X86_64) ? 0x18ULL : 0x0CULL;
+              const uint32_t leaf = static_cast<uint32_t>(regs.read_u64(0x00ULL, 4));
+              const uint32_t subleaf = static_cast<uint32_t>(regs.read_u64(rcx_off, 4));
+              if (taint) {
+                const bool eax_t = taint->is_reg_tainted(0x00ULL, 4);
+                const bool ecx_t = taint->is_reg_tainted(rcx_off, 4);
+                if (eax_t || ecx_t) {
+                  if (eax_t) {
+                    uint8_t lb[4]{};
+                    store_le_u64(lb, 4, leaf);
+                    llvm::Value* sym_eax = taint->read_reg_val(0x00ULL, 4, lb);
+                    taint->record_tainted_branch(steps, insn.va, true, sym_eax, "cpuid_input", leaf);
+                  }
+                  if (ecx_t) {
+                    uint8_t sb[4]{};
+                    store_le_u64(sb, 4, subleaf);
+                    llvm::Value* sym_ecx = taint->read_reg_val(rcx_off, 4, sb);
+                    taint->record_tainted_branch(steps, insn.va, true, sym_ecx, "cpuid_input", subleaf);
+                  }
+                  if (taint->branch_policy() == BranchPolicy::StopOnSymBranch) {
+                    pc = insn.va;
+                    stop_reason = "sym_branch";
+                    faulted = true;
+                    break;
+                  }
+                }
+              }
+              std::array<uint32_t, 4> vals = default_x86_cpuid(leaf, subleaf);
+              if (cpuid != nullptr && !cpuid->empty()) {
+                if (auto hit = lookup_cpuid(*cpuid, leaf, subleaf)) {
+                  vals = *hit;
+                }
+              }
+              regs.write_u64(0x00ULL, rw, vals[0]);
+              regs.write_u64(rbx_off, rw, vals[1]);
+              regs.write_u64(rcx_off, rw, vals[2]);
+              regs.write_u64(rdx_off, rw, vals[3]);
+              if (taint) {
+                taint->clear_reg_taint(0x00ULL, rw);
+                taint->clear_reg_taint(rbx_off, rw);
+                taint->clear_reg_taint(rcx_off, rw);
+                taint->clear_reg_taint(rdx_off, rw);
+              }
+            } else if ((uname == "rdrand" || uname == "rdseed") && op.has_output &&
+                       (op.out.size == 2 || op.out.size == 4 || op.out.size == 8)) {
+              const uint64_t rv = deterministic_rdrand_u64(steps, insn.va, uname == "rdseed");
+              store_le_u64(out_buf, op.out.size, rv);
+              if (const VnStatus wst = write_vn_bytes(op.out, out_buf, regs, uniq_mem.data(), mem, arch);
+                  wst != VnStatus::Ok) {
+                fail_vn_status(wst, insn.va, op);
+                break;
+              }
+              // On x86-64, 32-bit GPR writes (`rdrand r32` / `rdseed r32`) zero-extend the upper
+              // 32 bits of the parent 64-bit register (SLEIGH omits a trailing `INT_ZEXT`).
+              if (arch == Arch::X86_64 && TaintState::is_x64_gpr32_reg_vn(op.out)) {
+                regs.write_u64(op.out.offset + 4, 4, 0);
+                if (taint) taint->clear_reg_taint(op.out.offset + 4, 4);
+              }
+            } else if ((uname == "rdrandIsValid" || uname == "rdseedIsValid") && op.has_output && op.out.size == 1) {
+              out_buf[0] = 1;
+              if (const VnStatus wst = write_vn_bytes(op.out, out_buf, regs, uniq_mem.data(), mem, arch);
+                  wst != VnStatus::Ok) {
+                fail_vn_status(wst, insn.va, op);
+                break;
+              }
+            } else if (uname == "rdtsc" || uname == "rdtscp" || uname == "RDTSC" || uname == "RDTSCP") {
               const uint64_t tsc = 0x10000ULL + steps * 16ULL;
               if (op.has_output) {
                 if (op.out.size > 8) {
@@ -1024,6 +1145,13 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
           }
         }
 
+        if (!faulted && taint && taint->exceeded_taint_budget()) {
+          pc = insn.va;
+          stop_reason = "taint_budget";
+          res.error = "TraceLifter: exceeded max_tainted_ops budget (" + std::to_string(taint->max_tainted_ops()) +
+                      ") at " + format_hex_va(insn.va);
+          faulted = true;
+        }
         if (faulted) break;
       }
 
@@ -1143,7 +1271,7 @@ TraceObservationReport TraceLifter::observe(const TraceSnapshot& snap, const Tra
 
   trace_detail::StepperResult sr =
       trace_detail::run_trace_stepper(arch_, cache_->impl(), mem, regs, start_pc, stop, need_obs ? &obs : nullptr,
-                                      /*taint=*/nullptr, use_hooks ? &hooks : nullptr);
+                                      /*taint=*/nullptr, use_hooks ? &hooks : nullptr, &snap.cpuid);
   if (!hooks.inject_error.empty()) {
     throw std::runtime_error("TraceLifter::observe: " + hooks.inject_error);
   }

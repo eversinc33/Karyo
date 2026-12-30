@@ -331,6 +331,7 @@ class Project:
         capture_read_regs: bool = False,
         fast_forward: bool = False,
         break_on_pc_hits: Optional[Sequence[Any]] = None,
+        stack_size: Optional[int] = None,
     ) -> EmulationResult:
         va = self._resolve_va(va_or_fn)
         ov_handle = overlay._handle if overlay is not None else None
@@ -361,6 +362,7 @@ class Project:
             bool(capture_read_regs),
             bool(fast_forward),
             list(break_on_pc_hits) if break_on_pc_hits is not None else None,
+            int(stack_size) if stack_size is not None else None,
         )
 
     def capture_trace_snapshot(
@@ -376,6 +378,7 @@ class Project:
         stub_iat: bool = False,
         map_teb_peb: bool = True,
         stack_base_override: Optional[int] = None,
+        stack_size: Optional[int] = None,
         break_on_pcs: Optional[Sequence[int]] = None,
         break_on_pc_hits: Optional[Sequence[Any]] = None,
         watch_pcs: Optional[Sequence[int]] = None,
@@ -406,6 +409,7 @@ class Project:
             cpuid,
             protect_ranges,
             None,
+            int(stack_size) if stack_size is not None else None,
         )
         return TraceSnapshot(native_snap)
 
@@ -454,6 +458,7 @@ class Project:
         event_mask: int = 0,
         watch_pcs: Optional[Sequence[int]] = None,
         on_event: Optional[Callable[[Any], None]] = None,
+        max_tainted_ops: int = 0,
     ) -> TraceLiftResult:
         """Run lazy-taint symbolic trace slicing on `snapshot`, returning a `!karyo.trace_slice` `LiftedIR`."""
         snap_handle = snapshot._handle if isinstance(snapshot, TraceSnapshot) else snapshot
@@ -466,6 +471,7 @@ class Project:
         opts.optimize_ir = bool(optimize_ir)
         opts.function_name = str(function_name)
         opts.collect_builtin_observers = bool(collect_builtin_observers)
+        opts.max_tainted_ops = int(max_tainted_ops)
         if event_mask != 0 or watch_pcs is not None:
             obs = _native.TraceObserverSpec()
             obs.event_mask = int(event_mask)

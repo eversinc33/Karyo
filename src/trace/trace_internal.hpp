@@ -276,7 +276,7 @@ struct TaintedByte {
 class TaintState {
  public:
   TaintState(Arch arch, llvm::LLVMContext& ctx, llvm::Module& mod, llvm::Function* fn, BranchPolicy branch_policy,
-             MemoryTaintPolicy mem_policy);
+             MemoryTaintPolicy mem_policy, uint64_t max_tainted_ops = 0);
   ~TaintState();
 
   llvm::IRBuilder<>& builder();
@@ -318,7 +318,15 @@ class TaintState {
   llvm::Value* read_capture(const CaptureSpec& cap, const RegFile& regs, const PagedMemory& mem,
                             PCodeTraceCache::Impl& cache);
 
+  static bool is_x64_gpr32_reg_vn(const FlatVarnode& vn) {
+    return vn.space == VarnodeSpace::Register && vn.size == 4 &&
+           (vn.offset <= 0x38ULL || (vn.offset >= 0x80ULL && vn.offset <= 0xB8ULL)) && ((vn.offset & 7ULL) == 0);
+  }
+
   uint64_t tainted_ops_emitted() const { return tainted_ops_emitted_; }
+  uint64_t max_tainted_ops() const { return max_tainted_ops_; }
+  void note_tainted_op(uint64_t n = 1) { tainted_ops_emitted_ += n; }
+  bool exceeded_taint_budget() const { return max_tainted_ops_ > 0 && tainted_ops_emitted_ > max_tainted_ops_; }
   uint64_t tainted_mem_addrs() const { return tainted_mem_addrs_; }
   const std::vector<TaintedBranchSite>& tainted_branches() const { return tainted_branches_; }
   const std::vector<llvm::Value*>& guard_conditions() const { return guard_conditions_; }
@@ -345,6 +353,7 @@ class TaintState {
   std::unordered_map<VA, TaintedByte> mem_bytes_;
 
   uint64_t tainted_ops_emitted_ = 0;
+  uint64_t max_tainted_ops_ = 0;
   uint64_t tainted_mem_addrs_ = 0;
   std::vector<TaintedBranchSite> tainted_branches_;
   std::vector<llvm::Value*> guard_conditions_;
@@ -389,7 +398,7 @@ struct StepperResult {
 /// Shared concrete / lazy-taint P-Code trace stepper (implemented in stepper.cpp).
 StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMemory& mem, RegFile& regs, VA start_pc,
                                 const TraceStopSpec& stop, ObserverState* observer, TaintState* taint,
-                                StepperHooks* hooks = nullptr);
+                                StepperHooks* hooks = nullptr, const CpuidMap* cpuid = nullptr);
 
 }  // namespace karyo::trace_detail
 

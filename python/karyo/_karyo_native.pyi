@@ -140,6 +140,7 @@ class EmulationOptions:
     snapshot_ranges: List[Tuple[int, int]]
     map_teb_peb: bool
     stack_base_override: Optional[int]
+    stack_size: int
     watch_write_ranges: List[Tuple[int, int]]
     max_write_events: int
     watch_read_ranges: List[Tuple[int, int]]
@@ -1012,6 +1013,7 @@ class TraceLiftOptions:
     function_name: str
     collect_builtin_observers: bool
     observer: TraceObserverSpec
+    max_tainted_ops: int
     def __init__(self) -> None: ...
 
 
@@ -1054,6 +1056,8 @@ class TraceSnapshot:
     regs: Dict[str, int]
     memory: OverlayMap
     tags: Dict[str, int]
+    cpuid: Dict[Any, Any]
+    bp_hits: Final[Tuple[BreakpointHit, ...]]
     def __init__(self) -> None: ...
     def clone(self) -> TraceSnapshot: ...
     @staticmethod
@@ -1243,6 +1247,7 @@ class Project:
         capture_read_regs: bool = False,
         fast_forward: bool = False,
         break_on_pc_hits: Optional[Sequence[Any]] = None,
+        stack_size: Optional[int] = None,
     ) -> EmulationResult: ...
     def capture_trace_snapshot(
         self,
@@ -1264,6 +1269,7 @@ class Project:
         cpuid: Optional[Dict[Union[int, Tuple[int, int]], Sequence[int]]] = None,
         protect_ranges: Optional[Sequence[Tuple[int, int, str]]] = None,
         options: Optional[EmulationOptions] = None,
+        stack_size: Optional[int] = None,
     ) -> TraceSnapshot: ...
     def trace_observe(
         self,

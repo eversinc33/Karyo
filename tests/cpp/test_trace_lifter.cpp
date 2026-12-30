@@ -727,15 +727,26 @@ TEST(TraceLifter, FailClosedOnUnsupportedCallotherNeverZeros) {
     EXPECT_EQ(obs.final_regs.at("rax"), 9ULL);
   }
 
-  // 4) `cpuid` must report "unsupported" (not silently zero a pointer and fault with "unmapped").
+  // 4) `cpuid` executes cleanly via canonical userop (both Haswell defaults and custom `snap.cpuid`
+  //    overrides) instead of faulting on SLEIGH's synthetic RAM pointer.
   {
     std::vector<uint8_t> code = {0x0F, 0xA2, 0x90};
     auto snap = make_raw_x64_snapshot(code, {{"rax", 0}, {"rbx", 0x1234}});
     TraceLifter lifter(Arch::X86_64);
     auto obs = lifter.observe(snap, TraceStopSpec{10, {kCodeBase + 2}, 1, std::nullopt, 1}, {}, false);
-    EXPECT_EQ(obs.stop_reason, "unsupported");
-    EXPECT_EQ(obs.final_pc, kCodeBase);
-    EXPECT_NE(obs.error.find("cpuid"), std::string::npos) << obs.error;
+    EXPECT_EQ(obs.stop_reason, "stop_pc");
+    EXPECT_EQ(obs.final_regs.at("rbx"), 0x756E6547ULL);  // "Genu"
+    EXPECT_EQ(obs.final_regs.at("rdx"), 0x49656E69ULL);  // "ineI"
+    EXPECT_EQ(obs.final_regs.at("rcx"), 0x6C65746EULL);  // "ntel"
+
+    snap.cpuid[CpuidKey{1, std::nullopt}] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+    snap.regs["rax"] = 1;
+    auto obs2 = lifter.observe(snap, TraceStopSpec{10, {kCodeBase + 2}, 1, std::nullopt, 1}, {}, false);
+    EXPECT_EQ(obs2.stop_reason, "stop_pc");
+    EXPECT_EQ(obs2.final_regs.at("rax"), 0x11111111ULL);
+    EXPECT_EQ(obs2.final_regs.at("rbx"), 0x22222222ULL);
+    EXPECT_EQ(obs2.final_regs.at("rcx"), 0x33333333ULL);
+    EXPECT_EQ(obs2.final_regs.at("rdx"), 0x44444444ULL);
   }
 }
 
@@ -885,6 +896,229 @@ TEST(TraceLifter, X87ExtendedPrecisionAndPureUseropEquivalence) {
     std::vector<std::vector<uint64_t>> ir_args = {{0x1122334455667788ULL}, {0xFFEEDDCCBBAA9988ULL}};
     auto vr = verify_trace_slice_against_oracle(*res.module, oracle, cases, opts.captures, opts.stop, ir_args);
     EXPECT_TRUE(vr.passed) << vr.reason;
+  }
+}
+
+TEST(TraceLifter, EmulatorHaswellKUserSharedDataStackSizeAndTraceFixes) {
+  // 1) MicroEmulator Haswell CPU model executes AES-NI (`aeskeygenassist`, `aesenc`), `rdtscp`,
+  //    and `rdrand`, maps read-only `KUSER_SHARED_DATA` (`0x7FFE0000`), and supports large `stack_size`.
+  {
+    //   0: 66 0f 3a df c1 01       aeskeygenassist xmm0, xmm1, 1
+    //   6: 66 0f 38 dc c1          aesenc xmm0, xmm1
+    //  11: 0f 01 f9                rdtscp
+    //  14: 0f c7 f0                rdrand eax
+    //  17: 8b 04 25 6c 02 fe 7f    mov eax, dword ptr [0x7FFE026C] (NtMajorVersion == 10)
+    //  24: 48 81 ec 00 00 20 00    sub rsp, 0x200000 (2 MB stack probe!)
+    //  31: 48 89 04 24             mov [rsp], rax
+    //  35: 48 8b 04 24             mov rax, [rsp]
+    //  39: 48 81 c4 00 00 20 00    add rsp, 0x200000
+    //  46: c3                      ret
+    std::vector<uint8_t> code = {
+        0x66, 0x0F, 0x3A, 0xDF, 0xC1, 0x01, 0x66, 0x0F, 0x38, 0xDC, 0xC1, 0x0F, 0x01, 0xF9, 0x0F, 0xC7,
+        0xF0, 0x8B, 0x04, 0x25, 0x6C, 0x02, 0xFE, 0x7F, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x20, 0x00, 0x48,
+        0x89, 0x04, 0x24, 0x48, 0x8B, 0x04, 0x24, 0x48, 0x81, 0xC4, 0x00, 0x00, 0x20, 0x00, 0xC3,
+    };
+    auto ws_dir = std::filesystem::temp_directory_path() / "karyo_test_emu_haswell_kusd";
+    std::filesystem::remove_all(ws_dir);
+    auto proj = Project::from_raw_code(Arch::X86_64, 0x140000000ULL, kCodeBase, code, ws_dir.string());
+
+    // Default stack (512 KB) overflows on 2 MB frame; explicit `stack_size = 0x400000` succeeds!
+    EmulationOptions small_opts;
+    auto small_res = proj->emulate_function(kCodeBase, nullptr, small_opts);
+    EXPECT_FALSE(small_res.halted_cleanly);
+
+    EmulationOptions big_opts;
+    big_opts.stack_size = 0x400000;
+    big_opts.watch_pcs = {kCodeBase + 17};
+    auto big_res = proj->emulate_function(kCodeBase, nullptr, big_opts);
+    ASSERT_TRUE(big_res.halted_cleanly) << big_res.error;
+    EXPECT_EQ(big_res.final_regs.at("rax"), 10ULL);
+
+    // `capture_trace_snapshot` preserves `bp_hits`, `cpuid`, `KUSER_SHARED_DATA`, and large stack!
+    big_opts.cpuid[CpuidKey{1, std::nullopt}] = {0x1234u, 0x5678u, 0x9ABCu, 0xDEF0u};
+    auto snap = proj->capture_trace_snapshot(kCodeBase, nullptr, big_opts);
+    EXPECT_EQ(snap.bp_hits.size(), 1u);
+    EXPECT_EQ(snap.bp_hits[0].pc, kCodeBase + 17);
+    EXPECT_EQ(snap.cpuid.size(), 1u);
+    auto kusd_ver = snap.memory.read(MicroEmulator::kKUserSharedDataVa + 0x26C, 4);
+    ASSERT_TRUE(kusd_ver.has_value());
+    uint32_t ver = 0;
+    std::memcpy(&ver, kusd_ver->data(), 4);
+    EXPECT_EQ(ver, 10u);
+
+    // Negative: invalid tiny stack_size fails closed.
+    EmulationOptions bad_opts;
+    bad_opts.stack_size = 0x1000;
+    auto bad_res = proj->emulate_function(kCodeBase, nullptr, bad_opts);
+    EXPECT_FALSE(bad_res.halted_cleanly);
+    EXPECT_FALSE(bad_res.error.empty());
+  }
+
+  // 2) `TraceLifter` handles `rdrand` / `rdseed` cleanly (setting CF=1 so retry loops terminate).
+  {
+    //   0: 0f c7 f0    rdrand eax
+    //   3: 73 fb       jnc 0 (must NOT loop because rdrandIsValid == 1 -> CF == 1)
+    //   5: 0f c7 f9    rdseed ecx
+    //   8: 73 fb       jnc 5
+    //  10: 90          nop
+    std::vector<uint8_t> code = {0x0F, 0xC7, 0xF0, 0x73, 0xFB, 0x0F, 0xC7, 0xF9, 0x73, 0xFB, 0x90};
+    auto snap = make_raw_x64_snapshot(code, {{"rax", 0}, {"rcx", 0}});
+    TraceLifter lifter(Arch::X86_64);
+    auto obs = lifter.observe(snap, TraceStopSpec{20, {kCodeBase + 10}, 1, std::nullopt, 1}, {}, false);
+    EXPECT_EQ(obs.stop_reason, "stop_pc") << obs.error;
+    EXPECT_EQ(obs.steps_executed, 4u);
+    EXPECT_NE(obs.final_regs.at("rax"), 0ULL);
+    EXPECT_NE(obs.final_regs.at("rcx"), 0ULL);
+  }
+
+  // 3) `ConcreteForkOracle`: fails closed on `"unmapped"`, `"halt"`, and missed explicit `stop_pcs`,
+  //    and masks `CaptureKind::Mem` `cap.addr` on x86-32.
+  {
+    //   0: 48 8b 00    mov rax, [rax]  (unmapped when rax == 0xDEAD0000)
+    //   3: f4          hlt
+    //   4: 90          nop
+    std::vector<uint8_t> code = {0x48, 0x8B, 0x00, 0xF4, 0x90};
+    auto snap = make_raw_x64_snapshot(code, {{"rax", kDataBase}}, std::vector<uint8_t>(64, 0x42));
+    ConcreteForkOracle oracle(Arch::X86_64, snap);
+    TraceStopSpec stop_end{10, {kCodeBase + 4}, 1, std::nullopt, 1};
+    // Hits `hlt` before `stop_pc`: must throw!
+    EXPECT_THROW(oracle.eval({}, {CaptureSpec{"r", CaptureKind::Reg, "rax", 0, 64}}, stop_end), std::runtime_error);
+    // Unmapped read: must throw!
+    EXPECT_THROW(oracle.eval({InjectSpec{"bad", InjectKind::Reg, "rax", 0, 64, 0xDEAD0000ULL, true}},
+                             {CaptureSpec{"r", CaptureKind::Reg, "rax", 0, 64}}, stop_end),
+                 std::runtime_error);
+    // Explicit `stop_pc` not reached within `max_steps=1`: must throw!
+    TraceStopSpec stop_short{1, {kCodeBase + 4}, 1, std::nullopt, 1};
+    EXPECT_THROW(oracle.eval({}, {CaptureSpec{"r", CaptureKind::Reg, "rax", 0, 64}}, stop_short), std::runtime_error);
+    // `advance_to` rollback on halt:
+    EXPECT_THROW(oracle.advance_to(stop_end), std::runtime_error);
+    EXPECT_EQ(oracle.entry_pc(), kCodeBase);
+
+    // x86-32 `CaptureKind::Mem` address masking: high 32 bits must be masked away.
+    TraceSnapshot s32;
+    s32.arch = Arch::X86;
+    s32.entry_pc = 0x00401000ULL;
+    s32.regs["eip"] = 0x00401000ULL;
+    s32.memory.add_region(0x00401000ULL, {0x90, 0x90}, MemoryMutability::Constant, ".text");
+    s32.memory.add_region(0x00500000ULL, {0x78, 0x56, 0x34, 0x12}, MemoryMutability::Mutable, ".data");
+    ConcreteForkOracle o32(Arch::X86, s32);
+    auto out32 = o32.eval({}, {CaptureSpec{"m", CaptureKind::Mem, "", 0xFFFFFFFF00500000ULL, 32}},
+                          TraceStopSpec{5, {0x00401001ULL}, 1, std::nullopt, 1});
+    EXPECT_EQ(out32.at("m"), 0x12345678ULL);
+  }
+
+  // 4) `TraceLiftOptions::max_tainted_ops` fails fast with `stop_reason == "taint_budget"`.
+  {
+    //   0: 48 83 c0 01    add rax, 1
+    //   4: 48 83 f0 55    xor rax, 0x55
+    //   8: 48 0f af c0    imul rax, rax
+    //  12: eb f2          jmp 0 (tight loop)
+    std::vector<uint8_t> code = {0x48, 0x83, 0xC0, 0x01, 0x48, 0x83, 0xF0, 0x55, 0x48, 0x0F, 0xAF, 0xC0, 0xEB, 0xF2};
+    auto snap = make_raw_x64_snapshot(code, {{"rax", 7}});
+    TraceLifter lifter(Arch::X86_64);
+    TraceLiftOptions opts;
+    opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 7, false});
+    opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rax", 0, 64});
+    opts.stop.max_steps = 100000;
+    opts.max_tainted_ops = 10;
+    auto res = lifter.lift_trace(snap, opts);
+    EXPECT_FALSE(res.ok);
+    EXPECT_EQ(res.stop_reason, "taint_budget");
+    EXPECT_EQ(res.module, nullptr);
+    EXPECT_GT(res.stats.tainted_ops_emitted, 10u);
+    EXPECT_LT(res.stats.steps_executed, 100u);
+
+    // AssertGuard tight tainted-branch loop (`test rax, rax; jz 0`) must also trip `taint_budget`.
+    std::vector<uint8_t> br_loop = {0x48, 0x85, 0xC0, 0x74, 0xFB};
+    auto snap_br = make_raw_x64_snapshot(br_loop, {{"rax", 0}});
+    TraceLiftOptions br_opts;
+    br_opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 0, false});
+    br_opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rax", 0, 64});
+    br_opts.branch_policy = BranchPolicy::AssertGuard;
+    br_opts.stop.max_steps = 500;
+    br_opts.max_tainted_ops = 20;
+    auto br_res = lifter.lift_trace(snap_br, br_opts);
+    EXPECT_FALSE(br_res.ok);
+    EXPECT_EQ(br_res.stop_reason, "taint_budget");
+    EXPECT_EQ(br_res.module, nullptr);
+  }
+
+  // 5) Adversarial regressions:
+  //    (a) x86-32 `KUSER_SHARED_DATA` (`0x7FFE0000`) is read-only and disjoint from 32-bit TEB (`0x7FFDF000`).
+  //    (b) x86-64 `rdrand eax` / `rdrand r8d` zero-extend upper 32 bits (both concrete & symbolic taint).
+  //    (c) Tainted `EAX` feeding `cpuid` enforces `AssertGuard` and `StopOnSymBranch`.
+  //    (d) `resolve_stack_layout`: large 32 MB stack stays below `kSyntheticImportBase`; x86-32 wrap fails closed;
+  //        `capture_trace_snapshot` throws on invalid `stack_size`.
+  {
+    // (a) x86-32 write to 0x7FFE0000 must fault (read-only), not alias fs:[0x1000].
+    //   mov dword ptr [0x7FFE0000], 0x12345678; ret
+    std::vector<uint8_t> x32_w = {0xC7, 0x05, 0x00, 0x00, 0xFE, 0x7F, 0x78, 0x56, 0x34, 0x12, 0xC3};
+    auto ws32 = std::filesystem::temp_directory_path() / "karyo_test_x32_kusd_ro";
+    std::filesystem::remove_all(ws32);
+    auto p32 = Project::from_raw_code(Arch::X86, 0x00400000ULL, 0x00401000ULL, x32_w, ws32.string());
+    EmulationOptions o32;
+    auto r32 = p32->emulate_function(0x00401000ULL, nullptr, o32);
+    EXPECT_FALSE(r32.halted_cleanly);
+
+    // (d) x86-32 4 GB wrap (`0xFFFF0000 + 0x10000`) must fail closed; 32 MB stack stays below kSyntheticImportBase.
+    VA sb = 0;
+    size_t ss = 0;
+    EmulationOptions wrap_opts;
+    wrap_opts.stack_base_override = 0xFFFF0000ULL;
+    wrap_opts.stack_size = 0x10000;
+    EXPECT_FALSE(MicroEmulator::resolve_stack_layout(Arch::X86, wrap_opts, sb, ss));
+
+    EmulationOptions huge_opts;
+    huge_opts.stack_size = 0x2000000;  // 32 MB
+    ASSERT_TRUE(MicroEmulator::resolve_stack_layout(Arch::X86_64, huge_opts, sb, ss));
+    EXPECT_LE(sb + ss, PEImage::kSyntheticImportBase);
+
+    EmulationOptions tiny_opts;
+    tiny_opts.stack_size = 0x1000;
+    EXPECT_THROW(p32->capture_trace_snapshot(0x00401000ULL, nullptr, tiny_opts), std::invalid_argument);
+
+    // (b) x86-64 `rdrand eax; rdrand r8d; shr rax, 32; nop` zeroes upper 32 bits & clears upper taint.
+    //   0: 0f c7 f0          rdrand eax
+    //   3: 41 0f c7 f0       rdrand r8d
+    //   7: 48 c1 e8 20       shr rax, 32
+    //  11: 90                nop
+    std::vector<uint8_t> rdr = {0x0F, 0xC7, 0xF0, 0x41, 0x0F, 0xC7, 0xF0, 0x48, 0xC1, 0xE8, 0x20, 0x90};
+    auto sr = make_raw_x64_snapshot(rdr, {{"rax", 0x1122334455667788ULL}, {"r8", 0xDEADBEEF12345678ULL}});
+    TraceLifter lifter(Arch::X86_64);
+    auto obs_r = lifter.observe(sr, TraceStopSpec{10, {kCodeBase + 11}, 1, std::nullopt, 1}, {}, false);
+    EXPECT_EQ(obs_r.stop_reason, "stop_pc");
+    EXPECT_EQ(obs_r.final_regs.at("rax"), 0ULL);
+    EXPECT_EQ(obs_r.final_regs.at("r8") >> 32, 0ULL);
+
+    TraceLiftOptions r_opts;
+    r_opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 0x1122334455667788ULL, false});
+    r_opts.captures.push_back(CaptureSpec{"hi", CaptureKind::Reg, "rax", 0, 64});
+    r_opts.stop = TraceStopSpec{10, {kCodeBase + 11}, 1, std::nullopt, 1};
+    auto rl = lifter.lift_trace(sr, r_opts);
+    ASSERT_TRUE(rl.ok) << rl.error;
+    auto ev_r = eval_trace_slice(*rl.module, {0xAAAA00000000ULL});
+    ASSERT_TRUE(ev_r.ok && !ev_r.trapped);
+    EXPECT_EQ(ev_r.outputs[0], 0ULL);
+
+    // (c) Tainted `EAX` feeding `cpuid` triggers `AssertGuard` and `StopOnSymBranch`.
+    std::vector<uint8_t> cp = {0x0F, 0xA2, 0x90};
+    auto scp = make_raw_x64_snapshot(cp, {{"rax", 0}});
+    TraceLiftOptions cp_guard;
+    cp_guard.injects.push_back(InjectSpec{"leaf", InjectKind::Reg, "rax", 0, 64, 0, true});
+    cp_guard.captures.push_back(CaptureSpec{"ebx", CaptureKind::Reg, "rbx", 0, 64});
+    cp_guard.branch_policy = BranchPolicy::AssertGuard;
+    cp_guard.stop = TraceStopSpec{10, {kCodeBase + 2}, 1, std::nullopt, 1};
+    auto r_cpg = lifter.lift_trace(scp, cp_guard);
+    ASSERT_TRUE(r_cpg.ok) << r_cpg.error;
+    EXPECT_EQ(r_cpg.tainted_branches.size(), 1u);
+    auto ev_ok = eval_trace_slice(*r_cpg.module, {0});
+    EXPECT_TRUE(ev_ok.ok && !ev_ok.trapped);
+    auto ev_trap = eval_trace_slice(*r_cpg.module, {1});
+    EXPECT_TRUE(ev_trap.trapped);
+
+    cp_guard.branch_policy = BranchPolicy::StopOnSymBranch;
+    auto r_cps = lifter.lift_trace(scp, cp_guard);
+    EXPECT_EQ(r_cps.stop_reason, "sym_branch");
   }
 }
 

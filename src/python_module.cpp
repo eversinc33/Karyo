@@ -1304,6 +1304,7 @@ NB_MODULE(_karyo_native, m) {
       .def_rw("snapshot_ranges", &karyo::EmulationOptions::snapshot_ranges)
       .def_rw("map_teb_peb", &karyo::EmulationOptions::map_teb_peb)
       .def_rw("stack_base_override", &karyo::EmulationOptions::stack_base_override)
+      .def_rw("stack_size", &karyo::EmulationOptions::stack_size)
       .def_rw("watch_write_ranges", &karyo::EmulationOptions::watch_write_ranges)
       .def_rw("max_write_events", &karyo::EmulationOptions::max_write_events)
       .def_rw("watch_read_ranges", &karyo::EmulationOptions::watch_read_ranges)
@@ -2709,7 +2710,8 @@ NB_MODULE(_karyo_native, m) {
       .def_rw("optimize_ir", &karyo::TraceLiftOptions::optimize_ir)
       .def_rw("function_name", &karyo::TraceLiftOptions::function_name)
       .def_rw("collect_builtin_observers", &karyo::TraceLiftOptions::collect_builtin_observers)
-      .def_rw("observer", &karyo::TraceLiftOptions::observer);
+      .def_rw("observer", &karyo::TraceLiftOptions::observer)
+      .def_rw("max_tainted_ops", &karyo::TraceLiftOptions::max_tainted_ops);
 
   nb::class_<karyo::TaintedBranchSite>(m, "TaintedBranchSite")
       .def_ro("step", &karyo::TaintedBranchSite::step)
@@ -2750,6 +2752,10 @@ NB_MODULE(_karyo_native, m) {
       .def_rw("regs", &karyo::TraceSnapshot::regs)
       .def_rw("memory", &karyo::TraceSnapshot::memory)
       .def_rw("tags", &karyo::TraceSnapshot::tags)
+      .def_prop_rw(
+          "cpuid", [](const karyo::TraceSnapshot& s) { return cpuid_map_to_py_dict(s.cpuid); },
+          [](karyo::TraceSnapshot& s, nb::handle v) { s.cpuid = parse_cpuid_map(v, "cpuid"); })
+      .def_prop_ro("bp_hits", [](const karyo::TraceSnapshot& s) { return vec_to_tuple(s.bp_hits); })
       .def("clone",
            [](const karyo::TraceSnapshot& s) {
              karyo::TraceSnapshot out;
@@ -2758,6 +2764,8 @@ NB_MODULE(_karyo_native, m) {
              out.regs = s.regs;
              out.memory = s.memory.clone();
              out.tags = s.tags;
+             out.cpuid = s.cpuid;
+             out.bp_hits = s.bp_hits;
              return out;
            })
       .def_static(
@@ -3088,7 +3096,8 @@ NB_MODULE(_karyo_native, m) {
              std::optional<std::vector<karyo::VA>> watch_pcs, size_t max_bp_hits, bool capture_write_regs,
              nb::object input_case_obj, nb::object cpuid, nb::object protect_ranges,
              std::optional<std::vector<std::pair<karyo::VA, size_t>>> watch_read_ranges, size_t max_read_events,
-             bool capture_read_regs, bool fast_forward, nb::object break_on_pc_hits) {
+             bool capture_read_regs, bool fast_forward, nb::object break_on_pc_hits,
+             std::optional<size_t> stack_size) {
             karyo::EmulationOptions opts;
             opts.initial_regs = parse_reg_map(regs);
             opts.stop_va = stop_va;
@@ -3100,6 +3109,7 @@ NB_MODULE(_karyo_native, m) {
             opts.stub_iat = stub_iat;
             opts.map_teb_peb = map_teb_peb;
             opts.stack_base_override = stack_base;
+            if (stack_size.has_value()) opts.stack_size = *stack_size;
             if (watch_ranges) opts.watch_write_ranges = std::move(*watch_ranges);
             opts.max_write_events = max_write_events;
             if (watch_read_ranges) opts.watch_read_ranges = std::move(*watch_read_ranges);
@@ -3128,7 +3138,7 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("input_case") = nb::none(), nb::arg("cpuid") = nb::none(), nb::arg("protect_ranges") = nb::none(),
           nb::arg("watch_read_ranges") = std::nullopt, nb::arg("max_read_events") = 4096,
           nb::arg("capture_read_regs") = false, nb::arg("fast_forward") = false,
-          nb::arg("break_on_pc_hits") = nb::none())
+          nb::arg("break_on_pc_hits") = nb::none(), nb::arg("stack_size") = std::nullopt)
       .def(
           "capture_trace_snapshot",
           [](const karyo::Project& p, karyo::VA va, const karyo::OverlayMap* ov, nb::object regs,
@@ -3137,7 +3147,7 @@ NB_MODULE(_karyo_native, m) {
              bool map_teb_peb, std::optional<karyo::VA> stack_base, std::optional<std::vector<karyo::VA>> break_pcs,
              nb::object break_on_pc_hits, std::optional<std::vector<karyo::VA>> watch_pcs, size_t max_bp_hits,
              nb::object input_case_obj, nb::object cpuid, nb::object protect_ranges,
-             const karyo::EmulationOptions* base_options) {
+             const karyo::EmulationOptions* base_options, std::optional<size_t> stack_size) {
             karyo::EmulationOptions opts = base_options ? *base_options : karyo::EmulationOptions{};
             if (!base_options) {
               opts.max_insns = max_insns;
@@ -3152,6 +3162,7 @@ NB_MODULE(_karyo_native, m) {
             if (snaps) opts.snapshot_ranges.insert(opts.snapshot_ranges.end(), snaps->begin(), snaps->end());
             if (!stack_args.is_none()) opts.stack_args = parse_u64_mask_vec(stack_args);
             if (stack_base.has_value()) opts.stack_base_override = stack_base;
+            if (stack_size.has_value()) opts.stack_size = *stack_size;
             if (break_pcs) opts.break_on_pcs = std::move(*break_pcs);
             if (!break_on_pc_hits.is_none()) opts.break_on_pc_hits = parse_break_on_pc_hits(break_on_pc_hits);
             if (watch_pcs) opts.watch_pcs = std::move(*watch_pcs);
@@ -3168,7 +3179,7 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("stack_base_override") = std::nullopt, nb::arg("break_on_pcs") = std::nullopt,
           nb::arg("break_on_pc_hits") = nb::none(), nb::arg("watch_pcs") = std::nullopt, nb::arg("max_bp_hits") = 256,
           nb::arg("input_case") = nb::none(), nb::arg("cpuid") = nb::none(), nb::arg("protect_ranges") = nb::none(),
-          nb::arg("options").none() = nullptr)
+          nb::arg("options").none() = nullptr, nb::arg("stack_size") = std::nullopt)
       .def(
           "trace_observe",
           [](karyo::Project& p, const karyo::TraceSnapshot& snap, const karyo::TraceStopSpec& stop,

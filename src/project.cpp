@@ -444,9 +444,14 @@ TraceSnapshot Project::capture_trace_snapshot(VA va, const OverlayMap* overlay, 
     run_opts.snapshot_ranges.emplace_back(base, size);
   };
 
-  // Match MicroEmulator's default stack window so stack state is captured in the snapshot.
-  const VA stack_base = run_opts.stack_base_override.value_or(MicroEmulator::kDefaultStackBase);
-  ensure_snapshot_range(stack_base, MicroEmulator::kDefaultStackSize);
+  // Match MicroEmulator's resolved stack window so stack state is captured in the snapshot.
+  VA stack_base = 0;
+  size_t stack_size = 0;
+  std::string stack_err;
+  if (!MicroEmulator::resolve_stack_layout(image_->arch(), run_opts, stack_base, stack_size, &stack_err)) {
+    throw std::invalid_argument(stack_err);
+  }
+  ensure_snapshot_range(stack_base, stack_size);
 
   // Snapshot writable PE sections so post-emulation .data/.bss/heap mutations are preserved.
   for (const auto& sec : image_->sections()) {
@@ -478,15 +483,17 @@ TraceSnapshot Project::capture_trace_snapshot(VA va, const OverlayMap* overlay, 
     ensure_snapshot_range(PEImage::kSyntheticImportBase, iat_bytes);
   }
 
-  // Snapshot synthetic TEB/PEB pages when mapped so gs:/fs: accesses resolve during trace stepping.
+  // Snapshot synthetic TEB/PEB and KUSER_SHARED_DATA pages when mapped so gs:/fs:/shared-data
+  // accesses resolve during trace stepping.
   if (run_opts.map_teb_peb) {
     if (image_->arch() == Arch::X86_64) {
       ensure_snapshot_range(MicroEmulator::kTebBase64, MicroEmulator::kTebPebSize);
       ensure_snapshot_range(MicroEmulator::kPebBase64, MicroEmulator::kTebPebSize);
     } else {
-      ensure_snapshot_range(MicroEmulator::kTebBase32, MicroEmulator::kTebPebSize);
-      ensure_snapshot_range(MicroEmulator::kPebBase32, MicroEmulator::kTebPebSize);
+      ensure_snapshot_range(MicroEmulator::kTebBase32, MicroEmulator::kTebPebSize32);
+      ensure_snapshot_range(MicroEmulator::kPebBase32, MicroEmulator::kTebPebSize32);
     }
+    ensure_snapshot_range(MicroEmulator::kKUserSharedDataVa, MicroEmulator::kKUserSharedDataSize);
   }
 
   if (input_case != nullptr) {
@@ -500,11 +507,15 @@ TraceSnapshot Project::capture_trace_snapshot(VA va, const OverlayMap* overlay, 
       }
     }
     EmulationResult emu = emulate_function(va, &eff_ov, run_opts, nullptr);
-    return TraceSnapshot::from_emulation(*image_, emu, &eff_ov);
+    TraceSnapshot snap = TraceSnapshot::from_emulation(*image_, emu, &eff_ov);
+    snap.cpuid = run_opts.cpuid;
+    return snap;
   }
 
   EmulationResult emu = emulate_function(va, overlay, run_opts, nullptr);
-  return TraceSnapshot::from_emulation(*image_, emu, overlay);
+  TraceSnapshot snap = TraceSnapshot::from_emulation(*image_, emu, overlay);
+  snap.cpuid = run_opts.cpuid;
+  return snap;
 }
 
 TraceObservationReport Project::trace_observe(const TraceSnapshot& snap, const TraceStopSpec& stop,
