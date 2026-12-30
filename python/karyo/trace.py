@@ -19,6 +19,8 @@ if TYPE_CHECKING:
         MemAccessSummary as MemAccessSummary,
         MemoryTaintPolicy as MemoryTaintPolicy,
         MulCluster as MulCluster,
+        PcHookContext as PcHookContext,
+        PcHookSpec as PcHookSpec,
         ShiftSample as ShiftSample,
         TaintedBranchSite as TaintedBranchSite,
         TraceEvent as TraceEvent,
@@ -37,6 +39,8 @@ else:
     MemAccessSummary = _native.MemAccessSummary
     MemoryTaintPolicy = _native.MemoryTaintPolicy
     MulCluster = _native.MulCluster
+    PcHookContext = _native.PcHookContext
+    PcHookSpec = _native.PcHookSpec
     ShiftSample = _native.ShiftSample
     TaintedBranchSite = _native.TaintedBranchSite
     TraceEvent = _native.TraceEvent

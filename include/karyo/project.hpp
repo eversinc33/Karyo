@@ -140,13 +140,15 @@ class Project {
   /// Runs concrete P-Code observation on `snap` using the project's shared `PCodeTraceCache`.
   TraceObservationReport trace_observe(const TraceSnapshot& snap, const TraceStopSpec& stop,
                                        const TraceObserverSpec& observer = {}, bool collect_builtins = true,
-                                       const std::vector<InjectSpec>& perturbations = {});
+                                       const std::vector<InjectSpec>& perturbations = {},
+                                       const std::vector<PcHookSpec>& pc_hooks = {});
 
   /// Runs lazy-taint symbolic trace slicing on `snap`, returning a `!karyo.trace_slice` `LiftedModule`.
   TraceLiftResult lift_trace(const TraceSnapshot& snap, const TraceLiftOptions& opts);
 
   /// Creates a copy-on-write `ConcreteForkOracle` bound to `snap` and the project's shared `PCodeTraceCache`.
-  std::unique_ptr<ConcreteForkOracle> create_concrete_oracle(const TraceSnapshot& snap);
+  std::unique_ptr<ConcreteForkOracle> create_concrete_oracle(const TraceSnapshot& snap,
+                                                             std::vector<PcHookSpec> pc_hooks = {});
 
   /// Runs VPC-sensitive concolic CFG exploration & specialization starting at `opts.entry_va`.
   ConcolicReport explore_concolic(const ConcolicOptions& opts, const OverlayMap* overlay = nullptr);

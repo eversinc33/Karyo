@@ -257,6 +257,149 @@ uint64_t deterministic_rdrand_u64(uint64_t step, VA pc, bool is_rdseed) {
   return rng();
 }
 
+class TracePcHookContext final : public PcHookContext {
+ public:
+  TracePcHookContext(Arch arch, PCodeTraceCache::Impl& cache, PagedMemory& mem, RegFile& regs, TaintState* taint, VA pc,
+                     uint64_t hit_count, bool allow_tainted, const std::unordered_set<uint64_t>& code_pages,
+                     bool& modified_code)
+      : arch_(arch),
+        cache_(cache),
+        mem_(mem),
+        regs_(regs),
+        taint_(taint),
+        pc_(pc),
+        hit_count_(hit_count),
+        allow_tainted_(allow_tainted),
+        code_pages_(code_pages),
+        modified_code_(modified_code) {}
+
+  Arch arch() const override { return arch_; }
+  VA pc() const override { return pc_; }
+  uint64_t hit_count() const override { return hit_count_; }
+
+  uint64_t read_reg(std::string_view name) const override {
+    auto slot = cache_.resolve_reg(std::string(name));
+    if (!slot.has_value()) {
+      throw std::invalid_argument("PcHookContext::read_reg: unknown register '" + std::string(name) + "'");
+    }
+    if (slot->is_eflags) {
+      if (taint_ != nullptr && !allow_tainted_) {
+        static constexpr uint64_t kFlags[] = {X86FlagOffsets::kCF, X86FlagOffsets::kPF, X86FlagOffsets::kAF,
+                                              X86FlagOffsets::kZF, X86FlagOffsets::kSF, X86FlagOffsets::kTF,
+                                              X86FlagOffsets::kIF, X86FlagOffsets::kDF, X86FlagOffsets::kOF};
+        for (uint64_t fo : kFlags) {
+          if (taint_->is_reg_tainted(fo, 1)) {
+            throw std::runtime_error("pc_hook at " + format_hex_va(pc_) +
+                                     " read tainted eflags (set allow_tainted_inputs=true to permit)");
+          }
+        }
+      }
+      const uint64_t ef = regs_.pack_eflags();
+      return (arch_ == Arch::X86) ? (ef & 0xFFFFFFFFULL) : ef;
+    }
+    if (taint_ != nullptr && !allow_tainted_ && taint_->is_reg_tainted(slot->offset, slot->size)) {
+      throw std::runtime_error("pc_hook at " + format_hex_va(pc_) + " read tainted register '" + std::string(name) +
+                               "' (set allow_tainted_inputs=true to permit)");
+    }
+    return regs_.read_u64(slot->offset, static_cast<uint8_t>(std::min<uint32_t>(slot->size, 8u)));
+  }
+
+  void write_reg(std::string_view name, uint64_t value) override {
+    auto slot = cache_.resolve_reg(std::string(name));
+    if (!slot.has_value()) {
+      throw std::invalid_argument("PcHookContext::write_reg: unknown register '" + std::string(name) + "'");
+    }
+    if (slot->is_ip) {
+      set_pc((slot->size == 4u) ? (value & 0xFFFFFFFFULL) : value);
+      return;
+    }
+    if (slot->is_eflags) {
+      regs_.unpack_eflags(value);
+      if (taint_ != nullptr) taint_->set_eflags_taint(nullptr);
+      return;
+    }
+    const uint8_t sz = static_cast<uint8_t>(std::min<uint32_t>(slot->size, 8u));
+    regs_.write_u64(slot->offset, sz, value);
+    if (taint_ != nullptr) {
+      taint_->clear_reg_taint(slot->offset, sz);
+    }
+    FlatVarnode vn{VarnodeSpace::Register, sz, 0, slot->offset};
+    if (arch_ == Arch::X86_64 && TaintState::is_x64_gpr32_reg_vn(vn)) {
+      regs_.write_u64(slot->offset + 4, 4, 0);
+      if (taint_ != nullptr) taint_->clear_reg_taint(slot->offset + 4, 4);
+    }
+  }
+
+  std::vector<uint8_t> read_mem(VA va, size_t size) const override {
+    if (size == 0) return {};
+    const VA mva = mask_va(va, arch_);
+    std::vector<uint8_t> buf(size, 0);
+    if (!mem_.read_bytes(mva, buf.data(), size)) {
+      throw std::runtime_error("pc_hook read_mem unmapped at " + format_hex_va(mva));
+    }
+    if (taint_ != nullptr && !allow_tainted_) {
+      for (size_t off = 0; off < size;) {
+        const uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(size - off, 0x10000u));
+        if (taint_->is_mem_tainted(mask_va(mva + off, arch_), chunk)) {
+          throw std::runtime_error("pc_hook at " + format_hex_va(pc_) + " read tainted memory at " +
+                                   format_hex_va(mva) + " (set allow_tainted_inputs=true to permit)");
+        }
+        off += chunk;
+      }
+    }
+    return buf;
+  }
+
+  void write_mem(VA va, const uint8_t* data, size_t size) override {
+    if (size == 0) return;
+    if (data == nullptr) throw std::invalid_argument("PcHookContext::write_mem: null data pointer");
+    const VA mva = mask_va(va, arch_);
+    if (!mem_.write_bytes(mva, data, size)) {
+      throw std::runtime_error("pc_hook write_mem unmapped at " + format_hex_va(mva));
+    }
+    if (taint_ != nullptr) {
+      for (size_t off = 0; off < size;) {
+        const uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(size - off, 0x10000u));
+        taint_->clear_mem_taint(mask_va(mva + off, arch_), chunk);
+        off += chunk;
+      }
+    }
+    if (!code_pages_.empty()) {
+      const uint64_t p0 = mva >> PagedMemory::kPageShift;
+      const uint64_t p1 = mask_va(mva + size - 1u, arch_) >> PagedMemory::kPageShift;
+      for (uint64_t p = p0; p <= p1; ++p) {
+        if (code_pages_.count(p) != 0) {
+          modified_code_ = true;
+          break;
+        }
+      }
+    }
+  }
+
+  void set_pc(VA next_pc) override {
+    redirected = true;
+    next_va = mask_va(next_pc, arch_);
+  }
+
+  void stop() override { stopped = true; }
+
+  bool redirected = false;
+  VA next_va = 0;
+  bool stopped = false;
+
+ private:
+  Arch arch_;
+  PCodeTraceCache::Impl& cache_;
+  PagedMemory& mem_;
+  RegFile& regs_;
+  TaintState* taint_;
+  VA pc_;
+  uint64_t hit_count_;
+  bool allow_tainted_;
+  const std::unordered_set<uint64_t>& code_pages_;
+  bool& modified_code_;
+};
+
 StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMemory& mem, RegFile& regs, VA start_pc,
                                 const TraceStopSpec& stop, ObserverState* observer, TaintState* taint,
                                 StepperHooks* hooks, const CpuidMap* cpuid) {
@@ -323,6 +466,15 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
     }
   };
 
+  std::unordered_map<VA, std::vector<size_t>> pc_hook_map;
+  if (hooks != nullptr) {
+    for (size_t hi = 0; hi < hooks->pc_hooks.size(); ++hi) {
+      if (hooks->pc_hooks[hi].spec != nullptr) {
+        pc_hook_map[mask_va(hooks->pc_hooks[hi].spec->pc, arch)].push_back(hi);
+      }
+    }
+  }
+
   auto block_may_stop_mid = [&](const FlatBlock* b) -> bool {
     if (!b || b->insns.size() <= 1) return false;
     if (steps + b->insns.size() > stop.max_steps) return true;
@@ -330,6 +482,11 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
     if (!stop_pc_set.empty()) {
       for (size_t i = 1; i < b->insns.size(); ++i) {
         if (stop_pc_set.count(b->insns[i].va) != 0) return true;
+      }
+    }
+    if (!pc_hook_map.empty()) {
+      for (size_t i = 1; i < b->insns.size(); ++i) {
+        if (pc_hook_map.count(b->insns[i].va) != 0) return true;
       }
     }
     if (hooks != nullptr) {
@@ -360,6 +517,79 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
       (observer->collect_builtins ||
        (observer->event_mask & (trace_event_bit(TraceEventKind::Shift) | trace_event_bit(TraceEventKind::Mul))) != 0);
 
+  auto fire_injects_and_captures = [&](VA cur_pc, bool& modified_code_out) {
+    modified_code_out = false;
+    if (hooks == nullptr) return;
+    for (auto& pi : hooks->injects) {
+      if (pi.fired || pi.spec == nullptr) continue;
+      bool trigger = false;
+      if (pi.spec->at_pc.has_value()) {
+        if (cur_pc == mask_va(*pi.spec->at_pc, arch)) {
+          ++pi.pc_hits;
+          if (pi.pc_hits >= std::max<uint64_t>(1, pi.spec->at_pc_hit)) {
+            trigger = true;
+          }
+        }
+      } else if (steps >= pi.spec->at_step) {
+        trigger = true;
+      }
+      if (trigger) {
+        pi.fired = true;
+        std::string ierr;
+        const uint32_t h =
+            apply_inject_now(arch, *pi.spec, pi.sym_arg, pi.apply_concrete_always, regs, mem, cache, taint, &ierr);
+        hooks->inject_hits += h;
+        if (!ierr.empty() && hooks->inject_error.empty()) {
+          hooks->inject_error = std::move(ierr);
+        }
+        if (h > 0 && pi.spec->kind == InjectKind::Mem && !code_pages.empty()) {
+          const VA va = mask_va(pi.spec->addr, arch);
+          const uint32_t bytes = std::max<uint32_t>(1u, pi.spec->bit_width / 8u);
+          const uint64_t p0 = va >> PagedMemory::kPageShift;
+          const uint64_t p1 = mask_va(va + bytes - 1u, arch) >> PagedMemory::kPageShift;
+          if (code_pages.count(p0) != 0 || (p1 != p0 && code_pages.count(p1) != 0)) {
+            local_blk_cache.fill(nullptr);
+            modified_code_out = true;
+          }
+        }
+      }
+    }
+    for (auto& pc_cap : hooks->captures) {
+      if (pc_cap.spec == nullptr || pc_cap.captured || steps < pc_cap.spec->min_step) continue;
+      const auto& cspec = *pc_cap.spec;
+      if (cur_pc != mask_va(cspec.at_pc, arch)) continue;
+      ++pc_cap.pc_hits;
+      if (pc_cap.pc_hits < std::max<uint64_t>(1, cspec.at_pc_hit)) continue;
+      pc_cap.captured = true;
+      const uint32_t bytes = cspec.bit_width / 8u;
+      if (cspec.kind == CaptureKind::RegAtPc) {
+        if (auto slot = cache.resolve_reg(cspec.reg_name)) {
+          if (slot->is_eflags) {
+            pc_cap.val = mask_bits(regs.pack_eflags(), cspec.bit_width);
+            if (taint != nullptr) pc_cap.sym = taint->read_eflags_val(regs, cspec.bit_width);
+          } else {
+            const uint32_t rsz = std::min<uint32_t>(bytes, slot->size);
+            uint8_t cbuf[8]{};
+            regs.read_bytes(slot->offset, cbuf, rsz);
+            pc_cap.val = mask_bits(load_le_u64(cbuf, static_cast<uint8_t>(rsz)), cspec.bit_width);
+            if (taint != nullptr) {
+              pc_cap.sym = taint->read_reg_val(slot->offset, rsz, cbuf);
+            }
+          }
+        }
+      } else if (cspec.kind == CaptureKind::MemAtPc) {
+        const VA va = mask_va(cspec.addr, arch);
+        uint8_t cbuf[8]{};
+        if (mem.read_bytes(va, cbuf, bytes)) {
+          pc_cap.val = mask_bits(load_le_u64(cbuf, static_cast<uint8_t>(bytes)), cspec.bit_width);
+          if (taint != nullptr) {
+            pc_cap.sym = taint->read_mem_val(va, bytes, cbuf);
+          }
+        }
+      }
+    }
+  };
+
   while (!done && steps < stop.max_steps) {
     // Check stop_pc before lifting so unmapped stop targets (e.g. sentinel return addresses) stop cleanly.
     if (!stop_pc_set.empty() && stop_pc_set.count(pc) != 0) {
@@ -368,6 +598,92 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
         stop_reason = "stop_pc";
         done = true;
         break;
+      }
+    }
+
+    // Fire PC/call hooks before lifting so both mapped functions and unmapped external API VAs can be hooked.
+    bool hooks_fired_for_pc = false;
+    if (hooks != nullptr && !pc_hook_map.empty()) {
+      if (auto hit_it = pc_hook_map.find(pc); hit_it != pc_hook_map.end()) {
+        bool inject_smc = false;
+        fire_injects_and_captures(pc, inject_smc);
+        hooks_fired_for_pc = true;
+        if (!hooks->inject_error.empty()) {
+          stop_reason = "unsupported";
+          res.error = hooks->inject_error;
+          done = true;
+          break;
+        }
+        bool redirected_by_hook = false;
+        bool stopped_by_hook = false;
+        bool hook_failed = false;
+        for (size_t hi : hit_it->second) {
+          auto& ah = hooks->pc_hooks[hi];
+          if (ah.spec == nullptr) continue;
+          const uint64_t hit_no = ++ah.hits;
+          bool hook_smc = false;
+          TracePcHookContext tctx(arch, cache, mem, regs, taint, pc, hit_no, ah.spec->allow_tainted_inputs, code_pages,
+                                  hook_smc);
+          try {
+            if (ah.spec->callback) {
+              ah.spec->callback(tctx);
+            } else if (ah.spec->fast_return) {
+              if (taint != nullptr && !ah.spec->allow_tainted_inputs) {
+                const std::vector<const char*> arg_regs = (arch == Arch::X86_64)
+                                                              ? std::vector<const char*>{"rcx", "rdx", "r8", "r9"}
+                                                              : std::vector<const char*>{"ecx", "edx"};
+                for (const char* arn : arg_regs) {
+                  if (auto sl = cache.resolve_reg(arn); sl && taint->is_reg_tainted(sl->offset, sl->size)) {
+                    throw std::runtime_error("pc_hook fast_return at " + format_hex_va(pc) +
+                                             " invoked with tainted ABI argument '" + std::string(arn) +
+                                             "' (set allow_tainted_inputs=true to permit)");
+                  }
+                }
+                if (ah.spec->pop_bytes > 0) {
+                  const uint32_t ptr_sz = (arch == Arch::X86_64) ? 8u : 4u;
+                  const char* sp_name = (arch == Arch::X86_64) ? "rsp" : "esp";
+                  const uint64_t sp = tctx.read_reg(sp_name);
+                  const VA args_base = mask_va(sp + ptr_sz, arch);
+                  for (uint32_t off = 0; off < ah.spec->pop_bytes;) {
+                    const uint32_t chunk = std::min<uint32_t>(ah.spec->pop_bytes - off, 0x10000u);
+                    if (taint->is_mem_tainted(mask_va(args_base + off, arch), chunk)) {
+                      throw std::runtime_error("pc_hook fast_return at " + format_hex_va(pc) +
+                                               " invoked with tainted stack argument memory"
+                                               " (set allow_tainted_inputs=true to permit)");
+                    }
+                    off += chunk;
+                  }
+                }
+              }
+              tctx.return_from_call(ah.spec->ret_value, ah.spec->pop_bytes);
+            }
+          } catch (const std::exception& ex) {
+            stop_reason = "unsupported";
+            res.error = ex.what();
+            hook_failed = true;
+            done = true;
+            break;
+          }
+          if (hook_smc) {
+            local_blk_cache.fill(nullptr);
+          }
+          if (tctx.stopped) {
+            stop_reason = "hook_stop";
+            stopped_by_hook = true;
+            done = true;
+            break;
+          }
+          if (tctx.redirected) {
+            if (track_unique) unique_pcs.insert(pc);
+            if (observer) observer->on_step(steps, pc);
+            ++steps;
+            pc = tctx.next_va;
+            redirected_by_hook = true;
+            break;
+          }
+        }
+        if (hook_failed || stopped_by_hook) break;
+        if (redirected_by_hook) continue;
       }
     }
 
@@ -425,82 +741,13 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
       if (new_block) {
         unique_pcs.insert(insn.va);
       }
-      if (hooks != nullptr) {
+      if (hooks != nullptr && !(ii == 0 && hooks_fired_for_pc)) {
         bool inject_modified_code = false;
-        // Fire delayed injections triggered at this step or PC hit before executing this instruction.
-        for (auto& pi : hooks->injects) {
-          if (pi.fired || pi.spec == nullptr) continue;
-          bool trigger = false;
-          if (pi.spec->at_pc.has_value()) {
-            if (insn.va == mask_va(*pi.spec->at_pc, arch)) {
-              ++pi.pc_hits;
-              if (pi.pc_hits >= std::max<uint64_t>(1, pi.spec->at_pc_hit)) {
-                trigger = true;
-              }
-            }
-          } else if (steps >= pi.spec->at_step) {
-            trigger = true;
-          }
-          if (trigger) {
-            pi.fired = true;
-            std::string ierr;
-            const uint32_t h =
-                apply_inject_now(arch, *pi.spec, pi.sym_arg, pi.apply_concrete_always, regs, mem, cache, taint, &ierr);
-            hooks->inject_hits += h;
-            if (!ierr.empty() && hooks->inject_error.empty()) {
-              hooks->inject_error = std::move(ierr);
-            }
-            if (h > 0 && pi.spec->kind == InjectKind::Mem && !code_pages.empty()) {
-              const VA va = mask_va(pi.spec->addr, arch);
-              const uint32_t bytes = std::max<uint32_t>(1u, pi.spec->bit_width / 8u);
-              const uint64_t p0 = va >> PagedMemory::kPageShift;
-              const uint64_t p1 = mask_va(va + bytes - 1u, arch) >> PagedMemory::kPageShift;
-              if (code_pages.count(p0) != 0 || (p1 != p0 && code_pages.count(p1) != 0)) {
-                local_blk_cache.fill(nullptr);
-                inject_modified_code = true;
-              }
-            }
-          }
-        }
+        fire_injects_and_captures(insn.va, inject_modified_code);
         if (inject_modified_code) {
           // Re-fetch and re-validate instruction bytes at `insn.va` before executing it.
           pc = insn.va;
           break;
-        }
-        // Fire mid-trace RegAtPc / MemAtPc captures before executing this instruction.
-        for (auto& pc_cap : hooks->captures) {
-          if (pc_cap.spec == nullptr || pc_cap.captured || steps < pc_cap.spec->min_step) continue;
-          const auto& cspec = *pc_cap.spec;
-          if (insn.va != mask_va(cspec.at_pc, arch)) continue;
-          ++pc_cap.pc_hits;
-          if (pc_cap.pc_hits < std::max<uint64_t>(1, cspec.at_pc_hit)) continue;
-          pc_cap.captured = true;
-          const uint32_t bytes = cspec.bit_width / 8u;
-          if (cspec.kind == CaptureKind::RegAtPc) {
-            if (auto slot = cache.resolve_reg(cspec.reg_name)) {
-              if (slot->is_eflags) {
-                pc_cap.val = mask_bits(regs.pack_eflags(), cspec.bit_width);
-                if (taint != nullptr) pc_cap.sym = taint->read_eflags_val(regs, cspec.bit_width);
-              } else {
-                const uint32_t rsz = std::min<uint32_t>(bytes, slot->size);
-                uint8_t cbuf[8]{};
-                regs.read_bytes(slot->offset, cbuf, rsz);
-                pc_cap.val = mask_bits(load_le_u64(cbuf, static_cast<uint8_t>(rsz)), cspec.bit_width);
-                if (taint != nullptr) {
-                  pc_cap.sym = taint->read_reg_val(slot->offset, rsz, cbuf);
-                }
-              }
-            }
-          } else if (cspec.kind == CaptureKind::MemAtPc) {
-            const VA va = mask_va(cspec.addr, arch);
-            uint8_t cbuf[8]{};
-            if (mem.read_bytes(va, cbuf, bytes)) {
-              pc_cap.val = mask_bits(load_le_u64(cbuf, static_cast<uint8_t>(bytes)), cspec.bit_width);
-              if (taint != nullptr) {
-                pc_cap.sym = taint->read_mem_val(va, bytes, cbuf);
-              }
-            }
-          }
         }
       }
       if (observer) {
@@ -754,6 +1001,7 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
                   uint8_t src_buf[8]{};
                   if (read_vn_bytes(skipped.out, old_dst_buf, regs, uniq_mem.data(), mem, arch) == VnStatus::Ok &&
                       read_vn_bytes(skipped.in[0], src_buf, regs, uniq_mem.data(), mem, arch) == VnStatus::Ok) {
+                    const TaintState::EmitMark cmov_mark = taint->current_emit_mark();
                     llvm::Value* cond_val = taint->read_varnode_val(op.in[1], cond_buf);
                     auto& b = taint->builder();
                     llvm::Value* skip_i1 =
@@ -773,7 +1021,6 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
                       src_sym = llvm::ConstantInt::get(src_ty, load_le_u64(src_buf, skipped.in[0].size));
                     }
                     llvm::Value* new_sym = coerce_pcode_int(b, src_sym, dst_bits);
-                    llvm::Value* sel = b.CreateSelect(skip_i1, coerce_pcode_int(b, old_sym, dst_bits), new_sym);
                     if (!taken) {
                       const uint64_t sv = mask_bits(load_le_u64(src_buf, skipped.in[0].size),
                                                     static_cast<unsigned>(skipped.in[0].size) * 8u);
@@ -781,8 +1028,8 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
                       store_le_u64(dst_out_buf, skipped.out.size, mask_bits(sv, dst_bits));
                       (void)write_vn_bytes(skipped.out, dst_out_buf, regs, uniq_mem.data(), mem, arch);
                     }
-                    taint->write_varnode_val(skipped.out, sel);
-                    taint->note_tainted_op();
+                    taint->emit_cmov_select(skipped.out, skip_i1, coerce_pcode_int(b, old_sym, dst_bits), new_sym,
+                                            cmov_mark);
                     idx = insn.op_end;
                     break;
                   }
@@ -1242,7 +1489,8 @@ TraceLifter::~TraceLifter() = default;
 
 TraceObservationReport TraceLifter::observe(const TraceSnapshot& snap, const TraceStopSpec& stop,
                                             const TraceObserverSpec& observer, bool collect_builtins,
-                                            const std::vector<InjectSpec>& perturbations) {
+                                            const std::vector<InjectSpec>& perturbations,
+                                            const std::vector<PcHookSpec>& pc_hooks) {
   trace_detail::PagedMemory mem;
   mem.init_from_overlay(snap.memory, arch_);
 
@@ -1251,6 +1499,10 @@ TraceObservationReport TraceLifter::observe(const TraceSnapshot& snap, const Tra
 
   trace_detail::StepperHooks hooks;
   bool use_hooks = false;
+  for (const auto& h : pc_hooks) {
+    hooks.pc_hooks.push_back(trace_detail::StepperHooks::ActivePcHook{&h, 0});
+    use_hooks = true;
+  }
   for (const auto& p : perturbations) {
     if (p.bit_width != 8 && p.bit_width != 16 && p.bit_width != 32 && p.bit_width != 64) {
       throw std::invalid_argument("TraceLifter::observe: unsupported perturbation bit_width " +

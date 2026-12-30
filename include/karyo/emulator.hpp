@@ -1,6 +1,7 @@
 #pragma once
 
 #include <karyo/overlay.hpp>
+#include <karyo/pc_hook.hpp>
 #include <karyo/pe_image.hpp>
 #include <karyo/types.hpp>
 
@@ -97,6 +98,8 @@ struct EmulationOptions {
   /// Optional VirtualProtect-style page protection overrides applied in order to already-mapped
   /// page-aligned ranges before execution (last-writer-wins). When empty, strict W^X defaults apply.
   std::vector<MemProtectRange> protect_ranges;
+  /// Optional PC/call hooks invoked via ranged `UC_HOOK_CODE(pc, pc)` with zero overhead on unhooked PCs.
+  std::vector<PcHookSpec> pc_hooks;
 };
 
 struct EmulationArg {

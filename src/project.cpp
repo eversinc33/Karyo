@@ -520,7 +520,8 @@ TraceSnapshot Project::capture_trace_snapshot(VA va, const OverlayMap* overlay, 
 
 TraceObservationReport Project::trace_observe(const TraceSnapshot& snap, const TraceStopSpec& stop,
                                               const TraceObserverSpec& observer, bool collect_builtins,
-                                              const std::vector<InjectSpec>& perturbations) {
+                                              const std::vector<InjectSpec>& perturbations,
+                                              const std::vector<PcHookSpec>& pc_hooks) {
   std::shared_ptr<PCodeTraceCache> cache;
   {
     std::lock_guard<std::recursive_mutex> lk(mutex_);
@@ -530,7 +531,7 @@ TraceObservationReport Project::trace_observe(const TraceSnapshot& snap, const T
     cache = trace_cache_;
   }
   TraceLifter lifter(image_->arch(), std::move(cache));
-  return lifter.observe(snap, stop, observer, collect_builtins, perturbations);
+  return lifter.observe(snap, stop, observer, collect_builtins, perturbations, pc_hooks);
 }
 
 TraceLiftResult Project::lift_trace(const TraceSnapshot& snap, const TraceLiftOptions& opts) {
@@ -546,7 +547,8 @@ TraceLiftResult Project::lift_trace(const TraceSnapshot& snap, const TraceLiftOp
   return lifter.lift_trace(snap, opts);
 }
 
-std::unique_ptr<ConcreteForkOracle> Project::create_concrete_oracle(const TraceSnapshot& snap) {
+std::unique_ptr<ConcreteForkOracle> Project::create_concrete_oracle(const TraceSnapshot& snap,
+                                                                    std::vector<PcHookSpec> pc_hooks) {
   std::shared_ptr<PCodeTraceCache> cache;
   {
     std::lock_guard<std::recursive_mutex> lk(mutex_);
@@ -555,7 +557,7 @@ std::unique_ptr<ConcreteForkOracle> Project::create_concrete_oracle(const TraceS
     }
     cache = trace_cache_;
   }
-  return std::make_unique<ConcreteForkOracle>(image_->arch(), snap, std::move(cache));
+  return std::make_unique<ConcreteForkOracle>(image_->arch(), snap, std::move(cache), std::move(pc_hooks));
 }
 
 ConcolicReport Project::explore_concolic(const ConcolicOptions& opts, const OverlayMap* overlay) {

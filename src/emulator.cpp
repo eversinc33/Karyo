@@ -258,9 +258,17 @@ struct TraceHookCtx {
   uint32_t indirect_jumps_seen = 0;
   uint64_t ret_sentinel = 0;
   uc_engine* uc = nullptr;
+  struct ActivePcHook {
+    const PcHookSpec* spec = nullptr;
+    uint64_t hits = 0;
+  };
   ZydisDecoder zydis_dec{};
   std::unordered_map<uint64_t, uint32_t> block_insn_cache;
   std::unordered_map<VA, PcHitTracker> pc_hit_trackers;
+  std::unordered_map<VA, std::vector<ActivePcHook>> pc_hooks;
+  bool pc_redirected = false;
+  VA redirect_pc = 0;
+  std::string hook_error;
 };
 
 void block_hook_cb(uc_engine* uc, uint64_t address, uint32_t size, void* user_data) {
@@ -467,6 +475,120 @@ void ret_sentinel_stop_hook_cb(uc_engine* uc, uint64_t /*address*/, uint32_t /*s
   auto* ctx = static_cast<TraceHookCtx*>(user_data);
   ctx->stopped_cleanly = true;
   if (uc) uc_emu_stop(uc);
+}
+
+class UnicornPcHookContext final : public PcHookContext {
+ public:
+  UnicornPcHookContext(uc_engine* uc, Arch arch, const std::vector<RegMapEntry>& rtable, VA pc, uint64_t hit_count)
+      : uc_(uc), arch_(arch), rtable_(rtable), pc_(pc), hit_count_(hit_count) {}
+
+  Arch arch() const override { return arch_; }
+  VA pc() const override { return pc_; }
+  uint64_t hit_count() const override { return hit_count_; }
+
+  int resolve_reg_id(std::string_view name, std::string& label_out) const {
+    label_out = to_lower_str(std::string(name));
+    if (label_out == "eflags" || label_out == "rflags") return KARYO_UC_REG_EFLAGS;
+    for (const auto& re : rtable_) {
+      if (label_out == re.name) return re.uc_id;
+    }
+    throw std::invalid_argument("PcHookContext: unknown register '" + std::string(name) + "'");
+  }
+
+  uint64_t read_reg(std::string_view name) const override {
+    std::string label;
+    const int uc_id = resolve_reg_id(name, label);
+    uint64_t v = 0;
+    if (uc_reg_read(uc_, uc_id, &v) != KARYO_UC_ERR_OK) {
+      throw std::runtime_error("PcHookContext::read_reg failed for " + label);
+    }
+    return (arch_ == Arch::X86) ? (v & 0xFFFFFFFFULL) : v;
+  }
+
+  void write_reg(std::string_view name, uint64_t value) override {
+    std::string label;
+    const int uc_id = resolve_reg_id(name, label);
+    if ((arch_ == Arch::X86_64 && label == "rip") || (arch_ == Arch::X86 && label == "eip")) {
+      set_pc(value);
+      return;
+    }
+    uint32_t v32 = static_cast<uint32_t>(value);
+    const void* src = (arch_ == Arch::X86_64) ? static_cast<const void*>(&value) : static_cast<const void*>(&v32);
+    if (uc_reg_write(uc_, uc_id, src) != KARYO_UC_ERR_OK) {
+      throw std::runtime_error("PcHookContext::write_reg failed for " + label);
+    }
+  }
+
+  std::vector<uint8_t> read_mem(VA va, size_t size) const override {
+    if (size == 0) return {};
+    std::vector<uint8_t> buf(size, 0);
+    uc_err e = uc_mem_read(uc_, (arch_ == Arch::X86) ? (va & 0xFFFFFFFFULL) : va, buf.data(), size);
+    if (e != KARYO_UC_ERR_OK) {
+      throw std::runtime_error(std::string("PcHookContext::read_mem failed: ") + uc_strerror(e));
+    }
+    return buf;
+  }
+
+  void write_mem(VA va, const uint8_t* data, size_t size) override {
+    if (size == 0) return;
+    if (data == nullptr) throw std::invalid_argument("PcHookContext::write_mem: null data pointer");
+    uc_err e = uc_mem_write(uc_, (arch_ == Arch::X86) ? (va & 0xFFFFFFFFULL) : va, data, size);
+    if (e != KARYO_UC_ERR_OK) {
+      throw std::runtime_error(std::string("PcHookContext::write_mem failed: ") + uc_strerror(e));
+    }
+  }
+
+  void set_pc(VA next_pc) override {
+    redirected = true;
+    next_va = (arch_ == Arch::X86) ? (next_pc & 0xFFFFFFFFULL) : next_pc;
+  }
+
+  void stop() override { stopped = true; }
+
+  bool redirected = false;
+  VA next_va = 0;
+  bool stopped = false;
+
+ private:
+  uc_engine* uc_;
+  Arch arch_;
+  const std::vector<RegMapEntry>& rtable_;
+  VA pc_;
+  uint64_t hit_count_;
+};
+
+void pc_hook_cb(uc_engine* uc, uint64_t address, uint32_t /*size*/, void* user_data) {
+  auto* ctx = static_cast<TraceHookCtx*>(user_data);
+  if (!ctx || !ctx->rtable) return;
+  auto it = ctx->pc_hooks.find(static_cast<VA>(address));
+  if (it == ctx->pc_hooks.end()) return;
+  for (auto& ah : it->second) {
+    if (!ah.spec) continue;
+    const uint64_t hit_no = ++ah.hits;
+    UnicornPcHookContext uctx(uc, ctx->arch, *ctx->rtable, static_cast<VA>(address), hit_no);
+    try {
+      if (ah.spec->callback) {
+        ah.spec->callback(uctx);
+      } else if (ah.spec->fast_return) {
+        uctx.return_from_call(ah.spec->ret_value, ah.spec->pop_bytes);
+      }
+    } catch (const std::exception& ex) {
+      ctx->hook_error = ex.what();
+      if (uc) uc_emu_stop(uc);
+      return;
+    }
+    if (uctx.stopped) {
+      ctx->stopped_cleanly = true;
+      if (uc) uc_emu_stop(uc);
+      return;
+    }
+    if (uctx.redirected) {
+      ctx->pc_redirected = true;
+      ctx->redirect_pc = uctx.next_va;
+      if (uc) uc_emu_stop(uc);
+      return;
+    }
+  }
 }
 
 void code_hook_cb(uc_engine* uc, uint64_t address, uint32_t size, void* user_data) {
@@ -1337,6 +1459,10 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       {},
       {},
       {},
+      {},
+      false,
+      0,
+      {},
   };
 
   ZydisDecoderInit(&hook_ctx.zydis_dec,
@@ -1438,6 +1564,20 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
     }
   }
 
+  for (const auto& hspec : opts.pc_hooks) {
+    const VA hpc = (arch_ == Arch::X86) ? (hspec.pc & 0xFFFFFFFFULL) : hspec.pc;
+    auto [it, inserted] = hook_ctx.pc_hooks.emplace(hpc, std::vector<TraceHookCtx::ActivePcHook>{});
+    it->second.push_back(TraceHookCtx::ActivePcHook{&hspec, 0});
+    if (inserted) {
+      uc_hook hh_pc = 0;
+      if (!check_uc(uc_hook_add(guard.uc, &hh_pc, KARYO_UC_HOOK_CODE, reinterpret_cast<void*>(&pc_hook_cb), &hook_ctx,
+                                hpc, hpc),
+                    "uc_hook_add(pc_hook)")) {
+        return res;
+      }
+    }
+  }
+
   if (opts.max_insns == 0) {
     if (arch_ == Arch::X86_64) {
       uint64_t pc64 = start_va;
@@ -1456,13 +1596,48 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
   }
 
   uint64_t until_va = opts.stop_va.value_or(ret_sentinel);
-  err = uc_emu_start(guard.uc, start_va, until_va, 0, opts.max_insns);
+  uint64_t run_pc = (arch_ == Arch::X86) ? (start_va & 0xFFFFFFFFULL) : start_va;
+  size_t remaining_insns = opts.max_insns;
+  bool hook_exhausted_budget = false;
+  while (true) {
+    hook_ctx.pc_redirected = false;
+    hook_ctx.redirect_pc = 0;
+    const uint64_t prev_count = hook_ctx.count;
+    err = uc_emu_start(guard.uc, run_pc, until_va, 0, remaining_insns);
+    if (err != KARYO_UC_ERR_OK || !hook_ctx.pc_redirected || hook_ctx.stopped_cleanly || !hook_ctx.hook_error.empty()) {
+      break;
+    }
+    run_pc = hook_ctx.redirect_pc;
+    if (arch_ == Arch::X86_64) {
+      if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_RIP, &run_pc), "uc_reg_write(RIP)")) return res;
+    } else {
+      uint32_t pc32 = static_cast<uint32_t>(run_pc);
+      if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_EIP, &pc32), "uc_reg_write(EIP)")) return res;
+    }
+    if (run_pc == until_va) {
+      hook_ctx.stopped_cleanly = true;
+      break;
+    }
+    const uint64_t delta = (hook_ctx.count > prev_count) ? (hook_ctx.count - prev_count) : 1ULL;
+    if (delta >= remaining_insns) {
+      hook_exhausted_budget = true;
+      break;
+    }
+    remaining_insns -= static_cast<size_t>(delta);
+  }
   res.insns_executed = hook_ctx.count;
   res.trace_truncated = hook_ctx.trace_truncated;
   res.halted_at_noreturn = hook_ctx.stopped_at_noreturn;
   res.final_regs = read_all_gprs(guard.uc, arch_, rtable);
   res.final_pc = res.final_regs[arch_ == Arch::X86_64 ? "rip" : "eip"];
-  if (err == KARYO_UC_ERR_OK) {
+  if (!hook_ctx.hook_error.empty()) {
+    res.halted_cleanly = false;
+    res.error = hook_ctx.hook_error;
+  } else if (hook_exhausted_budget) {
+    res.halted_cleanly = false;
+    res.hit_insn_limit = true;
+    res.error = "Exceeded max_insns without reaching stop address";
+  } else if (err == KARYO_UC_ERR_OK) {
     if (hook_ctx.stopped_cleanly || res.final_pc == until_va) {
       res.halted_cleanly = true;
     } else {

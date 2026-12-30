@@ -1354,4 +1354,309 @@ TEST(TraceLifter, Sse2AndAvx2PackedIntCallotherDifferentialAgainstUnicorn) {
   }
 }
 
+TEST(TraceLifter, OnlineSimplificationCancelsMaskedSharesAndStaysWithinTaintBudget) {
+  // 200-round masked-share loop that mixes 2-share XOR masks, wrapping add/sub masks,
+  // self-XOR zeroing (`xor r11, r11` on tainted r11 clearing taint & flags), and
+  // constant-folding `(x ^ c1) ^ c2`:
+  //   loop:
+  //     mov r11, rax           ; 49 89 c3
+  //     xor r11, r11           ; 4d 31 db  -> folds to 0, clears r11 + ZF/SF taint!
+  //     xor rax, rdx           ; 48 31 d0  ; rax = x ^ m1
+  //     xor rax, rsi           ; 48 31 f0  ; rax = (x ^ m1) ^ m2
+  //     xor rax, rdx           ; 48 31 d0  ; cancels m1 -> x ^ m2
+  //     xor rax, rsi           ; 48 31 f0  ; cancels m2 -> x
+  //     add rax, rdx           ; 48 01 d0  ; rax = x + m1
+  //     sub rax, rsi           ; 48 29 f0  ; rax = x + m1 - m2
+  //     sub rax, rdx           ; 48 29 d0  ; cancels m1 -> x - m2
+  //     add rax, rsi           ; 48 01 f0  ; cancels m2 -> x
+  //     xor rax, 0x11          ; 48 83 f0 11
+  //     xor rax, 0x11          ; 48 83 f0 11 -> cancels back to x
+  //     dec rcx                ; 48 ff c9
+  //     jnz loop               ; 75 d7     (-41 bytes)
+  //   done:
+  //     xor rax, 0x42          ; 48 83 f0 42  (final live op: out = x ^ 0x42)
+  //     ret                    ; c3
+  const std::vector<uint8_t> code = {
+      0x49, 0x89, 0xC3,        // mov r11, rax
+      0x4D, 0x31, 0xDB,        // xor r11, r11
+      0x48, 0x31, 0xD0,        // xor rax, rdx
+      0x48, 0x31, 0xF0,        // xor rax, rsi
+      0x48, 0x31, 0xD0,        // xor rax, rdx
+      0x48, 0x31, 0xF0,        // xor rax, rsi
+      0x48, 0x01, 0xD0,        // add rax, rdx
+      0x48, 0x29, 0xF0,        // sub rax, rsi
+      0x48, 0x29, 0xD0,        // sub rax, rdx
+      0x48, 0x01, 0xF0,        // add rax, rsi
+      0x48, 0x83, 0xF0, 0x11,  // xor rax, 0x11
+      0x48, 0x83, 0xF0, 0x11,  // xor rax, 0x11
+      0x48, 0xFF, 0xC9,        // dec rcx
+      0x75, 0xD5,              // jnz loop (-43)
+      0x48, 0x83, 0xF0, 0x42,  // xor rax, 0x42
+      0xC3,                    // ret
+  };
+  const VA done_pc = kCodeBase + code.size() - 1;
+  auto snap = make_raw_x64_snapshot(code, {{"rax", 0x123456789ABCDEF0ULL},
+                                           {"rdx", 0xA5A5A5A55A5A5A5AULL},
+                                           {"rsi", 0xF0F00F0F13572468ULL},
+                                           {"rcx", 200ULL}});
+
+  TraceLifter lifter(Arch::X86_64);
+  TraceLiftOptions opts;
+  opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 0x123456789ABCDEF0ULL, false});
+  opts.injects.push_back(InjectSpec{"m1", InjectKind::Reg, "rdx", 0, 64, 0xA5A5A5A55A5A5A5AULL, false});
+  opts.injects.push_back(InjectSpec{"m2", InjectKind::Reg, "rsi", 0, 64, 0xF0F00F0F13572468ULL, false});
+  opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rax", 0, 64});
+  opts.captures.push_back(CaptureSpec{"zero_r11", CaptureKind::Reg, "r11", 0, 64});
+  opts.stop = TraceStopSpec{10000, {done_pc}, 1, std::nullopt, 1};
+  opts.optimize_ir = false;  // verify online simplification WITHOUT post-opt InstCombine!
+  // Without online simplification + CSE, 200 rounds * 12 ops/round = 2400+ tainted ops.
+  // With online XOR/add-sub cancellation + straight-line CSE, all 200 rounds emit <= 16 ops total!
+  opts.max_tainted_ops = 16;
+  auto lr = lifter.lift_trace(snap, opts);
+  ASSERT_TRUE(lr.ok) << lr.error;
+  EXPECT_LE(lr.stats.tainted_ops_emitted, 16u);
+  EXPECT_EQ(lr.concrete_outputs.at("out"), 0x123456789ABCDEF0ULL ^ 0x42ULL);
+  EXPECT_EQ(lr.concrete_outputs.at("zero_r11"), 0ULL);
+
+  // Verify against ConcreteForkOracle on independent inputs (proving bit-exact soundness!).
+  auto ev1 = eval_trace_slice(*lr.module, {0xCAFEBABE00000001ULL, 0x1111222233334444ULL, 0x5555666677778888ULL});
+  ASSERT_TRUE(ev1.ok && !ev1.trapped) << ev1.error;
+  EXPECT_EQ(ev1.outputs[0], 0xCAFEBABE00000001ULL ^ 0x42ULL);
+  EXPECT_EQ(ev1.outputs[1], 0ULL);
+
+  // Second test: pure self-cancelling masked-share unmasking `(x ^ m1 ^ m2) ^ (m1 ^ m2)` + `x ^ x`
+  // with `jmp +0; ret` so block-DCE eliminates dead flags: must emit <= 6 surviving ops!
+  const std::vector<uint8_t> unmask_code = {
+      0x49, 0x89, 0xC0,  // mov r8, rax
+      0x49, 0x31, 0xD0,  // xor r8, rdx
+      0x49, 0x31, 0xF0,  // xor r8, rsi
+      0x49, 0x89, 0xD1,  // mov r9, rdx
+      0x49, 0x31, 0xF1,  // xor r9, rsi
+      0x4D, 0x31, 0xC8,  // xor r8, r9  -> cancels m1 & m2 -> r8 == rax (0 new ops!)
+      0x4D, 0x89, 0xC2,  // mov r10, r8
+      0x49, 0x31, 0xC2,  // xor r10, rax -> cancels rax -> r10 == 0 (clears taint & flags!)
+      0xEB, 0x00,        // jmp +0 (ends straight-line block before stop_pc)
+      0xC3,              // ret
+  };
+  auto snap2 = make_raw_x64_snapshot(
+      unmask_code, {{"rax", 0x9988776655443322ULL}, {"rdx", 0x13579BDF2468ACE0ULL}, {"rsi", 0x0F0E0D0C0B0A0908ULL}});
+  TraceLiftOptions uopts;
+  uopts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 0, false});
+  uopts.injects.push_back(InjectSpec{"m1", InjectKind::Reg, "rdx", 0, 64, 0, false});
+  uopts.injects.push_back(InjectSpec{"m2", InjectKind::Reg, "rsi", 0, 64, 0, false});
+  uopts.captures.push_back(CaptureSpec{"r8", CaptureKind::Reg, "r8", 0, 64});
+  uopts.captures.push_back(CaptureSpec{"r10", CaptureKind::Reg, "r10", 0, 64});
+  uopts.stop = TraceStopSpec{100, {kCodeBase + unmask_code.size() - 1}, 1, std::nullopt, 1};
+  uopts.optimize_ir = false;
+  uopts.max_tainted_ops = 6;  // only the 3 intermediate XORs survive; both cancellations emit 0 ops & clear flags!
+  auto ulr = lifter.lift_trace(snap2, uopts);
+  ASSERT_TRUE(ulr.ok) << ulr.error;
+  EXPECT_LE(ulr.stats.tainted_ops_emitted, 6u);
+  auto uev = eval_trace_slice(*ulr.module, {0xABCDEF0123456789ULL, 0x111ULL, 0x222ULL});
+  ASSERT_TRUE(uev.ok && !uev.trapped) << uev.error;
+  EXPECT_EQ(uev.outputs[0], 0xABCDEF0123456789ULL);
+  EXPECT_EQ(uev.outputs[1], 0ULL);
+
+  // Third test: tainted `div` splits basic block into `%div_ok`; online simplification must never
+  // erase the branch terminator and must continue simplifying in `%div_ok`.
+  {
+    // xor rdx, rdx; div rcx; xor rax, rsi; xor rax, rsi; ret
+    const std::vector<uint8_t> div_code = {0x48, 0x31, 0xD2, 0x48, 0xF7, 0xF1, 0x48,
+                                           0x31, 0xF0, 0x48, 0x31, 0xF0, 0xC3};
+    auto sdiv = make_raw_x64_snapshot(div_code, {{"rax", 100ULL}, {"rcx", 7ULL}, {"rsi", 0x55AAULL}});
+    TraceLiftOptions dopts;
+    dopts.injects.push_back(InjectSpec{"a", InjectKind::Reg, "rax", 0, 64, 100ULL, false});
+    dopts.injects.push_back(InjectSpec{"b", InjectKind::Reg, "rcx", 0, 64, 7ULL, false});
+    dopts.injects.push_back(InjectSpec{"m", InjectKind::Reg, "rsi", 0, 64, 0x55AAULL, false});
+    dopts.captures.push_back(CaptureSpec{"q", CaptureKind::Reg, "rax", 0, 64});
+    dopts.stop = TraceStopSpec{32, {kCodeBase + div_code.size() - 1}, 1, std::nullopt, 1};
+    dopts.optimize_ir = false;
+    auto dlr = lifter.lift_trace(sdiv, dopts);
+    ASSERT_TRUE(dlr.ok) << dlr.error;
+    auto dev = eval_trace_slice(*dlr.module, {123ULL, 10ULL, 0x9999ULL});
+    ASSERT_TRUE(dev.ok && !dev.trapped) << dev.error;
+    EXPECT_EQ(dev.outputs[0], 12ULL);
+  }
+
+  // Fourth test: repeated self-`cmove rcx, rcx` loop must prune `skip_i1` and stay tiny in IR size.
+  {
+    // test rax, rax; cmove rcx, rcx; jmp -9
+    const std::vector<uint8_t> cmov_loop = {0x48, 0x85, 0xC0, 0x48, 0x0F, 0x44, 0xC9, 0xEB, 0xF7};
+    auto scmov = make_raw_x64_snapshot(cmov_loop, {{"rax", 0ULL}, {"rcx", 42ULL}});
+    TraceLiftOptions copts;
+    copts.injects.push_back(InjectSpec{"a", InjectKind::Reg, "rax", 0, 64, 0ULL, false});
+    copts.injects.push_back(InjectSpec{"c", InjectKind::Reg, "rcx", 0, 64, 42ULL, false});
+    copts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rcx", 0, 64});
+    copts.stop = TraceStopSpec{500, {}, 1, std::nullopt, 1};
+    copts.optimize_ir = false;
+    copts.max_tainted_ops = 20;
+    auto clr = lifter.lift_trace(scmov, copts);
+    ASSERT_TRUE(clr.ok) << clr.error;
+    const std::string ir_txt = clr.module->to_ir_string();
+    const size_t ir_lines = static_cast<size_t>(std::count(ir_txt.begin(), ir_txt.end(), '\n'));
+    EXPECT_LE(ir_lines, 40u) << ir_txt;
+  }
+}
+
+TEST(TraceLifter, PcHooksInObserveOracleAndLiftTraceWithTaintDiscipline) {
+  // Harness:
+  //   0x00: 48 B8 <unmapped_api_va>   movabs rax, 0x7DF00000
+  //   0x0A: FF D0                     call rax   (calls UNMAPPED external API VA!)
+  //   0x0C: 48 01 D8                  add rax, rbx
+  //   0x0F: C3                        ret
+  const VA api_va = 0x7DF00000ULL;
+  std::vector<uint8_t> code = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xD0, 0x48, 0x01, 0xD8, 0xC3};
+  std::memcpy(code.data() + 2, &api_va, 8);
+  const VA stop_pc = kCodeBase + code.size() - 1;
+  auto snap = make_raw_x64_snapshot(code, {{"rcx", 10ULL}, {"rbx", 100ULL}});
+
+  TraceLifter lifter(Arch::X86_64);
+
+  // 1) Observe with callback hook on UNMAPPED external API VA (no dummy shellcode needed!).
+  {
+    std::vector<PcHookSpec> hooks = {
+        PcHookSpec::from_callback(api_va,
+                                  [](PcHookContext& ctx) {
+                                    const uint64_t arg = ctx.read_reg("rcx");
+                                    ctx.return_from_call(arg * 3ULL + 7ULL);
+                                  }),
+    };
+    auto obs = lifter.observe(snap, TraceStopSpec{32, {stop_pc}, 1, std::nullopt, 1}, {}, false, {}, hooks);
+    ASSERT_EQ(obs.stop_reason, "stop_pc") << obs.error;
+    EXPECT_EQ(obs.final_regs.at("rax"), 137ULL);  // (10*3 + 7) + 100
+  }
+
+  // 2) ConcreteForkOracle supports pc_hooks across eval perturbations.
+  {
+    ConcreteForkOracle oracle(Arch::X86_64, snap, lifter.cache(), {PcHookSpec::return_const(api_va, 0x55ULL)});
+    auto out = oracle.eval({InjectSpec{"b", InjectKind::Reg, "rbx", 0, 64, 0x10ULL, true}},
+                           {CaptureSpec{"res", CaptureKind::Reg, "rax", 0, 64}},
+                           TraceStopSpec{32, {stop_pc}, 1, std::nullopt, 1});
+    EXPECT_EQ(out.at("res"), 0x65ULL);
+  }
+
+  // 3) lift_trace: untainted API hook succeeds cleanly; tainted read without allow_tainted_inputs fails closed;
+  //    explicit allow_tainted_inputs=true succeeds and clears taint on rax.
+  {
+    // (a) rbx tainted, rcx untainted -> hook reads untainted rcx -> succeeds cleanly!
+    TraceLiftOptions opts;
+    opts.injects.push_back(InjectSpec{"b", InjectKind::Reg, "rbx", 0, 64, 100ULL, false});
+    opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rax", 0, 64});
+    opts.stop = TraceStopSpec{32, {stop_pc}, 1, std::nullopt, 1};
+    opts.pc_hooks.push_back(PcHookSpec::from_callback(
+        api_va, [](PcHookContext& ctx) { ctx.return_from_call(ctx.read_reg("rcx") + 5ULL); }));
+    auto lr = lifter.lift_trace(snap, opts);
+    ASSERT_TRUE(lr.ok) << lr.error;
+    auto ev = eval_trace_slice(*lr.module, {500ULL});
+    ASSERT_TRUE(ev.ok && !ev.trapped) << ev.error;
+    EXPECT_EQ(ev.outputs[0], 515ULL);
+
+    // (b) rcx tainted + hook reads rcx with default allow_tainted_inputs=false -> fails closed!
+    TraceLiftOptions bad_opts = opts;
+    bad_opts.injects.push_back(InjectSpec{"c", InjectKind::Reg, "rcx", 0, 64, 10ULL, false});
+    auto bad_lr = lifter.lift_trace(snap, bad_opts);
+    EXPECT_FALSE(bad_lr.ok);
+    EXPECT_EQ(bad_lr.stop_reason, "unsupported");
+    EXPECT_NE(bad_lr.error.find("tainted"), std::string::npos) << bad_lr.error;
+
+    // (c) fast_return with tainted rcx fails closed by default, succeeds with allow_tainted_inputs=true.
+    TraceLiftOptions fr_bad = bad_opts;
+    fr_bad.pc_hooks = {PcHookSpec::return_const(api_va, 77ULL, 0, /*allow_tainted=*/false)};
+    auto fr_bad_res = lifter.lift_trace(snap, fr_bad);
+    EXPECT_FALSE(fr_bad_res.ok);
+    EXPECT_EQ(fr_bad_res.stop_reason, "unsupported");
+
+    TraceLiftOptions fr_ok = bad_opts;
+    fr_ok.pc_hooks = {PcHookSpec::return_const(api_va, 77ULL, 0, /*allow_tainted=*/true)};
+    auto fr_ok_res = lifter.lift_trace(snap, fr_ok);
+    ASSERT_TRUE(fr_ok_res.ok) << fr_ok_res.error;
+    auto ev2 = eval_trace_slice(*fr_ok_res.module, {200ULL, 999ULL});
+    ASSERT_TRUE(ev2.ok && !ev2.trapped) << ev2.error;
+    EXPECT_EQ(ev2.outputs[0], 277ULL);
+  }
+
+  // 4) x86-64 `write_reg("eip", target32)` must redirect PC cleanly (masked to 32 bits).
+  {
+    const VA low_base = 0x00401000ULL;
+    // 0x00: 90 (nop -> hooked to write_reg("eip", low_base + 4))
+    // 0x01: 0F 0B (ud2 -> must be skipped)
+    // 0x03: 90
+    // 0x04: B8 39 05 00 00 (mov eax, 1337)
+    // 0x09: C3 (ret)
+    const std::vector<uint8_t> low_code = {0x90, 0x0F, 0x0B, 0x90, 0xB8, 0x39, 0x05, 0x00, 0x00, 0xC3};
+    TraceSnapshot low_snap;
+    low_snap.arch = Arch::X86_64;
+    low_snap.entry_pc = low_base;
+    low_snap.regs["rip"] = low_base;
+    low_snap.regs["rsp"] = 0x0007FF00ULL;
+    low_snap.memory.add_region(low_base, low_code, MemoryMutability::Constant, "low_code");
+    low_snap.memory.add_region(0x0007F000ULL, std::vector<uint8_t>(0x2000, 0), MemoryMutability::Mutable, "stk");
+    auto obs_eip = lifter.observe(
+        low_snap, TraceStopSpec{16, {low_base + 9}, 1, std::nullopt, 1}, {}, false, {},
+        {PcHookSpec::from_callback(low_base, [&](PcHookContext& ctx) { ctx.write_reg("eip", low_base + 4); })});
+    ASSERT_EQ(obs_eip.stop_reason, "stop_pc") << obs_eip.error;
+    EXPECT_EQ(obs_eip.final_regs.at("rax"), 1337ULL);
+  }
+
+  // 5) x86-32 `fast_return` with `pop_bytes > 0` fails closed when popped stack argument memory is tainted.
+  {
+    const VA x86_base = 0x00401000ULL;
+    const VA x86_api = 0x7DF01000ULL;
+    const VA x86_stk = 0x0007F000ULL;
+    const VA x86_esp = 0x0007FF00ULL;
+    // 0x00: 50                 push eax         (stack arg -> [esp - 4])
+    // 0x01: B8 <x86_api>       mov eax, x86_api
+    // 0x06: FF D0              call eax         (pushes ret addr at [esp - 8]; arg at [esp - 4])
+    // 0x08: C3                 ret
+    std::vector<uint8_t> c32 = {0x50, 0xB8, 0, 0, 0, 0, 0xFF, 0xD0, 0xC3};
+    const uint32_t api32 = static_cast<uint32_t>(x86_api);
+    std::memcpy(c32.data() + 2, &api32, 4);
+    TraceSnapshot s32;
+    s32.arch = Arch::X86;
+    s32.entry_pc = x86_base;
+    s32.regs["eip"] = x86_base;
+    s32.regs["esp"] = x86_esp;
+    s32.regs["eax"] = 0x12345678ULL;
+    s32.memory.add_region(x86_base, c32, MemoryMutability::Constant, "c32");
+    s32.memory.add_region(x86_stk, std::vector<uint8_t>(0x2000, 0), MemoryMutability::Mutable, "stk32");
+
+    TraceLifter lifter32(Arch::X86);
+    TraceLiftOptions o32_bad;
+    o32_bad.injects.push_back(InjectSpec{"a", InjectKind::Reg, "eax", 0, 32, 0x12345678ULL, false});
+    o32_bad.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "eax", 0, 32});
+    o32_bad.stop = TraceStopSpec{16, {x86_base + 8}, 1, std::nullopt, 1};
+    o32_bad.pc_hooks = {PcHookSpec::return_const(x86_api, 0x99ULL, /*pop=*/4, /*allow_tainted=*/false)};
+    auto r32_bad = lifter32.lift_trace(s32, o32_bad);
+    EXPECT_FALSE(r32_bad.ok);
+    EXPECT_EQ(r32_bad.stop_reason, "unsupported");
+    EXPECT_NE(r32_bad.error.find("tainted"), std::string::npos) << r32_bad.error;
+
+    TraceLiftOptions o32_ok = o32_bad;
+    o32_ok.pc_hooks = {PcHookSpec::return_const(x86_api, 0x99ULL, /*pop=*/4, /*allow_tainted=*/true)};
+    auto r32_ok = lifter32.lift_trace(s32, o32_ok);
+    ASSERT_TRUE(r32_ok.ok) << r32_ok.error;
+    EXPECT_EQ(r32_ok.concrete_outputs.at("out"), 0x99ULL);
+  }
+
+  // 6) `read_reg("eflags")` fails closed when non-arithmetic flags (e.g. DF) remain tainted even after
+  //    `xor eax, eax` clears taint on CF/PF/AF/ZF/SF/OF.
+  {
+    // 0x00: 31 C0   xor eax, eax  (clears CF/PF/AF/ZF/SF/OF taint, preserves DF taint)
+    // 0x02: 90      nop           (hook reads eflags)
+    // 0x03: C3      ret
+    const std::vector<uint8_t> df_code = {0x31, 0xC0, 0x90, 0xC3};
+    auto sdf = make_raw_x64_snapshot(df_code, {{"eflags", 0x202ULL}});
+    TraceLiftOptions odf;
+    odf.injects.push_back(InjectSpec{"ef", InjectKind::Reg, "eflags", 0, 64, 0x202ULL, false});
+    odf.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rax", 0, 64});
+    odf.stop = TraceStopSpec{16, {kCodeBase + 3}, 1, std::nullopt, 1};
+    odf.pc_hooks = {PcHookSpec::from_callback(
+        kCodeBase + 2, [](PcHookContext& ctx) { ctx.write_reg("rax", ctx.read_reg("eflags")); })};
+    auto rdf = lifter.lift_trace(sdf, odf);
+    EXPECT_FALSE(rdf.ok);
+    EXPECT_EQ(rdf.stop_reason, "unsupported");
+    EXPECT_NE(rdf.error.find("tainted eflags"), std::string::npos) << rdf.error;
+  }
+}
+
 }  // namespace

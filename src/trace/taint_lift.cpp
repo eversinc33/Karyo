@@ -7,6 +7,7 @@
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/InstructionSimplify.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -137,7 +138,7 @@ void TaintState::clear_unique(uint16_t max_bytes) {
 
 void TaintState::set_reg_taint(uint64_t off, uint32_t size, llvm::Value* val) {
   if (size == 0) return;
-  if (val == nullptr || size > 255 || !val->getType()->isIntegerTy()) {
+  if (val == nullptr || size > 255 || !val->getType()->isIntegerTy() || llvm::isa<llvm::ConstantInt>(val)) {
     clear_reg_taint(off, size);
     return;
   }
@@ -202,7 +203,7 @@ llvm::Value* TaintState::read_reg_val(uint64_t off, uint32_t size, const uint8_t
 
 void TaintState::set_unique_taint(uint16_t off, uint32_t size, llvm::Value* val) {
   if (size == 0) return;
-  if (val == nullptr || size > 255 || !val->getType()->isIntegerTy()) {
+  if (val == nullptr || size > 255 || !val->getType()->isIntegerTy() || llvm::isa<llvm::ConstantInt>(val)) {
     clear_unique_taint(off, size);
     return;
   }
@@ -262,7 +263,7 @@ llvm::Value* TaintState::read_unique_val(uint16_t off, uint32_t size, const uint
 
 void TaintState::set_mem_taint(VA addr, uint32_t size, llvm::Value* val) {
   if (size == 0) return;
-  if (val == nullptr || size > 255 || !val->getType()->isIntegerTy()) {
+  if (val == nullptr || size > 255 || !val->getType()->isIntegerTy() || llvm::isa<llvm::ConstantInt>(val)) {
     clear_mem_taint(addr, size);
     return;
   }
@@ -426,6 +427,329 @@ llvm::Value* TaintState::assemble_bytes(const TaintedByte* slots, const uint8_t*
   return acc;
 }
 
+namespace {
+
+constexpr unsigned kMaxOnlineLinearTerms = 32;
+
+/// Bounded online XOR-linear normalizer: flattens up to `kMaxOnlineLinearTerms` XOR leaves,
+/// folds constants, and pairwise cancels identical `Value*` leaves (`(x ^ m1 ^ m2) ^ m1 -> x ^ m2`,
+/// `(x ^ m) ^ (x ^ m) -> 0`). Only rebuilds when cancellation or constant merging strictly shrinks the chain.
+llvm::Value* simplify_xor_linear_online(llvm::BinaryOperator* root, llvm::IRBuilder<>& b) {
+  auto* ity = llvm::dyn_cast<llvm::IntegerType>(root->getType());
+  if (!ity) return nullptr;
+  const unsigned bw = ity->getBitWidth();
+
+  llvm::SmallVector<llvm::Value*, 32> stack;
+  llvm::SmallVector<llvm::Value*, 32> terms;
+  llvm::APInt const_acc(bw, 0);
+  unsigned const_leaves = 0;
+  unsigned total_leaves = 0;
+  bool cancelled_any = false;
+
+  stack.push_back(root->getOperand(1));
+  stack.push_back(root->getOperand(0));
+  while (!stack.empty()) {
+    llvm::Value* cur = stack.pop_back_val();
+    if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur);
+        bo && bo->getOpcode() == llvm::Instruction::Xor && bo->getType() == ity &&
+        total_leaves + stack.size() + 2 <= kMaxOnlineLinearTerms) {
+      stack.push_back(bo->getOperand(1));
+      stack.push_back(bo->getOperand(0));
+      continue;
+    }
+    ++total_leaves;
+    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
+      const_acc ^= ci->getValue();
+      ++const_leaves;
+      continue;
+    }
+    auto it = std::find(terms.begin(), terms.end(), cur);
+    if (it != terms.end()) {
+      terms.erase(it);
+      cancelled_any = true;
+    } else {
+      terms.push_back(cur);
+    }
+  }
+
+  const bool const_folded = (const_leaves >= 2) || (const_leaves == 1 && const_acc.isZero());
+  if (!cancelled_any && !const_folded) return nullptr;
+
+  if (terms.empty()) {
+    return llvm::ConstantInt::get(ity, const_acc);
+  }
+  llvm::Value* acc = terms[0];
+  for (size_t i = 1; i < terms.size(); ++i) {
+    acc = b.CreateXor(acc, terms[i]);
+  }
+  if (!const_acc.isZero()) {
+    acc = b.CreateXor(acc, llvm::ConstantInt::get(ity, const_acc));
+  }
+  return acc;
+}
+
+/// Bounded online wrapping add/sub linear normalizer: flattens up to `kMaxOnlineLinearTerms`
+/// wrapping `add`/`sub` leaves (no `nsw`/`nuw`), folds constants, and cancels opposite-signed
+/// identical `Value*` leaves (`(x + m1 - m2) - m1 -> x - m2`, `(x + c1) + c2 -> x + (c1 + c2)`).
+llvm::Value* simplify_add_sub_linear_online(llvm::BinaryOperator* root, llvm::IRBuilder<>& b) {
+  auto* ity = llvm::dyn_cast<llvm::IntegerType>(root->getType());
+  if (!ity || root->hasNoSignedWrap() || root->hasNoUnsignedWrap()) return nullptr;
+  const unsigned bw = ity->getBitWidth();
+
+  struct WorkItem {
+    llvm::Value* v;
+    int64_t sign;
+  };
+  llvm::SmallVector<WorkItem, 32> stack;
+  llvm::SmallVector<std::pair<llvm::Value*, int64_t>, 32> terms;
+  llvm::APInt const_acc(bw, 0);
+  unsigned const_leaves = 0;
+  unsigned raw_non_const = 0;
+  unsigned total_leaves = 0;
+
+  if (root->getOpcode() == llvm::Instruction::Add) {
+    stack.push_back({root->getOperand(1), 1});
+    stack.push_back({root->getOperand(0), 1});
+  } else {
+    stack.push_back({root->getOperand(1), -1});
+    stack.push_back({root->getOperand(0), 1});
+  }
+
+  while (!stack.empty()) {
+    const WorkItem cur = stack.pop_back_val();
+    if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur.v);
+        bo && (bo->getOpcode() == llvm::Instruction::Add || bo->getOpcode() == llvm::Instruction::Sub) &&
+        bo->getType() == ity && !bo->hasNoSignedWrap() && !bo->hasNoUnsignedWrap() &&
+        total_leaves + stack.size() + 2 <= kMaxOnlineLinearTerms) {
+      const int64_t rhs_sign = (bo->getOpcode() == llvm::Instruction::Add) ? cur.sign : -cur.sign;
+      stack.push_back({bo->getOperand(1), rhs_sign});
+      stack.push_back({bo->getOperand(0), cur.sign});
+      continue;
+    }
+    ++total_leaves;
+    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur.v)) {
+      if (cur.sign > 0) {
+        const_acc += ci->getValue();
+      } else {
+        const_acc -= ci->getValue();
+      }
+      ++const_leaves;
+      continue;
+    }
+    ++raw_non_const;
+    bool found = false;
+    for (auto& [tv, coeff] : terms) {
+      if (tv == cur.v) {
+        coeff += cur.sign;
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      terms.push_back({cur.v, cur.sign});
+    }
+  }
+
+  uint64_t final_abs_sum = 0;
+  llvm::SmallVector<std::pair<llvm::Value*, int64_t>, 32> live_terms;
+  for (const auto& [tv, coeff] : terms) {
+    if (coeff != 0) {
+      final_abs_sum += static_cast<uint64_t>(coeff > 0 ? coeff : -coeff);
+      live_terms.push_back({tv, coeff});
+    }
+  }
+
+  const bool cancelled_any = (final_abs_sum < raw_non_const);
+  const bool const_folded = (const_leaves >= 2);
+  if (!cancelled_any && !const_folded) return nullptr;
+
+  if (live_terms.empty()) {
+    return llvm::ConstantInt::get(ity, const_acc);
+  }
+
+  llvm::Value* acc = nullptr;
+  for (const auto& [tv, coeff] : live_terms) {
+    if (coeff > 0) {
+      for (int64_t k = 0; k < coeff; ++k) {
+        acc = (acc == nullptr) ? tv : b.CreateAdd(acc, tv);
+      }
+    }
+  }
+  if (!const_acc.isZero()) {
+    llvm::Value* cv = llvm::ConstantInt::get(b.getContext(), const_acc);
+    acc = (acc == nullptr) ? cv : b.CreateAdd(acc, cv);
+  }
+  for (const auto& [tv, coeff] : live_terms) {
+    if (coeff < 0) {
+      for (int64_t k = 0; k < -coeff; ++k) {
+        acc = (acc == nullptr) ? b.CreateSub(llvm::ConstantInt::get(ity, 0), tv) : b.CreateSub(acc, tv);
+      }
+    }
+  }
+  return acc ? acc : llvm::ConstantInt::get(ity, 0);
+}
+
+}  // namespace
+
+TaintState::EmitMark TaintState::current_emit_mark() const {
+  if (fn_ == nullptr || fn_->empty()) return {};
+  llvm::BasicBlock* cur_bb = builder_->ir.GetInsertBlock();
+  if (cur_bb == nullptr) cur_bb = &fn_->getEntryBlock();
+  return EmitMark{cur_bb, cur_bb->empty() ? nullptr : &cur_bb->back()};
+}
+
+llvm::Value* TaintState::simplify_online(llvm::Value* val, EmitMark mark, bool& emitted_new) {
+  emitted_new = false;
+  if (val == nullptr || fn_ == nullptr || fn_->empty()) return val;
+  llvm::IRBuilder<>& b = builder();
+  llvm::BasicBlock* cur_bb = b.GetInsertBlock();
+  if (cur_bb == nullptr) cur_bb = &fn_->getEntryBlock();
+
+  const bool switched_bb = (cur_bb != mark.bb);
+  llvm::SmallVector<llvm::Instruction*, 16> created;
+  auto it = (switched_bb || mark.tail == nullptr) ? cur_bb->begin() : std::next(mark.tail->getIterator());
+  for (; it != cur_bb->end(); ++it) {
+    created.push_back(&*it);
+  }
+  if (created.empty()) {
+    emitted_new = switched_bb && !llvm::isa<llvm::ConstantInt>(val);
+    return val;
+  }
+
+  const llvm::SimplifyQuery sq(mod_.getDataLayout());
+
+  auto make_cse_key = [](const llvm::Instruction* inst, CseKey& out) -> bool {
+    if (inst->isTerminator() || inst->mayHaveSideEffects() || inst->mayReadOrWriteMemory()) return false;
+    const unsigned opc = inst->getOpcode();
+    if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+      if (opc == llvm::Instruction::UDiv || opc == llvm::Instruction::SDiv || opc == llvm::Instruction::URem ||
+          opc == llvm::Instruction::SRem) {
+        return false;
+      }
+      if (bo->hasNoSignedWrap() || bo->hasNoUnsignedWrap() || bo->isExact()) return false;
+      const llvm::Value* a = bo->getOperand(0);
+      const llvm::Value* c = bo->getOperand(1);
+      if (bo->isCommutative() && a > c) std::swap(a, c);
+      out = CseKey{opc, 0, bo->getType(), a, c, nullptr};
+      return true;
+    }
+    if (const auto* ci = llvm::dyn_cast<llvm::CastInst>(inst)) {
+      out = CseKey{opc, 0, ci->getType(), ci->getOperand(0), nullptr, nullptr};
+      return true;
+    }
+    if (const auto* ic = llvm::dyn_cast<llvm::ICmpInst>(inst)) {
+      auto pred = ic->getPredicate();
+      const llvm::Value* a = ic->getOperand(0);
+      const llvm::Value* c = ic->getOperand(1);
+      if (ic->isCommutative() && a > c) std::swap(a, c);
+      out = CseKey{opc, static_cast<uint32_t>(pred), ic->getType(), a, c, nullptr};
+      return true;
+    }
+    if (const auto* si = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+      out = CseKey{opc, 0, si->getType(), si->getCondition(), si->getTrueValue(), si->getFalseValue()};
+      return true;
+    }
+    if (const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(inst)) {
+      const auto id = ii->getIntrinsicID();
+      if ((id == llvm::Intrinsic::ctpop || id == llvm::Intrinsic::bswap || id == llvm::Intrinsic::bitreverse) &&
+          ii->arg_size() == 1) {
+        out = CseKey{opc, static_cast<uint32_t>(id), ii->getType(), ii->getArgOperand(0), nullptr, nullptr};
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (llvm::Instruction* inst : created) {
+    if (inst->isTerminator()) continue;
+    llvm::Value* simp = llvm::simplifyInstruction(inst, sq);
+    if (simp == nullptr) {
+      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+        if (bo->getOpcode() == llvm::Instruction::Xor) {
+          b.SetInsertPoint(inst);
+          simp = simplify_xor_linear_online(bo, b);
+          b.SetInsertPoint(cur_bb);
+        } else if (bo->getOpcode() == llvm::Instruction::Add || bo->getOpcode() == llvm::Instruction::Sub) {
+          b.SetInsertPoint(inst);
+          simp = simplify_add_sub_linear_online(bo, b);
+          b.SetInsertPoint(cur_bb);
+        }
+      }
+    }
+    if (simp == nullptr) {
+      CseKey key;
+      if (make_cse_key(inst, key)) {
+        if (auto it = cse_map_.find(key); it != cse_map_.end()) {
+          simp = it->second;
+        }
+      }
+    }
+    if (simp != nullptr && simp != inst) {
+      inst->replaceAllUsesWith(simp);
+      if (val == inst) {
+        val = simp;
+      }
+    }
+  }
+
+  // Also deduplicate any replacement instructions inserted by linear normalizers against `cse_map_`,
+  // and erase all dead newly created non-terminator instructions strictly after `mark`.
+  llvm::SmallVector<llvm::Instruction*, 16> tail_insts;
+  auto erase_it = (switched_bb || mark.tail == nullptr) ? cur_bb->begin() : std::next(mark.tail->getIterator());
+  for (; erase_it != cur_bb->end(); ++erase_it) {
+    tail_insts.push_back(&*erase_it);
+  }
+  for (llvm::Instruction* inst : tail_insts) {
+    if (inst->isTerminator() || (inst->use_empty() && inst != val)) continue;
+    CseKey key;
+    if (make_cse_key(inst, key)) {
+      if (auto it = cse_map_.find(key); it != cse_map_.end() && it->second != inst) {
+        inst->replaceAllUsesWith(it->second);
+        if (val == inst) {
+          val = it->second;
+        }
+      }
+    }
+  }
+  for (auto rit = tail_insts.rbegin(); rit != tail_insts.rend(); ++rit) {
+    llvm::Instruction* inst = *rit;
+    if (inst != val && inst->use_empty() && !inst->isTerminator() && !inst->mayHaveSideEffects()) {
+      inst->eraseFromParent();
+    }
+  }
+
+  // Register surviving newly emitted pure instructions in `cse_map_` (never holding erased pointers).
+  static constexpr size_t kMaxCseEntries = 65536;
+  if (cse_map_.size() < kMaxCseEntries) {
+    auto reg_it = (switched_bb || mark.tail == nullptr) ? cur_bb->begin() : std::next(mark.tail->getIterator());
+    for (; reg_it != cur_bb->end() && cse_map_.size() < kMaxCseEntries; ++reg_it) {
+      CseKey key;
+      if (make_cse_key(&*reg_it, key)) {
+        cse_map_.try_emplace(key, &*reg_it);
+      }
+    }
+  }
+
+  llvm::Instruction* new_tail = cur_bb->empty() ? nullptr : &cur_bb->back();
+  emitted_new = (!llvm::isa<llvm::ConstantInt>(val)) && (switched_bb || new_tail != mark.tail);
+  return val;
+}
+
+void TaintState::emit_cmov_select(const FlatVarnode& dst, llvm::Value* cond_i1, llvm::Value* old_sym,
+                                  llvm::Value* new_sym, EmitMark mark) {
+  llvm::Value* sel = builder().CreateSelect(cond_i1, old_sym, new_sym);
+  bool emitted_new = false;
+  sel = simplify_online(sel, mark, emitted_new);
+  if (llvm::isa<llvm::ConstantInt>(sel)) {
+    write_varnode_val(dst, nullptr);
+    return;
+  }
+  if (emitted_new) {
+    ++tainted_ops_emitted_;
+  }
+  write_varnode_val(dst, sel);
+}
+
 bool TaintState::handle_pure_op(const FlatOp& op, const uint8_t* in0_conc, const uint8_t* in1_conc,
                                 const uint8_t* /*out_conc*/) {
   if (!op.has_output || op.out.size == 0) return true;
@@ -449,11 +773,15 @@ bool TaintState::handle_pure_op(const FlatOp& op, const uint8_t* in0_conc, const
       write_varnode_val(op.out, nullptr);
       return false;
     }
+    const EmitMark mark = current_emit_mark();
     llvm::Value* v = read_varnode_val(op.in[0], in0_conc);
+    bool emitted_new = false;
+    v = simplify_online(v, mark, emitted_new);
     write_varnode_val(op.out, v);
     return true;
   }
 
+  const EmitMark mark = current_emit_mark();
   const uint8_t arg_count = (opc == ghidra::CPUI_SUBPIECE) ? std::min<uint8_t>(n_in, 1) : std::min<uint8_t>(n_in, 2);
   llvm::SmallVector<llvm::Value*, 2> args;
   args.reserve(arg_count);
@@ -479,12 +807,17 @@ bool TaintState::handle_pure_op(const FlatOp& op, const uint8_t* in0_conc, const
     write_varnode_val(op.out, nullptr);
     return false;
   }
+
+  bool emitted_new = false;
+  res = simplify_online(res, mark, emitted_new);
   if (llvm::isa<llvm::ConstantInt>(res)) {
     write_varnode_val(op.out, nullptr);
     return true;
   }
 
-  ++tainted_ops_emitted_;
+  if (emitted_new) {
+    ++tainted_ops_emitted_;
+  }
   write_varnode_val(op.out, res);
   return true;
 }
@@ -526,6 +859,7 @@ bool TaintState::handle_callother(const FlatOp& op, std::string_view userop_name
     return false;
   }
 
+  const EmitMark mark = current_emit_mark();
   llvm::SmallVector<llvm::Value*, 3> args;
   args.reserve(arity);
   for (unsigned k = 0; k < arity; ++k) {
@@ -543,13 +877,18 @@ bool TaintState::handle_callother(const FlatOp& op, std::string_view userop_name
     write_varnode_val(op.out, nullptr);
     return false;
   }
+
+  bool emitted_new = false;
+  res = simplify_online(res, mark, emitted_new);
   if (llvm::isa<llvm::ConstantInt>(res)) {
     write_varnode_val(op.out, nullptr);
     clear_upper_gpr32();
     return true;
   }
 
-  ++tainted_ops_emitted_;
+  if (emitted_new) {
+    ++tainted_ops_emitted_;
+  }
   write_varnode_val(op.out, res);
   clear_upper_gpr32();
   return true;
@@ -800,6 +1139,10 @@ TraceLiftResult TraceLifter::lift_trace(const TraceSnapshot& snap, const TraceLi
       hooks.captures.push_back(pc_cap);
       use_hooks = true;
     }
+  }
+  for (const auto& h : opts.pc_hooks) {
+    hooks.pc_hooks.push_back(trace_detail::StepperHooks::ActivePcHook{&h, 0});
+    use_hooks = true;
   }
 
   trace_detail::ObserverState obs;

@@ -332,6 +332,7 @@ class Project:
         fast_forward: bool = False,
         break_on_pc_hits: Optional[Sequence[Any]] = None,
         stack_size: Optional[int] = None,
+        pc_hooks: Optional[Any] = None,
     ) -> EmulationResult:
         va = self._resolve_va(va_or_fn)
         ov_handle = overlay._handle if overlay is not None else None
@@ -363,6 +364,7 @@ class Project:
             bool(fast_forward),
             list(break_on_pc_hits) if break_on_pc_hits is not None else None,
             int(stack_size) if stack_size is not None else None,
+            pc_hooks,
         )
 
     def capture_trace_snapshot(
@@ -386,6 +388,7 @@ class Project:
         input_case: Optional[InputCase] = None,
         cpuid: Optional[Dict[Union[int, tuple[int, int]], Sequence[int]]] = None,
         protect_ranges: Optional[Sequence[tuple[int, int, str]]] = None,
+        pc_hooks: Optional[Any] = None,
     ) -> TraceSnapshot:
         """Fast-forward concrete execution and capture a `TraceSnapshot` (regs + stack + writable sections)."""
         va = self._resolve_va(va_or_fn)
@@ -410,6 +413,7 @@ class Project:
             protect_ranges,
             None,
             int(stack_size) if stack_size is not None else None,
+            pc_hooks,
         )
         return TraceSnapshot(native_snap)
 
@@ -423,6 +427,7 @@ class Project:
         watch_pcs: Optional[Sequence[int]] = None,
         on_event: Optional[Callable[[Any], None]] = None,
         perturbations: Sequence[Any] = (),
+        pc_hooks: Optional[Any] = None,
     ) -> TraceObservationReport:
         """Run concrete P-Code observation on `snapshot` using the project's shared P-Code cache."""
         snap_handle = snapshot._handle if isinstance(snapshot, TraceSnapshot) else snapshot
@@ -441,6 +446,7 @@ class Project:
             bool(collect_builtins),
             on_event,
             native_perts,
+            pc_hooks,
         )
 
     def lift_trace(
@@ -459,6 +465,7 @@ class Project:
         watch_pcs: Optional[Sequence[int]] = None,
         on_event: Optional[Callable[[Any], None]] = None,
         max_tainted_ops: int = 0,
+        pc_hooks: Optional[Any] = None,
     ) -> TraceLiftResult:
         """Run lazy-taint symbolic trace slicing on `snapshot`, returning a `!karyo.trace_slice` `LiftedIR`."""
         snap_handle = snapshot._handle if isinstance(snapshot, TraceSnapshot) else snapshot
@@ -472,6 +479,8 @@ class Project:
         opts.function_name = str(function_name)
         opts.collect_builtin_observers = bool(collect_builtin_observers)
         opts.max_tainted_ops = int(max_tainted_ops)
+        if pc_hooks is not None:
+            opts.pc_hooks = pc_hooks
         if event_mask != 0 or watch_pcs is not None:
             obs = _native.TraceObserverSpec()
             obs.event_mask = int(event_mask)
@@ -481,10 +490,12 @@ class Project:
         native_res = self._handle.lift_trace(snap_handle, opts, on_event)
         return TraceLiftResult._from_native(native_res)
 
-    def concrete_oracle(self, snapshot: TraceSnapshot) -> ConcreteForkOracle:
+    def concrete_oracle(
+        self, snapshot: TraceSnapshot, *, pc_hooks: Optional[Any] = None
+    ) -> ConcreteForkOracle:
         """Create a copy-on-write `ConcreteForkOracle` bound to `snapshot` and the shared P-Code cache."""
         snap_handle = snapshot._handle if isinstance(snapshot, TraceSnapshot) else snapshot
-        return ConcreteForkOracle(self._handle.create_concrete_oracle(snap_handle))
+        return ConcreteForkOracle(self._handle.create_concrete_oracle(snap_handle, pc_hooks))
 
     def _build_concolic_result(
         self,

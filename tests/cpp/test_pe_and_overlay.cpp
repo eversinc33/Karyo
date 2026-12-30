@@ -1574,3 +1574,84 @@ TEST(MicroEmulatorTest, ResumePreservesStackSlotAndValidatesSnapshotRanges) {
     }
   }
 }
+
+TEST(MicroEmulatorTest, PcHooksCallbackFastReturnStdcallAndBudget) {
+  // x86-64:
+  //   0x00: E8 0B 00 00 00       call +11 (0x10: helper)
+  //   0x05: 48 05 00 01 00 00    add rax, 0x100
+  //   0x0B: C3                   ret
+  //   0x0C..0x0F: 90 90 90 90
+  //   0x10: 0F 0B                ud2 (must NEVER execute when hooked!)
+  const karyo::VA text_va = 0x140001000ULL;
+  const karyo::VA helper_va = text_va + 0x10;
+  const karyo::VA buf_va = 0x140002000ULL;
+  const std::vector<uint8_t> code64 = {
+      0xE8, 0x0B, 0x00, 0x00, 0x00, 0x48, 0x05, 0x00, 0x01, 0x00, 0x00, 0xC3, 0x90, 0x90, 0x90, 0x90, 0x0F, 0x0B,
+  };
+  auto img = karyo::PEImage::load_bytes(build_minimal_pe64(code64, std::vector<uint8_t>(16, 0)), "pchook64.exe");
+  ASSERT_NE(img, nullptr);
+  karyo::MicroEmulator emu(karyo::Arch::X86_64);
+
+  // 1) Callback hook reads rcx, writes memory via write_mem, and skips ud2 via return_from_call.
+  {
+    karyo::OverlayMap ov = img->clone_overlay();
+    ov.add_region(buf_va, std::vector<uint8_t>(16, 0), karyo::MemoryMutability::Mutable, "hook_buf");
+    karyo::EmulationOptions opts;
+    opts.initial_regs["rcx"] = buf_va;
+    opts.snapshot_ranges.emplace_back(buf_va, 4);
+    uint64_t hits = 0;
+    opts.pc_hooks.push_back(karyo::PcHookSpec::from_callback(helper_va, [&](karyo::PcHookContext& ctx) {
+      hits = ctx.hit_count();
+      const uint64_t dst = ctx.read_reg("rcx");
+      const uint32_t marker = 0x12345678u;
+      ctx.write_mem(dst, reinterpret_cast<const uint8_t*>(&marker), 4);
+      ctx.return_from_call(0x42ULL);
+    }));
+    auto res = emu.emulate(*img, text_va, &ov, opts);
+    ASSERT_TRUE(res.halted_cleanly) << res.error;
+    EXPECT_EQ(hits, 1u);
+    EXPECT_EQ(res.final_regs["rax"], 0x142ULL);
+    uint32_t got = 0;
+    std::memcpy(&got, res.snapshots.at(buf_va).data(), 4);
+    EXPECT_EQ(got, 0x12345678u);
+  }
+
+  // 2) Declarative zero-GIL return_const works under fast_forward=true too.
+  {
+    karyo::EmulationOptions opts;
+    opts.record_trace = false;
+    opts.fast_forward = true;
+    opts.pc_hooks.push_back(karyo::PcHookSpec::return_const(helper_va, 0x1000ULL));
+    auto res = emu.emulate(*img, text_va, nullptr, opts);
+    ASSERT_TRUE(res.halted_cleanly) << res.error;
+    EXPECT_EQ(res.final_regs["rax"], 0x1100ULL);
+  }
+
+  // 3) Self-redirecting hook obeys max_insns budget instead of looping infinitely.
+  {
+    karyo::EmulationOptions opts;
+    opts.max_insns = 10;
+    opts.pc_hooks.push_back(
+        karyo::PcHookSpec::from_callback(helper_va, [](karyo::PcHookContext& ctx) { ctx.set_pc(ctx.pc()); }));
+    auto res = emu.emulate(*img, text_va, nullptr, opts);
+    EXPECT_FALSE(res.halted_cleanly);
+    EXPECT_TRUE(res.hit_insn_limit);
+  }
+
+  // 4) x86-32 stdcall return_const pops 8 bytes of stack arguments cleanly.
+  {
+    // 0x00: 6A 02; 6A 01; E8 06 00 00 00 (call +6 -> 0x0F); 83 C0 05 (add eax, 5); C3 (ret); 90; 0F 0B (ud2)
+    const karyo::VA t32 = 0x00401000ULL;
+    const std::vector<uint8_t> code32 = {
+        0x6A, 0x02, 0x6A, 0x01, 0xE8, 0x06, 0x00, 0x00, 0x00, 0x83, 0xC0, 0x05, 0xC3, 0x90, 0x90, 0x0F, 0x0B,
+    };
+    auto img32 = karyo::PEImage::load_bytes(build_minimal_pe32(code32), "pchook32.exe");
+    ASSERT_NE(img32, nullptr);
+    karyo::MicroEmulator emu32(karyo::Arch::X86);
+    karyo::EmulationOptions opts;
+    opts.pc_hooks.push_back(karyo::PcHookSpec::return_const(t32 + 0x0F, 0x20ULL, /*pop=*/8u));
+    auto res = emu32.emulate(*img32, t32, nullptr, opts);
+    ASSERT_TRUE(res.halted_cleanly) << res.error;
+    EXPECT_EQ(res.final_regs["eax"], 0x25ULL);
+  }
+}

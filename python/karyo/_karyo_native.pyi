@@ -128,6 +128,43 @@ class BreakpointHitSpec:
     def __init__(self, pc: int = 0, stop_on_hit: int = 1) -> None: ...
 
 
+class PcHookContext:
+    arch: Final[str]
+    pc: Final[int]
+    hit_count: Final[int]
+    def read_reg(self, name: str) -> int: ...
+    def write_reg(self, name: str, value: int) -> None: ...
+    def read_mem(self, va: int, size: int) -> bytes: ...
+    def write_mem(self, va: int, data: bytes) -> None: ...
+    def set_pc(self, next_pc: int) -> None: ...
+    def stop(self) -> None: ...
+    def return_from_call(
+        self, ret_val: Optional[int] = None, pop_bytes: int = 0
+    ) -> None: ...
+
+
+class PcHookSpec:
+    pc: int
+    fast_return: bool
+    ret_value: Optional[int]
+    pop_bytes: int
+    allow_tainted_inputs: bool
+    def __init__(self) -> None: ...
+    @staticmethod
+    def from_callback(
+        pc: int,
+        callback: Callable[[PcHookContext], None],
+        allow_tainted_inputs: bool = False,
+    ) -> PcHookSpec: ...
+    @staticmethod
+    def return_const(
+        pc: int,
+        ret_value: Optional[int] = None,
+        pop_bytes: int = 0,
+        allow_tainted_inputs: bool = False,
+    ) -> PcHookSpec: ...
+
+
 class EmulationOptions:
     initial_regs: Dict[str, int]
     stack_args: List[int]
@@ -154,6 +191,7 @@ class EmulationOptions:
     capture_read_regs: bool
     cpuid: Dict[Union[int, Tuple[int, int]], Tuple[int, int, int, int]]
     protect_ranges: List[Tuple[int, int, str]]
+    pc_hooks: Any
     def __init__(self) -> None: ...
 
 
@@ -1016,6 +1054,7 @@ class TraceLiftOptions:
     collect_builtin_observers: bool
     observer: TraceObserverSpec
     max_tainted_ops: int
+    pc_hooks: Any
     def __init__(self) -> None: ...
 
 
@@ -1110,6 +1149,7 @@ class ConcreteForkOracle:
         arch: str,
         base_snapshot: TraceSnapshot,
         cache: Optional[PCodeTraceCache] = None,
+        pc_hooks: Any = None,
     ) -> None: ...
     def advance_to(self, stop: TraceStopSpec) -> TraceLiftStats: ...
     def snapshot(self) -> TraceSnapshot: ...
@@ -1146,6 +1186,7 @@ class TraceLifter:
         collect_builtins: bool = True,
         on_event: Optional[Callable[[TraceEvent], None]] = None,
         perturbations: Sequence[InjectSpec] = (),
+        pc_hooks: Any = None,
     ) -> TraceObservationReport: ...
     def lift_trace(
         self,
@@ -1250,6 +1291,7 @@ class Project:
         fast_forward: bool = False,
         break_on_pc_hits: Optional[Sequence[Any]] = None,
         stack_size: Optional[int] = None,
+        pc_hooks: Any = None,
     ) -> EmulationResult: ...
     def capture_trace_snapshot(
         self,
@@ -1272,6 +1314,7 @@ class Project:
         protect_ranges: Optional[Sequence[Tuple[int, int, str]]] = None,
         options: Optional[EmulationOptions] = None,
         stack_size: Optional[int] = None,
+        pc_hooks: Any = None,
     ) -> TraceSnapshot: ...
     def trace_observe(
         self,
@@ -1281,6 +1324,7 @@ class Project:
         collect_builtins: bool = True,
         on_event: Optional[Callable[[TraceEvent], None]] = None,
         perturbations: Sequence[InjectSpec] = (),
+        pc_hooks: Any = None,
     ) -> TraceObservationReport: ...
     def lift_trace(
         self,
@@ -1288,7 +1332,9 @@ class Project:
         options: TraceLiftOptions,
         on_event: Optional[Callable[[TraceEvent], None]] = None,
     ) -> TraceLiftResult: ...
-    def create_concrete_oracle(self, snapshot: TraceSnapshot) -> ConcreteForkOracle: ...
+    def create_concrete_oracle(
+        self, snapshot: TraceSnapshot, pc_hooks: Any = None
+    ) -> ConcreteForkOracle: ...
     def explore_concolic(
         self, config: Any, overlay: Optional[OverlayMap] = None
     ) -> NativeConcolicReport: ...

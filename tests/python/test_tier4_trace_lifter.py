@@ -390,3 +390,135 @@ def test_python_b2b_emulator_and_trace_fixes(tmp_path):
     ev_simd = res_simd.eval_concrete([int.from_bytes(a_bytes[:8], "little")])
     assert ev_simd.ok and not ev_simd.trapped
     assert ev_simd.outputs[0] == expected_o0
+
+    # Online simplification cancels masked shares (`((x ^ m1) ^ m2) ^ (m1 ^ m2) -> x`) without post-opt.
+    unmask_code = bytes([
+        0x49, 0x89, 0xC0,  # mov r8, rax
+        0x49, 0x31, 0xD0,  # xor r8, rdx
+        0x49, 0x31, 0xF0,  # xor r8, rsi
+        0x49, 0x89, 0xD1,  # mov r9, rdx
+        0x49, 0x31, 0xF1,  # xor r9, rsi
+        0x4D, 0x31, 0xC8,  # xor r8, r9
+        0xEB, 0x00,        # jmp +0
+        0xC3,
+    ])
+    proj_um = karyo.from_raw_code("x86_64", 0x140000000, CODE_BASE, unmask_code, str(tmp_path / "ws_um"))
+    snap_um = proj_um.capture_trace_snapshot(
+        CODE_BASE, regs={"rax": 0x1234, "rdx": 0xAAAA, "rsi": 0x5555}, stop_va=CODE_BASE, max_insns=0
+    )
+    res_um = proj_um.lift_trace(
+        snap_um,
+        injects=[InjectSpec.reg("x", "rax"), InjectSpec.reg("m1", "rdx"), InjectSpec.reg("m2", "rsi")],
+        captures=[CaptureSpec.reg("r8", "r8")],
+        stop=TraceStopSpec(max_steps=32, stop_pcs=[CODE_BASE + len(unmask_code) - 1]),
+        optimize_ir=False,
+        max_tainted_ops=12,
+    )
+    assert res_um.ok, res_um.error
+    ev_um = res_um.eval_concrete([0xFEEDFACE12345678, 0x1111, 0x2222])
+    assert ev_um.ok and not ev_um.trapped
+    assert ev_um.outputs[0] == 0xFEEDFACE12345678
+
+    # PC/call hooks in Python across `emulate`, `trace_observe`, `concrete_oracle`, and `lift_trace`.
+    #   0x00: E8 0B 00 00 00       call +11 (0x10: helper)
+    #   0x05: 48 01 D8             add rax, rbx
+    #   0x08: C3                   ret
+    #   0x09..0x0F: 90 * 7
+    #   0x10: 0F 0B                ud2
+    hook_code = bytes([
+        0xE8, 0x0B, 0x00, 0x00, 0x00,
+        0x48, 0x01, 0xD8,
+        0xC3,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x0F, 0x0B,
+    ])
+    helper_va = CODE_BASE + 0x10
+    proj_hk = karyo.from_raw_code("x86_64", 0x140000000, CODE_BASE, hook_code, str(tmp_path / "ws_hook"))
+
+    leaked_ctx = []
+
+    def py_helper(ctx):
+        leaked_ctx.append(ctx)
+        ctx.return_from_call(ret_val=ctx.read_reg("rcx") * 2 + 1)
+
+    emu_hk = proj_hk.emulate(CODE_BASE, regs={"rcx": 20, "rbx": 5}, pc_hooks={helper_va: py_helper})
+    assert emu_hk.halted_cleanly, emu_hk.error
+    assert emu_hk.final_regs["rax"] == 46
+    with pytest.raises(RuntimeError, match="expired"):
+        leaked_ctx[0].read_reg("rax")
+
+    snap_hk = proj_hk.capture_trace_snapshot(
+        CODE_BASE, regs={"rcx": 20, "rbx": 5}, break_on_pcs=[CODE_BASE], max_insns=1
+    )
+    obs_hk = proj_hk.trace_observe(
+        snap_hk,
+        TraceStopSpec(max_steps=32, stop_pcs=[CODE_BASE + 8]),
+        collect_builtins=False,
+        pc_hooks={helper_va: py_helper},
+    )
+    assert obs_hk.stop_reason == "stop_pc", obs_hk.error
+    assert obs_hk.final_regs["rax"] == 46
+
+    ora_hk = proj_hk.concrete_oracle(snap_hk, pc_hooks=[karyo.PcHookSpec.return_const(helper_va, 100)])
+    out_hk = ora_hk.eval(
+        [InjectSpec.reg("b", "rbx", concrete_value=7, override_snapshot=True)],
+        [CaptureSpec.reg("out", "rax")],
+        TraceStopSpec(max_steps=32, stop_pcs=[CODE_BASE + 8]),
+    )
+    assert out_hk["out"] == 107
+
+    # In `lift_trace`, hooking with untainted `rcx` succeeds, while tainted `rcx` fails closed by default.
+    res_hk_ok = proj_hk.lift_trace(
+        snap_hk,
+        injects=[InjectSpec.reg("b", "rbx")],
+        captures=[CaptureSpec.reg("out", "rax")],
+        stop=TraceStopSpec(max_steps=32, stop_pcs=[CODE_BASE + 8]),
+        pc_hooks={helper_va: py_helper},
+    )
+    assert res_hk_ok.ok, res_hk_ok.error
+    assert res_hk_ok.eval_concrete([50]).outputs[0] == 91
+
+    res_hk_bad = proj_hk.lift_trace(
+        snap_hk,
+        injects=[InjectSpec.reg("c", "rcx")],
+        captures=[CaptureSpec.reg("out", "rax")],
+        stop=TraceStopSpec(max_steps=32, stop_pcs=[CODE_BASE + 8]),
+        pc_hooks={helper_va: py_helper},
+    )
+    assert not res_hk_bad.ok
+    assert res_hk_bad.stop_reason == "unsupported"
+
+    # GC reference-cycle collection: hook callback closing over its owning ConcreteForkOracle,
+    # PcHookSpec, EmulationOptions, or TraceLiftOptions must be collected cleanly via tp_traverse/tp_clear.
+    import gc
+    import weakref
+
+    import _karyo_native
+
+    def _make_cycle_refs():
+        holder: list = []
+
+        def cyc_hook(ctx):
+            _ = holder
+            ctx.return_from_call(ret_val=123)
+
+        cyc_spec = karyo.PcHookSpec.from_callback(helper_va, cyc_hook)
+        cyc_oracle = proj_hk.concrete_oracle(snap_hk, pc_hooks=[cyc_spec])
+        cyc_emu_opts = _karyo_native.EmulationOptions()
+        cyc_emu_opts.pc_hooks = [cyc_spec]
+        cyc_lift_opts = _karyo_native.TraceLiftOptions()
+        cyc_lift_opts.pc_hooks = [cyc_spec]
+        cloned_specs = cyc_emu_opts.pc_hooks
+        holder.extend([cyc_spec, cyc_oracle, cyc_emu_opts, cyc_lift_opts, cloned_specs[0]])
+        return [
+            weakref.ref(cyc_spec),
+            weakref.ref(cyc_oracle),
+            weakref.ref(cyc_oracle._handle),
+            weakref.ref(cyc_emu_opts),
+            weakref.ref(cyc_lift_opts),
+            weakref.ref(cloned_specs[0]),
+        ]
+
+    cycle_refs = _make_cycle_refs()
+    gc.collect()
+    assert all(r() is None for r in cycle_refs)

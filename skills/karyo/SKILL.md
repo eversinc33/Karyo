@@ -261,10 +261,13 @@ emu = proj.emulate(
     capture_read_regs=False,  # set True to populate `regs` on each `MemReadEvent` (mirrors `capture_write_regs`)
     fast_forward=False,       # set True (with record_trace=False) to skip global UC_HOOK_BLOCK for maximum JIT speed
     break_on_pc_hits=[karyo.BreakpointHitSpec(target_va, stop_on_hit=5)],  # stop on Nth hit of target_va
+    pc_hooks={helper_va: lambda ctx: ctx.return_from_call(ret_val=1)},     # or `[karyo.PcHookSpec.return_const(va, 1)]` (zero-GIL); also supported in `capture_trace_snapshot`, `trace_observe`, `lift_trace`, `concrete_oracle`
     max_insns=50000,
 )
 # Check `emu.halted_cleanly`, `emu.hit_insn_limit`, and `emu.halted_at_noreturn`. Passing `rsp`/`esp` in `regs`
 # preserves caller stack memory (skips writing `ret_sentinel` to the default stack slot) for clean snapshot resume.
+# `PcHookContext` exposes `pc`, `hit_count`, `read_reg`/`write_reg`, `read_mem`/`write_mem`, `set_pc`, `stop`, and `return_from_call(ret_val=..., pop_bytes=0)`.
+# In `lift_trace`, hooks fail closed on tainted reads unless `PcHookSpec(..., allow_tainted_inputs=True)` is explicitly set; online `InstructionSimplify` + XOR/add-sub cancellation + straight-line CSE fold masked shares as they step.
 # Read deobfuscated registers from `emu.bp_hits[0].regs`, write events from `emu.mem_writes`, and pre-read events (`addr`, `pc`, `size`, `value`, `step`, `regs`) from `emu.mem_reads`!
 
 # 2b. Fast Trace Slicing & Perturbation (`capture_trace_snapshot` -> `trace_observe` / `lift_trace` / `concrete_oracle`)

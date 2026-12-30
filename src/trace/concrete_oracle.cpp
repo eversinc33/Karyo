@@ -46,10 +46,11 @@ struct ConcreteForkOracle::Impl {
   trace_detail::PagedMemory mem;
   trace_detail::RegFile base_regs;
   CpuidMap cpuid;
+  std::vector<PcHookSpec> pc_hooks;
 };
 
 ConcreteForkOracle::ConcreteForkOracle(Arch arch, const TraceSnapshot& base_snapshot,
-                                       std::shared_ptr<PCodeTraceCache> cache)
+                                       std::shared_ptr<PCodeTraceCache> cache, std::vector<PcHookSpec> pc_hooks)
     : impl_(std::make_unique<Impl>()) {
   if (cache && cache->arch() != arch) {
     throw std::invalid_argument("ConcreteForkOracle: shared PCodeTraceCache arch mismatch");
@@ -59,6 +60,7 @@ ConcreteForkOracle::ConcreteForkOracle(Arch arch, const TraceSnapshot& base_snap
   impl_->mem.init_from_overlay(base_snapshot.memory, arch);
   impl_->base_regs.load_from_snapshot(base_snapshot, impl_->cache->impl());
   impl_->cpuid = base_snapshot.cpuid;
+  impl_->pc_hooks = std::move(pc_hooks);
   impl_->entry_pc =
       (base_snapshot.entry_pc != 0)
           ? trace_detail::mask_va(base_snapshot.entry_pc, arch)
@@ -73,6 +75,14 @@ std::shared_ptr<PCodeTraceCache> ConcreteForkOracle::cache() const {
   return impl_->cache;
 }
 
+const std::vector<PcHookSpec>& ConcreteForkOracle::pc_hooks() const {
+  return impl_->pc_hooks;
+}
+
+void ConcreteForkOracle::clear_pc_hooks() {
+  impl_->pc_hooks.clear();
+}
+
 VA ConcreteForkOracle::entry_pc() const {
   return impl_->entry_pc;
 }
@@ -81,9 +91,15 @@ TraceLiftStats ConcreteForkOracle::advance_to(const TraceStopSpec& stop) {
   impl_->mem.reset_dirty();
   DirtyResetGuard reset_on_exit{impl_->mem};
   trace_detail::RegFile next_regs = impl_->base_regs;
+  trace_detail::StepperHooks hooks;
+  bool use_hooks = false;
+  for (const auto& h : impl_->pc_hooks) {
+    hooks.pc_hooks.push_back(trace_detail::StepperHooks::ActivePcHook{&h, 0});
+    use_hooks = true;
+  }
   trace_detail::StepperResult sr =
       trace_detail::run_trace_stepper(impl_->arch, impl_->cache->impl(), impl_->mem, next_regs, impl_->entry_pc, stop,
-                                      nullptr, nullptr, nullptr, &impl_->cpuid);
+                                      nullptr, nullptr, use_hooks ? &hooks : nullptr, &impl_->cpuid);
   check_oracle_stop(sr, stop);
   impl_->base_regs = std::move(next_regs);
   impl_->mem.commit_dirty_to_base();
@@ -111,6 +127,10 @@ std::map<std::string, uint64_t> ConcreteForkOracle::eval(const std::vector<Injec
   trace_detail::RegFile regs = impl_->base_regs;
   trace_detail::StepperHooks hooks;
   bool use_hooks = false;
+  for (const auto& h : impl_->pc_hooks) {
+    hooks.pc_hooks.push_back(trace_detail::StepperHooks::ActivePcHook{&h, 0});
+    use_hooks = true;
+  }
 
   for (const auto& ov : overrides) {
     if (!is_supported_oracle_bit_width(ov.bit_width)) {

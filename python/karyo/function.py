@@ -175,6 +175,7 @@ class Function:
         max_read_events: int = 4096,
         capture_read_regs: bool = False,
         stack_size: Optional[int] = None,
+        pc_hooks: Optional[Any] = None,
     ) -> EmulationResult:
         return self._project.emulate(
             self.va,
@@ -201,6 +202,7 @@ class Function:
             max_read_events=max_read_events,
             capture_read_regs=capture_read_regs,
             stack_size=stack_size,
+            pc_hooks=pc_hooks,
         )
 
     def verify_by_emulation(

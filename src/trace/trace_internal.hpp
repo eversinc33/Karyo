@@ -305,6 +305,15 @@ class TaintState {
   bool handle_pure_op(const FlatOp& op, const uint8_t* in0_conc, const uint8_t* in1_conc, const uint8_t* out_conc);
   bool handle_callother(const FlatOp& op, std::string_view userop_name, const uint8_t* in0_conc,
                         const uint8_t* in1_conc, const uint8_t* in2_conc, const uint8_t* out_conc);
+  struct EmitMark {
+    llvm::BasicBlock* bb = nullptr;
+    llvm::Instruction* tail = nullptr;
+  };
+  EmitMark current_emit_mark() const;
+  /// Emits a branchless `select` for CMOVcc, applies online simplification from `mark`, writes `dst`,
+  /// and counts the op toward `tainted_ops_emitted` only when a non-constant instruction survives.
+  void emit_cmov_select(const FlatVarnode& dst, llvm::Value* cond_i1, llvm::Value* old_sym, llvm::Value* new_sym,
+                        EmitMark mark);
 
   void set_eflags_taint(llvm::Value* val);
   llvm::Value* read_eflags_val(const RegFile& regs, uint32_t bit_width);
@@ -334,6 +343,10 @@ class TaintState {
  private:
   struct BuilderHolder;
   llvm::Value* assemble_bytes(const TaintedByte* slots, const uint8_t* concrete_bytes, uint32_t size);
+  /// Simplifies instructions emitted strictly after `mark` using LLVM `InstructionSimplify`,
+  /// bounded XOR / wrapping add-sub linear cancellation, and straight-line CSE, erasing dead newly
+  /// emitted non-terminator instructions without ever invalidating pre-existing `TaintState` values.
+  llvm::Value* simplify_online(llvm::Value* val, EmitMark mark, bool& emitted_new);
 
   Arch arch_;
   llvm::LLVMContext& ctx_;
@@ -351,6 +364,30 @@ class TaintState {
   std::unordered_map<uint32_t, TaintedByte> uniq_bytes_;
 
   std::unordered_map<VA, TaintedByte> mem_bytes_;
+
+  struct CseKey {
+    uint32_t opcode = 0;
+    uint32_t pred = 0;
+    const llvm::Type* ty = nullptr;
+    const llvm::Value* op0 = nullptr;
+    const llvm::Value* op1 = nullptr;
+    const llvm::Value* op2 = nullptr;
+    bool operator==(const CseKey& o) const {
+      return opcode == o.opcode && pred == o.pred && ty == o.ty && op0 == o.op0 && op1 == o.op1 && op2 == o.op2;
+    }
+  };
+  struct CseKeyHash {
+    size_t operator()(const CseKey& k) const {
+      static constexpr size_t kHashMix = 2654435761u;
+      size_t h = std::hash<uint32_t>{}(k.opcode) ^ (std::hash<uint32_t>{}(k.pred) << 1);
+      h ^= std::hash<const void*>{}(k.ty) + kHashMix + (h << 6) + (h >> 2);
+      h ^= std::hash<const void*>{}(k.op0) + kHashMix + (h << 6) + (h >> 2);
+      h ^= std::hash<const void*>{}(k.op1) + kHashMix + (h << 6) + (h >> 2);
+      h ^= std::hash<const void*>{}(k.op2) + kHashMix + (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+  std::unordered_map<CseKey, llvm::Value*, CseKeyHash> cse_map_;
 
   uint64_t tainted_ops_emitted_ = 0;
   uint64_t max_tainted_ops_ = 0;
@@ -375,9 +412,14 @@ struct StepperHooks {
     uint64_t val = 0;
     llvm::Value* sym = nullptr;
   };
+  struct ActivePcHook {
+    const PcHookSpec* spec = nullptr;
+    uint64_t hits = 0;
+  };
 
   std::vector<PendingInject> injects;
   std::vector<PendingCapture> captures;
+  std::vector<ActivePcHook> pc_hooks;
   uint32_t inject_hits = 0;
   std::string inject_error;
 };

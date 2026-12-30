@@ -693,6 +693,21 @@ struct StateViewHandle {
   }
 };
 
+struct PyPcHookContextBox {
+  karyo::PcHookContext* ctx = nullptr;
+};
+
+struct PyPcHookContextProxy {
+  std::shared_ptr<PyPcHookContextBox> box;
+
+  karyo::PcHookContext& live() const {
+    if (!box || !box->ctx) {
+      throw std::runtime_error("PcHookContext expired outside callback");
+    }
+    return *box->ctx;
+  }
+};
+
 struct PyCallbackSlot {
   nb::object fn;
   explicit PyCallbackSlot(nb::object f) : fn(std::move(f)) {}
@@ -701,7 +716,7 @@ struct PyCallbackSlot {
     if (!fn.is_valid()) return;
     if (nb::is_alive()) {
       nb::gil_scoped_acquire gil;
-      fn.reset();
+      nb::object tmp = std::move(fn);
     } else {
       fn.release();
     }
@@ -735,6 +750,186 @@ void attach_trace_event_callback(karyo::TraceObserverSpec& obs, nb::handle on_ev
       throw std::runtime_error(msg);
     }
   };
+}
+
+karyo::PcHookSpec make_py_pc_hook_spec(karyo::VA pc, nb::handle fn_obj, bool allow_tainted,
+                                       std::vector<std::shared_ptr<PyCallbackSlot>>* slots = nullptr) {
+  if (!fn_obj || fn_obj.is_none() || !PyCallable_Check(fn_obj.ptr())) {
+    throw nb::type_error("pc_hook callback must be callable");
+  }
+  auto slot = std::make_shared<PyCallbackSlot>(nb::borrow<nb::object>(fn_obj));
+  if (slots != nullptr) slots->push_back(slot);
+  std::weak_ptr<PyCallbackSlot> weak_slot = slot;
+  karyo::PcHookSpec spec;
+  spec.pc = pc;
+  spec.allow_tainted_inputs = allow_tainted;
+  spec.callback_owner = slot;
+  spec.callback = [weak_slot](karyo::PcHookContext& ctx) {
+    auto live_slot = weak_slot.lock();
+    if (!live_slot) return;
+    nb::gil_scoped_acquire gil;
+    if (!live_slot->fn.is_valid()) return;
+    auto box = std::make_shared<PyPcHookContextBox>();
+    box->ctx = &ctx;
+    struct ClearBox {
+      std::shared_ptr<PyPcHookContextBox> b;
+      ~ClearBox() {
+        if (b) b->ctx = nullptr;
+      }
+    } guard{box};
+    try {
+      live_slot->fn(PyPcHookContextProxy{box});
+    } catch (nb::python_error& e) {
+      throw std::runtime_error(std::string("Python exception in pc_hook callback: ") + e.what());
+    }
+  };
+  return spec;
+}
+
+karyo::PcHookSpec clone_pc_hook_for_py(const karyo::PcHookSpec& src,
+                                       std::vector<std::shared_ptr<PyCallbackSlot>>* slots = nullptr) {
+  if (!src.callback_owner) return src;
+  auto* slot = static_cast<PyCallbackSlot*>(src.callback_owner.get());
+  if (slot && slot->fn.is_valid()) {
+    return make_py_pc_hook_spec(src.pc, slot->fn, src.allow_tainted_inputs, slots);
+  }
+  karyo::PcHookSpec cleared = src;
+  cleared.callback = nullptr;
+  cleared.callback_owner.reset();
+  return cleared;
+}
+
+std::vector<karyo::PcHookSpec> clone_pc_hooks_for_py(const std::vector<karyo::PcHookSpec>& hooks) {
+  std::vector<karyo::PcHookSpec> out;
+  out.reserve(hooks.size());
+  for (const auto& h : hooks)
+    out.push_back(clone_pc_hook_for_py(h));
+  return out;
+}
+
+int visit_pc_hook_spec(const karyo::PcHookSpec& spec, visitproc visit, void* arg) {
+  if (spec.callback_owner) {
+    auto* slot = static_cast<PyCallbackSlot*>(spec.callback_owner.get());
+    if (slot && slot->fn.is_valid()) {
+      Py_VISIT(slot->fn.ptr());
+    }
+  }
+  return 0;
+}
+
+void clear_pc_hook_spec(karyo::PcHookSpec& spec) {
+  auto owner = std::move(spec.callback_owner);
+  spec.callback = nullptr;
+  if (owner) {
+    if (auto* slot = static_cast<PyCallbackSlot*>(owner.get())) slot->reset();
+  }
+}
+
+int pc_hook_spec_traverse(PyObject* self, visitproc visit, void* arg) {
+  Py_VISIT(Py_TYPE(self));
+  if (!nb::inst_ready(self)) return 0;
+  return visit_pc_hook_spec(*nb::inst_ptr<karyo::PcHookSpec>(self), visit, arg);
+}
+
+int pc_hook_spec_clear(PyObject* self) {
+  if (!nb::inst_ready(self)) return 0;
+  clear_pc_hook_spec(*nb::inst_ptr<karyo::PcHookSpec>(self));
+  return 0;
+}
+
+template <typename T>
+int pc_hook_vec_traverse(PyObject* self, visitproc visit, void* arg) {
+  Py_VISIT(Py_TYPE(self));
+  if (!nb::inst_ready(self)) return 0;
+  for (const auto& h : nb::inst_ptr<T>(self)->pc_hooks) {
+    if (int rc = visit_pc_hook_spec(h, visit, arg); rc != 0) return rc;
+  }
+  return 0;
+}
+
+template <typename T>
+int pc_hook_vec_clear(PyObject* self) {
+  if (!nb::inst_ready(self)) return 0;
+  auto hooks = std::move(nb::inst_ptr<T>(self)->pc_hooks);
+  for (auto& h : hooks)
+    clear_pc_hook_spec(h);
+  return 0;
+}
+
+int concrete_oracle_traverse(PyObject* self, visitproc visit, void* arg) {
+  Py_VISIT(Py_TYPE(self));
+  if (!nb::inst_ready(self)) return 0;
+  for (const auto& h : nb::inst_ptr<karyo::ConcreteForkOracle>(self)->pc_hooks()) {
+    if (int rc = visit_pc_hook_spec(h, visit, arg); rc != 0) return rc;
+  }
+  return 0;
+}
+
+int concrete_oracle_clear(PyObject* self) {
+  if (!nb::inst_ready(self)) return 0;
+  auto* oracle = nb::inst_ptr<karyo::ConcreteForkOracle>(self);
+  std::vector<std::shared_ptr<void>> owners;
+  for (const auto& h : oracle->pc_hooks()) {
+    if (h.callback_owner) owners.push_back(h.callback_owner);
+  }
+  oracle->clear_pc_hooks();
+  for (auto& o : owners) {
+    if (auto* slot = static_cast<PyCallbackSlot*>(o.get())) slot->reset();
+  }
+  return 0;
+}
+
+PyType_Slot pc_hook_spec_gc_slots[] = {
+    {Py_tp_traverse, reinterpret_cast<void*>(pc_hook_spec_traverse)},
+    {Py_tp_clear, reinterpret_cast<void*>(pc_hook_spec_clear)},
+    {0, nullptr},
+};
+
+PyType_Slot emu_opts_gc_slots[] = {
+    {Py_tp_traverse, reinterpret_cast<void*>(pc_hook_vec_traverse<karyo::EmulationOptions>)},
+    {Py_tp_clear, reinterpret_cast<void*>(pc_hook_vec_clear<karyo::EmulationOptions>)},
+    {0, nullptr},
+};
+
+PyType_Slot trace_lift_opts_gc_slots[] = {
+    {Py_tp_traverse, reinterpret_cast<void*>(pc_hook_vec_traverse<karyo::TraceLiftOptions>)},
+    {Py_tp_clear, reinterpret_cast<void*>(pc_hook_vec_clear<karyo::TraceLiftOptions>)},
+    {0, nullptr},
+};
+
+PyType_Slot concrete_oracle_gc_slots[] = {
+    {Py_tp_traverse, reinterpret_cast<void*>(concrete_oracle_traverse)},
+    {Py_tp_clear, reinterpret_cast<void*>(concrete_oracle_clear)},
+    {0, nullptr},
+};
+
+std::vector<karyo::PcHookSpec> parse_pc_hooks(nb::handle obj,
+                                              std::vector<std::shared_ptr<PyCallbackSlot>>* slots = nullptr) {
+  std::vector<karyo::PcHookSpec> out;
+  if (!obj || obj.is_none()) return out;
+  if (nb::isinstance<nb::dict>(obj)) {
+    for (auto [k, v] : nb::cast<nb::dict>(obj)) {
+      if (PyBool_Check(k.ptr())) throw nb::type_error("pc_hooks keys must be int addresses");
+      const karyo::VA pc = cast_or_type_error<karyo::VA>(k, "pc_hooks keys must be int addresses");
+      if (nb::isinstance<karyo::PcHookSpec>(v)) {
+        karyo::PcHookSpec spec = clone_pc_hook_for_py(nb::cast<const karyo::PcHookSpec&>(v), slots);
+        spec.pc = pc;
+        out.push_back(std::move(spec));
+      } else if (PyCallable_Check(v.ptr())) {
+        out.push_back(make_py_pc_hook_spec(pc, v, false, slots));
+      } else {
+        throw nb::type_error("pc_hooks dict values must be callable or PcHookSpec");
+      }
+    }
+    return out;
+  }
+  for (nb::handle item : obj) {
+    if (!nb::isinstance<karyo::PcHookSpec>(item)) {
+      throw nb::type_error("pc_hooks sequence entries must be PcHookSpec");
+    }
+    out.push_back(clone_pc_hook_for_py(nb::cast<const karyo::PcHookSpec&>(item), slots));
+  }
+  return out;
 }
 
 karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std::shared_ptr<PyCallbackSlot>>& slots) {
@@ -1291,7 +1486,64 @@ NB_MODULE(_karyo_native, m) {
       .def_rw("pc", &karyo::BreakpointHitSpec::pc)
       .def_rw("stop_on_hit", &karyo::BreakpointHitSpec::stop_on_hit);
 
-  nb::class_<karyo::EmulationOptions>(m, "EmulationOptions")
+  nb::class_<PyPcHookContextProxy>(m, "PcHookContext")
+      .def_prop_ro("arch", [](const PyPcHookContextProxy& p) { return std::string(karyo::arch_name(p.live().arch())); })
+      .def_prop_ro("pc", [](const PyPcHookContextProxy& p) { return p.live().pc(); })
+      .def_prop_ro("hit_count", [](const PyPcHookContextProxy& p) { return p.live().hit_count(); })
+      .def(
+          "read_reg", [](const PyPcHookContextProxy& p, const std::string& name) { return p.live().read_reg(name); },
+          nb::arg("name"))
+      .def(
+          "write_reg",
+          [](const PyPcHookContextProxy& p, const std::string& name, uint64_t val) { p.live().write_reg(name, val); },
+          nb::arg("name"), nb::arg("value"))
+      .def(
+          "read_mem",
+          [](const PyPcHookContextProxy& p, karyo::VA va, size_t size) {
+            return to_py_bytes(p.live().read_mem(va, size));
+          },
+          nb::arg("va"), nb::arg("size"))
+      .def(
+          "write_mem",
+          [](const PyPcHookContextProxy& p, karyo::VA va, nb::handle data_obj) {
+            auto bytes = from_py_bytes(data_obj);
+            p.live().write_mem(va, bytes.data(), bytes.size());
+          },
+          nb::arg("va"), nb::arg("data"))
+      .def(
+          "set_pc", [](const PyPcHookContextProxy& p, karyo::VA next_pc) { p.live().set_pc(next_pc); },
+          nb::arg("next_pc"))
+      .def("stop", [](const PyPcHookContextProxy& p) { p.live().stop(); })
+      .def(
+          "return_from_call",
+          [](const PyPcHookContextProxy& p, std::optional<uint64_t> ret_val, uint32_t pop_bytes) {
+            p.live().return_from_call(ret_val, pop_bytes);
+          },
+          nb::arg("ret_val") = std::nullopt, nb::arg("pop_bytes") = 0);
+
+  nb::class_<karyo::PcHookSpec>(m, "PcHookSpec", nb::type_slots(pc_hook_spec_gc_slots), nb::is_weak_referenceable())
+      .def(nb::init<>())
+      .def_rw("pc", &karyo::PcHookSpec::pc)
+      .def_rw("fast_return", &karyo::PcHookSpec::fast_return)
+      .def_rw("ret_value", &karyo::PcHookSpec::ret_value)
+      .def_rw("pop_bytes", &karyo::PcHookSpec::pop_bytes)
+      .def_rw("allow_tainted_inputs", &karyo::PcHookSpec::allow_tainted_inputs)
+      .def_static(
+          "from_callback",
+          [](karyo::VA pc, nb::object cb, bool allow_tainted_inputs) {
+            return make_py_pc_hook_spec(pc, cb, allow_tainted_inputs);
+          },
+          nb::arg("pc"), nb::arg("callback"), nb::arg("allow_tainted_inputs") = false)
+      .def_static(
+          "return_const",
+          [](karyo::VA pc, std::optional<uint64_t> ret_value, uint32_t pop_bytes, bool allow_tainted_inputs) {
+            return karyo::PcHookSpec::return_const(pc, ret_value, pop_bytes, allow_tainted_inputs);
+          },
+          nb::arg("pc"), nb::arg("ret_value") = std::nullopt, nb::arg("pop_bytes") = 0,
+          nb::arg("allow_tainted_inputs") = false);
+
+  nb::class_<karyo::EmulationOptions>(m, "EmulationOptions", nb::type_slots(emu_opts_gc_slots),
+                                      nb::is_weak_referenceable())
       .def(nb::init<>())
       .def_rw("initial_regs", &karyo::EmulationOptions::initial_regs)
       .def_rw("stack_args", &karyo::EmulationOptions::stack_args)
@@ -1328,7 +1580,10 @@ NB_MODULE(_karyo_native, m) {
             }
             return out;
           },
-          [](karyo::EmulationOptions& o, nb::handle v) { o.protect_ranges = parse_protect_ranges(v); });
+          [](karyo::EmulationOptions& o, nb::handle v) { o.protect_ranges = parse_protect_ranges(v); })
+      .def_prop_rw(
+          "pc_hooks", [](const karyo::EmulationOptions& o) { return clone_pc_hooks_for_py(o.pc_hooks); },
+          [](karyo::EmulationOptions& o, nb::handle v) { o.pc_hooks = parse_pc_hooks(v); });
 
   nb::class_<karyo::EmulationResult>(m, "EmulationResult")
       .def_ro("halted_cleanly", &karyo::EmulationResult::halted_cleanly)
@@ -2702,7 +2957,8 @@ NB_MODULE(_karyo_native, m) {
       .def_rw("stop_on_write_addr", &karyo::TraceStopSpec::stop_on_write_addr)
       .def_rw("stop_on_write_hit", &karyo::TraceStopSpec::stop_on_write_hit);
 
-  nb::class_<karyo::TraceLiftOptions>(m, "TraceLiftOptions")
+  nb::class_<karyo::TraceLiftOptions>(m, "TraceLiftOptions", nb::type_slots(trace_lift_opts_gc_slots),
+                                      nb::is_weak_referenceable())
       .def(nb::init<>())
       .def_rw("injects", &karyo::TraceLiftOptions::injects)
       .def_rw("captures", &karyo::TraceLiftOptions::captures)
@@ -2713,7 +2969,10 @@ NB_MODULE(_karyo_native, m) {
       .def_rw("function_name", &karyo::TraceLiftOptions::function_name)
       .def_rw("collect_builtin_observers", &karyo::TraceLiftOptions::collect_builtin_observers)
       .def_rw("observer", &karyo::TraceLiftOptions::observer)
-      .def_rw("max_tainted_ops", &karyo::TraceLiftOptions::max_tainted_ops);
+      .def_rw("max_tainted_ops", &karyo::TraceLiftOptions::max_tainted_ops)
+      .def_prop_rw(
+          "pc_hooks", [](const karyo::TraceLiftOptions& o) { return clone_pc_hooks_for_py(o.pc_hooks); },
+          [](karyo::TraceLiftOptions& o, nb::handle v) { o.pc_hooks = parse_pc_hooks(v); });
 
   nb::class_<karyo::TaintedBranchSite>(m, "TaintedBranchSite")
       .def_ro("step", &karyo::TaintedBranchSite::step)
@@ -2789,14 +3048,16 @@ NB_MODULE(_karyo_native, m) {
       .def("cached_blocks", &karyo::PCodeTraceCache::cached_blocks)
       .def("cached_insns", &karyo::PCodeTraceCache::cached_insns);
 
-  nb::class_<karyo::ConcreteForkOracle>(m, "ConcreteForkOracle")
+  nb::class_<karyo::ConcreteForkOracle>(m, "ConcreteForkOracle", nb::type_slots(concrete_oracle_gc_slots),
+                                        nb::is_weak_referenceable())
       .def(
           "__init__",
           [](karyo::ConcreteForkOracle* self, const std::string& arch, const karyo::TraceSnapshot& snap,
-             std::shared_ptr<karyo::PCodeTraceCache> cache) {
-            new (self) karyo::ConcreteForkOracle(parse_arch(arch), snap, std::move(cache));
+             std::shared_ptr<karyo::PCodeTraceCache> cache, nb::object pc_hooks) {
+            new (self) karyo::ConcreteForkOracle(parse_arch(arch), snap, std::move(cache), parse_pc_hooks(pc_hooks));
           },
-          nb::arg("arch"), nb::arg("base_snapshot"), nb::arg("cache").none() = nullptr)
+          nb::arg("arch"), nb::arg("base_snapshot"), nb::arg("cache").none() = nullptr,
+          nb::arg("pc_hooks") = nb::none())
       .def_prop_ro("entry_pc", &karyo::ConcreteForkOracle::entry_pc)
       .def(
           "advance_to",
@@ -2880,16 +3141,17 @@ NB_MODULE(_karyo_native, m) {
           "observe",
           [](karyo::TraceLifter& lifter, const karyo::TraceSnapshot& snap, const karyo::TraceStopSpec& stop,
              const karyo::TraceObserverSpec* observer, bool collect_builtins, nb::object on_event,
-             const std::vector<karyo::InjectSpec>& perturbations) {
+             const std::vector<karyo::InjectSpec>& perturbations, nb::object pc_hooks) {
             PyCallbackSlotGuard slot_guard;
             karyo::TraceObserverSpec obs = observer ? *observer : karyo::TraceObserverSpec{};
             attach_trace_event_callback(obs, on_event, slot_guard.slots);
+            auto hooks_vec = parse_pc_hooks(pc_hooks, &slot_guard.slots);
             nb::gil_scoped_release rel;
-            return lifter.observe(snap, stop, obs, collect_builtins, perturbations);
+            return lifter.observe(snap, stop, obs, collect_builtins, perturbations, hooks_vec);
           },
           nb::arg("snapshot"), nb::arg("stop") = karyo::TraceStopSpec{}, nb::arg("observer").none() = nullptr,
           nb::arg("collect_builtins") = true, nb::arg("on_event") = nb::none(),
-          nb::arg("perturbations") = std::vector<karyo::InjectSpec>{})
+          nb::arg("perturbations") = std::vector<karyo::InjectSpec>{}, nb::arg("pc_hooks") = nb::none())
       .def(
           "lift_trace",
           [](karyo::TraceLifter& lifter, const karyo::TraceSnapshot& snap, const karyo::TraceLiftOptions& opts,
@@ -3099,7 +3361,8 @@ NB_MODULE(_karyo_native, m) {
              nb::object input_case_obj, nb::object cpuid, nb::object protect_ranges,
              std::optional<std::vector<std::pair<karyo::VA, size_t>>> watch_read_ranges, size_t max_read_events,
              bool capture_read_regs, bool fast_forward, nb::object break_on_pc_hits,
-             std::optional<size_t> stack_size) {
+             std::optional<size_t> stack_size, nb::object pc_hooks) {
+            PyCallbackSlotGuard slot_guard;
             karyo::EmulationOptions opts;
             opts.initial_regs = parse_reg_map(regs);
             opts.stop_va = stop_va;
@@ -3125,6 +3388,7 @@ NB_MODULE(_karyo_native, m) {
             opts.capture_read_regs = capture_read_regs;
             opts.cpuid = parse_cpuid_map(cpuid, "cpuid");
             opts.protect_ranges = parse_protect_ranges(protect_ranges);
+            opts.pc_hooks = parse_pc_hooks(pc_hooks, &slot_guard.slots);
             std::optional<karyo::EmulationInputCase> ic;
             if (!input_case_obj.is_none()) ic = parse_input_case_py(input_case_obj);
             nb::gil_scoped_release rel;
@@ -3140,7 +3404,8 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("input_case") = nb::none(), nb::arg("cpuid") = nb::none(), nb::arg("protect_ranges") = nb::none(),
           nb::arg("watch_read_ranges") = std::nullopt, nb::arg("max_read_events") = 4096,
           nb::arg("capture_read_regs") = false, nb::arg("fast_forward") = false,
-          nb::arg("break_on_pc_hits") = nb::none(), nb::arg("stack_size") = std::nullopt)
+          nb::arg("break_on_pc_hits") = nb::none(), nb::arg("stack_size") = std::nullopt,
+          nb::arg("pc_hooks") = nb::none())
       .def(
           "capture_trace_snapshot",
           [](const karyo::Project& p, karyo::VA va, const karyo::OverlayMap* ov, nb::object regs,
@@ -3149,7 +3414,8 @@ NB_MODULE(_karyo_native, m) {
              bool map_teb_peb, std::optional<karyo::VA> stack_base, std::optional<std::vector<karyo::VA>> break_pcs,
              nb::object break_on_pc_hits, std::optional<std::vector<karyo::VA>> watch_pcs, size_t max_bp_hits,
              nb::object input_case_obj, nb::object cpuid, nb::object protect_ranges,
-             const karyo::EmulationOptions* base_options, std::optional<size_t> stack_size) {
+             const karyo::EmulationOptions* base_options, std::optional<size_t> stack_size, nb::object pc_hooks) {
+            PyCallbackSlotGuard slot_guard;
             karyo::EmulationOptions opts = base_options ? *base_options : karyo::EmulationOptions{};
             if (!base_options) {
               opts.max_insns = max_insns;
@@ -3170,6 +3436,11 @@ NB_MODULE(_karyo_native, m) {
             if (watch_pcs) opts.watch_pcs = std::move(*watch_pcs);
             if (!cpuid.is_none()) opts.cpuid = parse_cpuid_map(cpuid, "cpuid");
             if (!protect_ranges.is_none()) opts.protect_ranges = parse_protect_ranges(protect_ranges);
+            if (!pc_hooks.is_none()) {
+              auto extra = parse_pc_hooks(pc_hooks, &slot_guard.slots);
+              opts.pc_hooks.insert(opts.pc_hooks.end(), std::make_move_iterator(extra.begin()),
+                                   std::make_move_iterator(extra.end()));
+            }
             std::optional<karyo::EmulationInputCase> ic;
             if (!input_case_obj.is_none()) ic = parse_input_case_py(input_case_obj);
             nb::gil_scoped_release rel;
@@ -3181,21 +3452,22 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("stack_base_override") = std::nullopt, nb::arg("break_on_pcs") = std::nullopt,
           nb::arg("break_on_pc_hits") = nb::none(), nb::arg("watch_pcs") = std::nullopt, nb::arg("max_bp_hits") = 256,
           nb::arg("input_case") = nb::none(), nb::arg("cpuid") = nb::none(), nb::arg("protect_ranges") = nb::none(),
-          nb::arg("options").none() = nullptr, nb::arg("stack_size") = std::nullopt)
+          nb::arg("options").none() = nullptr, nb::arg("stack_size") = std::nullopt, nb::arg("pc_hooks") = nb::none())
       .def(
           "trace_observe",
           [](karyo::Project& p, const karyo::TraceSnapshot& snap, const karyo::TraceStopSpec& stop,
              const karyo::TraceObserverSpec* observer, bool collect_builtins, nb::object on_event,
-             const std::vector<karyo::InjectSpec>& perturbations) {
+             const std::vector<karyo::InjectSpec>& perturbations, nb::object pc_hooks) {
             PyCallbackSlotGuard slot_guard;
             karyo::TraceObserverSpec obs = observer ? *observer : karyo::TraceObserverSpec{};
             attach_trace_event_callback(obs, on_event, slot_guard.slots);
+            auto hooks_vec = parse_pc_hooks(pc_hooks, &slot_guard.slots);
             nb::gil_scoped_release rel;
-            return p.trace_observe(snap, stop, obs, collect_builtins, perturbations);
+            return p.trace_observe(snap, stop, obs, collect_builtins, perturbations, hooks_vec);
           },
           nb::arg("snapshot"), nb::arg("stop") = karyo::TraceStopSpec{}, nb::arg("observer").none() = nullptr,
           nb::arg("collect_builtins") = true, nb::arg("on_event") = nb::none(),
-          nb::arg("perturbations") = std::vector<karyo::InjectSpec>{})
+          nb::arg("perturbations") = std::vector<karyo::InjectSpec>{}, nb::arg("pc_hooks") = nb::none())
       .def(
           "lift_trace",
           [](karyo::Project& p, const karyo::TraceSnapshot& snap, const karyo::TraceLiftOptions& opts,
@@ -3213,11 +3485,12 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("snapshot"), nb::arg("options"), nb::arg("on_event") = nb::none())
       .def(
           "create_concrete_oracle",
-          [](karyo::Project& p, const karyo::TraceSnapshot& snap) {
+          [](karyo::Project& p, const karyo::TraceSnapshot& snap, nb::object pc_hooks) {
+            auto hooks_vec = parse_pc_hooks(pc_hooks);
             nb::gil_scoped_release rel;
-            return std::shared_ptr<karyo::ConcreteForkOracle>(p.create_concrete_oracle(snap));
+            return std::shared_ptr<karyo::ConcreteForkOracle>(p.create_concrete_oracle(snap, std::move(hooks_vec)));
           },
-          nb::arg("snapshot"))
+          nb::arg("snapshot"), nb::arg("pc_hooks") = nb::none())
       .def(
           "explore_concolic",
           [](karyo::Project& p, nb::handle cfg, const karyo::OverlayMap* ov) {

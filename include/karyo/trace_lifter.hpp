@@ -3,6 +3,7 @@
 #include <karyo/emulator.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/overlay.hpp>
+#include <karyo/pc_hook.hpp>
 #include <karyo/pe_image.hpp>
 #include <karyo/types.hpp>
 
@@ -189,6 +190,8 @@ struct TraceLiftOptions {
   /// Optional fail-fast cap on emitted symbolic LLVM ops during `lift_trace` (0 = unlimited).
   /// When exceeded, stepping stops immediately with `stop_reason == "taint_budget"`.
   uint64_t max_tainted_ops = 0;
+  /// Optional PC/call hooks invoked when execution reaches matching PCs.
+  std::vector<PcHookSpec> pc_hooks;
 };
 
 struct TaintedBranchSite {
@@ -215,7 +218,8 @@ struct TraceLiftStats {
 struct TraceLiftResult {
   bool ok = false;
   std::string error;
-  /// One of: "stop_pc", "stop_write", "max_steps", "sym_branch", "taint_budget", "unmapped", "halt", "unsupported".
+  /// One of: "stop_pc", "stop_write", "hook_stop", "max_steps", "sym_branch", "taint_budget", "unmapped", "halt",
+  /// "unsupported".
   std::string stop_reason;
   VA final_pc = 0;
   /// Straight-line LLVM IR module tagged with `!karyo.trace_slice`.
@@ -268,7 +272,8 @@ class PCodeTraceCache {
 /// Copy-on-write concrete perturbation oracle reusing one paged snapshot and P-Code cache.
 class ConcreteForkOracle {
  public:
-  ConcreteForkOracle(Arch arch, const TraceSnapshot& base_snapshot, std::shared_ptr<PCodeTraceCache> cache = nullptr);
+  ConcreteForkOracle(Arch arch, const TraceSnapshot& base_snapshot, std::shared_ptr<PCodeTraceCache> cache = nullptr,
+                     std::vector<PcHookSpec> pc_hooks = {});
   ~ConcreteForkOracle();
 
   ConcreteForkOracle(const ConcreteForkOracle&) = delete;
@@ -293,6 +298,8 @@ class ConcreteForkOracle {
                                                           const TraceStopSpec& stop);
 
   std::shared_ptr<PCodeTraceCache> cache() const;
+  const std::vector<PcHookSpec>& pc_hooks() const;
+  void clear_pc_hooks();
 
  private:
   struct Impl;
@@ -318,7 +325,8 @@ class TraceLifter {
 
   TraceObservationReport observe(const TraceSnapshot& snap, const TraceStopSpec& stop,
                                  const TraceObserverSpec& observer = {}, bool collect_builtins = true,
-                                 const std::vector<InjectSpec>& perturbations = {});
+                                 const std::vector<InjectSpec>& perturbations = {},
+                                 const std::vector<PcHookSpec>& pc_hooks = {});
 
   TraceLiftResult lift_trace(const TraceSnapshot& snap, const TraceLiftOptions& opts);
 
