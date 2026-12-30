@@ -304,7 +304,7 @@ class TaintState {
 
   bool handle_pure_op(const FlatOp& op, const uint8_t* in0_conc, const uint8_t* in1_conc, const uint8_t* out_conc);
   bool handle_callother(const FlatOp& op, std::string_view userop_name, const uint8_t* in0_conc,
-                        const uint8_t* in1_conc, const uint8_t* out_conc);
+                        const uint8_t* in1_conc, const uint8_t* in2_conc, const uint8_t* out_conc);
 
   void set_eflags_taint(llvm::Value* val);
   llvm::Value* read_eflags_val(const RegFile& regs, uint32_t bit_width);

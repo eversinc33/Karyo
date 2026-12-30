@@ -364,6 +364,10 @@ inline unsigned scalar_intrinsic_data_args(llvm::Intrinsic::ID id) {
     case llvm::Intrinsic::smax:
     case llvm::Intrinsic::umin:
     case llvm::Intrinsic::umax:
+    case llvm::Intrinsic::sadd_sat:
+    case llvm::Intrinsic::uadd_sat:
+    case llvm::Intrinsic::ssub_sat:
+    case llvm::Intrinsic::usub_sat:
       return 2;
     case llvm::Intrinsic::fshl:
     case llvm::Intrinsic::fshr:

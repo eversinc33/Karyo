@@ -353,3 +353,40 @@ def test_python_b2b_emulator_and_trace_fixes(tmp_path):
     assert not emu_oob.halted_cleanly
     assert "unmapped" in emu_oob.error
     assert emu_oob.snapshots == {}
+
+    # Bug #13: SSE2 packed-integer CALLOTHER userops (`psubusw`, `pavgb`) work end-to-end in Python.
+    #   movdqu xmm0, [rcx]; movdqu xmm1, [rdx]; psubusw xmm0, xmm1; pavgb xmm0, xmm1; movdqu [r8], xmm0; ret
+    simd_code = bytes([
+        0xF3, 0x0F, 0x6F, 0x01,
+        0xF3, 0x0F, 0x6F, 0x0A,
+        0x66, 0x0F, 0xD9, 0xC1,
+        0x66, 0x0F, 0xE0, 0xC1,
+        0xF3, 0x41, 0x0F, 0x7F, 0x00,
+        0xC3,
+    ])
+    proj_simd = karyo.from_raw_code("x86_64", 0x140000000, CODE_BASE, simd_code, str(tmp_path / "ws_simd"))
+    ov_simd = proj_simd.overlay
+    buf_a, buf_b, buf_out = 0x140020000, 0x140020010, 0x140020020
+    a_bytes = (0x0005_FFFF_0010_0001).to_bytes(8, "little") + (0).to_bytes(8, "little")
+    b_bytes = (0x000A_0002_0004_0005).to_bytes(8, "little") + (0).to_bytes(8, "little")
+    ov_simd.add_mutable(buf_a, a_bytes + b_bytes + bytes(16), label="simd_io")
+    snap_simd = proj_simd.capture_trace_snapshot(
+        CODE_BASE, overlay=ov_simd, regs={"rcx": buf_a, "rdx": buf_b, "r8": buf_out}, stop_va=CODE_BASE, max_insns=0
+    )
+    res_simd = proj_simd.lift_trace(
+        snap_simd,
+        injects=[InjectSpec.mem("a0", buf_a, bit_width=64)],
+        captures=[CaptureSpec.mem("o0", buf_out, bit_width=64)],
+        stop=TraceStopSpec(max_steps=16, stop_pcs=[CODE_BASE + len(simd_code) - 1]),
+        optimize_ir=True,
+    )
+    assert res_simd.ok, res_simd.error
+    emu_simd = proj_simd.emulate(
+        CODE_BASE, overlay=ov_simd, regs={"rcx": buf_a, "rdx": buf_b, "r8": buf_out}, snapshot_ranges=[(buf_out, 8)]
+    )
+    assert emu_simd.halted_cleanly, emu_simd.error
+    expected_o0 = int.from_bytes(emu_simd.snapshots[buf_out], "little")
+    assert res_simd.concrete_outputs["o0"] == expected_o0
+    ev_simd = res_simd.eval_concrete([int.from_bytes(a_bytes[:8], "little")])
+    assert ev_simd.ok and not ev_simd.trapped
+    assert ev_simd.outputs[0] == expected_o0

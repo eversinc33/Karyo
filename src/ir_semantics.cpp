@@ -486,29 +486,15 @@ std::optional<llvm::APInt> eval_overflow_extract(const llvm::ExtractValueInst& e
   if (!intr || intr->arg_size() < 2) return std::nullopt;
 
   bool ovf = false;
+  const auto id = intr->getIntrinsicID();
   llvm::APInt r(a.getBitWidth(), 0);
-  switch (intr->getIntrinsicID()) {
-    case llvm::Intrinsic::uadd_with_overflow:
-      r = a.uadd_ov(b, ovf);
-      break;
-    case llvm::Intrinsic::sadd_with_overflow:
-      r = a.sadd_ov(b, ovf);
-      break;
-    case llvm::Intrinsic::usub_with_overflow:
-      r = a.usub_ov(b, ovf);
-      break;
-    case llvm::Intrinsic::ssub_with_overflow:
-      r = a.ssub_ov(b, ovf);
-      break;
-    case llvm::Intrinsic::umul_with_overflow:
-      r = a.umul_ov(b, ovf);
-      break;
-    case llvm::Intrinsic::smul_with_overflow:
-      r = a.smul_ov(b, ovf);
-      break;
-    default:
-      return std::nullopt;
-  }
+  if (id == llvm::Intrinsic::uadd_with_overflow) r = a.uadd_ov(b, ovf);
+  else if (id == llvm::Intrinsic::sadd_with_overflow) r = a.sadd_ov(b, ovf);
+  else if (id == llvm::Intrinsic::usub_with_overflow) r = a.usub_ov(b, ovf);
+  else if (id == llvm::Intrinsic::ssub_with_overflow) r = a.ssub_ov(b, ovf);
+  else if (id == llvm::Intrinsic::umul_with_overflow) r = a.umul_ov(b, ovf);
+  else if (id == llvm::Intrinsic::smul_with_overflow) r = a.smul_ov(b, ovf);
+  else return std::nullopt;
   return (idx == 0) ? r : llvm::APInt(1, ovf ? 1 : 0);
 }
 
@@ -543,17 +529,23 @@ std::optional<llvm::APInt> eval_scalar_intrinsic(const llvm::IntrinsicInst& intr
     case llvm::Intrinsic::bitreverse:
       return a.reverseBits();
     case llvm::Intrinsic::smin:
-      if (!b || b->getBitWidth() != bw) return std::nullopt;
-      return a.slt(*b) ? a : *b;
     case llvm::Intrinsic::smax:
-      if (!b || b->getBitWidth() != bw) return std::nullopt;
-      return a.sgt(*b) ? a : *b;
     case llvm::Intrinsic::umin:
-      if (!b || b->getBitWidth() != bw) return std::nullopt;
-      return a.ult(*b) ? a : *b;
     case llvm::Intrinsic::umax:
+    case llvm::Intrinsic::sadd_sat:
+    case llvm::Intrinsic::uadd_sat:
+    case llvm::Intrinsic::ssub_sat:
+    case llvm::Intrinsic::usub_sat: {
       if (!b || b->getBitWidth() != bw) return std::nullopt;
-      return a.ugt(*b) ? a : *b;
+      const auto id = intr.getIntrinsicID();
+      if (id == llvm::Intrinsic::smin) return a.slt(*b) ? a : *b;
+      if (id == llvm::Intrinsic::smax) return a.sgt(*b) ? a : *b;
+      if (id == llvm::Intrinsic::umin) return a.ult(*b) ? a : *b;
+      if (id == llvm::Intrinsic::umax) return a.ugt(*b) ? a : *b;
+      if (id == llvm::Intrinsic::sadd_sat) return a.sadd_sat(*b);
+      if (id == llvm::Intrinsic::uadd_sat) return a.uadd_sat(*b);
+      return (id == llvm::Intrinsic::ssub_sat) ? a.ssub_sat(*b) : a.usub_sat(*b);
+    }
     case llvm::Intrinsic::abs: {
       bool definite_poison = false;
       if (a.isMinSignedValue() && flag_bool_is_poison_enabled(intr, 1, &definite_poison)) {

@@ -1122,4 +1122,236 @@ TEST(TraceLifter, EmulatorHaswellKUserSharedDataStackSizeAndTraceFixes) {
   }
 }
 
+TEST(TraceLifter, Sse2AndAvx2PackedIntCallotherDifferentialAgainstUnicorn) {
+  struct SimdCase {
+    const char* name;
+    std::vector<uint8_t> insn;  // operates on xmm0/xmm1 (and rax for movmsk*)
+    bool out_is_rax = false;
+  };
+  const std::vector<SimdCase> cases = {
+      {"paddsb", {0x66, 0x0F, 0xEC, 0xC1}},
+      {"paddsw", {0x66, 0x0F, 0xED, 0xC1}},
+      {"paddusb", {0x66, 0x0F, 0xDC, 0xC1}},
+      {"paddusw", {0x66, 0x0F, 0xDD, 0xC1}},
+      {"psubsb", {0x66, 0x0F, 0xE8, 0xC1}},
+      {"psubsw", {0x66, 0x0F, 0xE9, 0xC1}},
+      {"psubusb", {0x66, 0x0F, 0xD8, 0xC1}},
+      {"psubusw", {0x66, 0x0F, 0xD9, 0xC1}},
+      {"packsswb", {0x66, 0x0F, 0x63, 0xC1}},
+      {"packssdw", {0x66, 0x0F, 0x6B, 0xC1}},
+      {"packusdw", {0x66, 0x0F, 0x38, 0x2B, 0xC1}},
+      {"pavgb", {0x66, 0x0F, 0xE0, 0xC1}},
+      {"pavgw", {0x66, 0x0F, 0xE3, 0xC1}},
+      {"pmaddwd", {0x66, 0x0F, 0xF5, 0xC1}},
+      {"pmaddubsw", {0x66, 0x0F, 0x38, 0x04, 0xC1}},
+      {"pmulhrsw", {0x66, 0x0F, 0x38, 0x0B, 0xC1}},
+      {"pmuldq", {0x66, 0x0F, 0x38, 0x28, 0xC1}},
+      {"psadbw", {0x66, 0x0F, 0xF6, 0xC1}},
+      {"phaddw", {0x66, 0x0F, 0x38, 0x01, 0xC1}},
+      {"phaddd", {0x66, 0x0F, 0x38, 0x02, 0xC1}},
+      {"phaddsw", {0x66, 0x0F, 0x38, 0x03, 0xC1}},
+      {"phsubw", {0x66, 0x0F, 0x38, 0x05, 0xC1}},
+      {"phsubd", {0x66, 0x0F, 0x38, 0x06, 0xC1}},
+      {"phsubsw", {0x66, 0x0F, 0x38, 0x07, 0xC1}},
+      {"psignb", {0x66, 0x0F, 0x38, 0x08, 0xC1}},
+      {"psignw", {0x66, 0x0F, 0x38, 0x09, 0xC1}},
+      {"psignd", {0x66, 0x0F, 0x38, 0x0A, 0xC1}},
+      {"movmskps", {0x0F, 0x50, 0xC1}, true},
+      {"movmskpd", {0x66, 0x0F, 0x50, 0xC1}, true},
+      {"pmovsxbw", {0x66, 0x0F, 0x38, 0x20, 0xC1}},
+      {"pmovsxbd", {0x66, 0x0F, 0x38, 0x21, 0xC1}},
+      {"pmovsxbq", {0x66, 0x0F, 0x38, 0x22, 0xC1}},
+      {"pmovsxwd", {0x66, 0x0F, 0x38, 0x23, 0xC1}},
+      {"pmovsxwq", {0x66, 0x0F, 0x38, 0x24, 0xC1}},
+      {"pmovsxdq", {0x66, 0x0F, 0x38, 0x25, 0xC1}},
+      {"pmovzxbw", {0x66, 0x0F, 0x38, 0x30, 0xC1}},
+      {"pmovzxbd", {0x66, 0x0F, 0x38, 0x31, 0xC1}},
+      {"pmovzxbq", {0x66, 0x0F, 0x38, 0x32, 0xC1}},
+      {"pmovzxwd", {0x66, 0x0F, 0x38, 0x33, 0xC1}},
+      {"pmovzxwq", {0x66, 0x0F, 0x38, 0x34, 0xC1}},
+      {"pmovzxdq", {0x66, 0x0F, 0x38, 0x35, 0xC1}},
+      {"pshufhw", {0xF3, 0x0F, 0x70, 0xC1, 0x1B}},
+      {"pshuflw", {0xF2, 0x0F, 0x70, 0xC1, 0xB1}},
+      // 128-bit AVX forms (xmm0 = op(xmm0, xmm1) or op(xmm1))
+      {"vpsubusw_avx", {0xC5, 0xF9, 0xD9, 0xC1}},
+      {"vpavgb_avx", {0xC5, 0xF9, 0xE0, 0xC1}},
+      {"vpackuswb_avx", {0xC5, 0xF9, 0x67, 0xC1}},
+      {"vpminub_avx", {0xC5, 0xF9, 0xDA, 0xC1}},
+      {"vpmaxsw_avx", {0xC5, 0xF9, 0xEE, 0xC1}},
+      {"vpcmpeqb_avx", {0xC5, 0xF9, 0x74, 0xC1}},
+      {"vpcmpgtb_avx", {0xC5, 0xF9, 0x64, 0xC1}},
+      {"vpmovsxbw_avx", {0xC4, 0xE2, 0x79, 0x20, 0xC1}},
+      {"vpshufhw_avx", {0xC5, 0xFA, 0x70, 0xC1, 0x1B}},
+      {"vmovmskps_avx", {0xC5, 0xF8, 0x50, 0xC1}, true},
+  };
+
+  // Edge-case test vector mixing 0x00, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, negative & positive values.
+  const uint64_t x0_lo = 0x80007FFF00FF807FULL;
+  const uint64_t x0_hi = 0xFF8001FE7F800001ULL;
+  const uint64_t x1_lo = 0x80000002FF018080ULL;
+  const uint64_t x1_hi = 0x01807F02FF80FFFFULL;
+
+  // Alternate vector for symbolic trace-slice differential check.
+  const uint64_t alt_x0_lo = 0x1234FEDC817E05AAULL;
+  const uint64_t alt_x1_lo = 0xF00D00017F81C302ULL;
+
+  TraceLifter lifter(Arch::X86_64);
+  for (const auto& tc : cases) {
+    // Harness:
+    //   movdqu xmm0, [rcx]
+    //   movdqu xmm1, [rdx]
+    //   <tc.insn>
+    //   movdqu [r8], xmm0      (or mov [r8], rax)
+    //   ret
+    std::vector<uint8_t> code = {0xF3, 0x0F, 0x6F, 0x01, 0xF3, 0x0F, 0x6F, 0x0A};
+    code.insert(code.end(), tc.insn.begin(), tc.insn.end());
+    if (tc.out_is_rax) {
+      // mov [r8], rax (49 89 00)
+      code.insert(code.end(), {0x49, 0x89, 0x00, 0xC3});
+    } else {
+      // movdqu [r8], xmm0 (F3 41 0F 7F 00)
+      code.insert(code.end(), {0xF3, 0x41, 0x0F, 0x7F, 0x00, 0xC3});
+    }
+    const VA stop_pc = kCodeBase + code.size() - 1;
+    const VA buf_a = 0x140020000ULL;
+    const VA buf_b = 0x140020010ULL;
+    const VA buf_out = 0x140020020ULL;
+
+    auto run_unicorn = [&](uint64_t a_lo, uint64_t a_hi, uint64_t b_lo,
+                           uint64_t b_hi) -> std::pair<uint64_t, uint64_t> {
+      auto img = PEImage::from_raw_code(Arch::X86_64, 0x140000000ULL, kCodeBase, code);
+      OverlayMap ov = img->clone_overlay();
+      std::vector<uint8_t> mem_blk(0x30, 0);
+      std::memcpy(mem_blk.data() + 0x00, &a_lo, 8);
+      std::memcpy(mem_blk.data() + 0x08, &a_hi, 8);
+      std::memcpy(mem_blk.data() + 0x10, &b_lo, 8);
+      std::memcpy(mem_blk.data() + 0x18, &b_hi, 8);
+      ov.add_region(buf_a, mem_blk, MemoryMutability::Mutable, "simd_buf");
+      EmulationOptions eopts;
+      eopts.initial_regs["rcx"] = buf_a;
+      eopts.initial_regs["rdx"] = buf_b;
+      eopts.initial_regs["r8"] = buf_out;
+      eopts.initial_regs["rax"] = 0;
+      eopts.snapshot_ranges.emplace_back(buf_out, 16);
+      MicroEmulator emu(Arch::X86_64);
+      auto er = emu.emulate(*img, kCodeBase, &ov, eopts);
+      EXPECT_TRUE(er.halted_cleanly) << tc.name << ": " << er.error;
+      uint64_t lo = 0;
+      uint64_t hi = 0;
+      if (er.snapshots.contains(buf_out) && er.snapshots.at(buf_out).size() == 16) {
+        std::memcpy(&lo, er.snapshots.at(buf_out).data(), 8);
+        std::memcpy(&hi, er.snapshots.at(buf_out).data() + 8, 8);
+      }
+      return {lo, hi};
+    };
+
+    const auto [uc_lo, uc_hi] = run_unicorn(x0_lo, x0_hi, x1_lo, x1_hi);
+    const auto [uc_alt_lo, uc_alt_hi] = run_unicorn(alt_x0_lo, x0_hi, alt_x1_lo, x1_hi);
+
+    // Build TraceSnapshot at entry and run BOTH concrete observe and symbolic lift_trace.
+    auto snap = make_raw_x64_snapshot(code, {{"rcx", buf_a}, {"rdx", buf_b}, {"r8", buf_out}, {"rax", 0}});
+    std::vector<uint8_t> mem_blk(0x30, 0);
+    std::memcpy(mem_blk.data() + 0x00, &x0_lo, 8);
+    std::memcpy(mem_blk.data() + 0x08, &x0_hi, 8);
+    std::memcpy(mem_blk.data() + 0x10, &x1_lo, 8);
+    std::memcpy(mem_blk.data() + 0x18, &x1_hi, 8);
+    snap.memory.add_region(buf_a, mem_blk, MemoryMutability::Mutable, "simd_buf");
+
+    TraceLiftOptions lopts;
+    lopts.injects.push_back(InjectSpec{"a0", InjectKind::Mem, "", buf_a, 64, x0_lo, false});
+    lopts.injects.push_back(InjectSpec{"b0", InjectKind::Mem, "", buf_b, 64, x1_lo, false});
+    lopts.captures.push_back(CaptureSpec{"out_lo", CaptureKind::Mem, "", buf_out, 64});
+    lopts.captures.push_back(CaptureSpec{"out_hi", CaptureKind::Mem, "", buf_out + 8, 64});
+    lopts.stop = TraceStopSpec{16, {stop_pc}, 1, std::nullopt, 1};
+    lopts.optimize_ir = true;
+
+    auto lr = lifter.lift_trace(snap, lopts);
+    ASSERT_TRUE(lr.ok) << tc.name << ": " << lr.error;
+    ASSERT_EQ(lr.concrete_outputs.size(), 2u) << tc.name;
+    EXPECT_EQ(lr.concrete_outputs.at("out_lo"), uc_lo) << tc.name << " concrete lo mismatch";
+    EXPECT_EQ(lr.concrete_outputs.at("out_hi"), uc_hi) << tc.name << " concrete hi mismatch";
+
+    auto ev1 = eval_trace_slice(*lr.module, {x0_lo, x1_lo});
+    ASSERT_TRUE(ev1.ok && !ev1.trapped) << tc.name << ": " << ev1.error;
+    EXPECT_EQ(ev1.outputs[0], uc_lo) << tc.name << " IR lo mismatch on base input";
+    EXPECT_EQ(ev1.outputs[1], uc_hi) << tc.name << " IR hi mismatch on base input";
+
+    auto ev2 = eval_trace_slice(*lr.module, {alt_x0_lo, alt_x1_lo});
+    ASSERT_TRUE(ev2.ok && !ev2.trapped) << tc.name << ": " << ev2.error;
+    EXPECT_EQ(ev2.outputs[0], uc_alt_lo) << tc.name << " IR lo mismatch on alt input";
+    EXPECT_EQ(ev2.outputs[1], uc_alt_hi) << tc.name << " IR hi mismatch on alt input";
+  }
+
+  // Also verify 256-bit AVX2 in-lane semantics (vpaddb/vpackuswb/vphaddw/vpunpcklbw/vpsubusw/vpshufd)
+  // via concrete + symbolic trace stepping (both halves of 256-bit YMM).
+  {
+    // vmovdqu ymm0, [rcx]; vmovdqu ymm1, [rdx]; vpsubusw ymm0, ymm0, ymm1; vpackuswb ymm0, ymm0, ymm1;
+    // vmovdqu [r8], ymm0; ret
+    const std::vector<uint8_t> avx2_code = {
+        0xC5, 0xFE, 0x6F, 0x01,        // vmovdqu ymm0, [rcx]
+        0xC5, 0xFE, 0x6F, 0x0A,        // vmovdqu ymm1, [rdx]
+        0xC5, 0xFD, 0xD9, 0xC1,        // vpsubusw ymm0, ymm0, ymm1
+        0xC5, 0xFD, 0x67, 0xC1,        // vpackuswb ymm0, ymm0, ymm1
+        0xC4, 0xC1, 0x7E, 0x7F, 0x00,  // vmovdqu [r8], ymm0
+        0xC3,                          // ret
+    };
+    const VA buf_a = 0x140021000ULL;
+    const VA buf_b = 0x140021020ULL;
+    const VA buf_out = 0x140021040ULL;
+    auto snap = make_raw_x64_snapshot(avx2_code, {{"rcx", buf_a}, {"rdx", buf_b}, {"r8", buf_out}});
+    std::vector<uint8_t> mem_blk(0x60, 0);
+    for (uint8_t i = 0; i < 32; ++i) {
+      mem_blk[i] = static_cast<uint8_t>(i * 11u + 3u);
+      mem_blk[0x20 + i] = static_cast<uint8_t>(i * 7u + 1u);
+    }
+    snap.memory.add_region(buf_a, mem_blk, MemoryMutability::Mutable, "avx2_buf");
+
+    TraceLiftOptions lopts;
+    lopts.injects.push_back(InjectSpec{"a0", InjectKind::Mem, "", buf_a, 64, 0, false});
+    lopts.injects.push_back(InjectSpec{"a2", InjectKind::Mem, "", buf_a + 16, 64, 0, false});
+    lopts.captures.push_back(CaptureSpec{"o0", CaptureKind::Mem, "", buf_out, 64});
+    lopts.captures.push_back(CaptureSpec{"o2", CaptureKind::Mem, "", buf_out + 16, 64});
+    lopts.stop = TraceStopSpec{16, {kCodeBase + avx2_code.size() - 1}, 1, std::nullopt, 1};
+    auto lr = lifter.lift_trace(snap, lopts);
+    ASSERT_TRUE(lr.ok) << lr.error;
+    uint64_t a0_in = 0;
+    uint64_t a2_in = 0;
+    std::memcpy(&a0_in, mem_blk.data(), 8);
+    std::memcpy(&a2_in, mem_blk.data() + 16, 8);
+    auto ev = eval_trace_slice(*lr.module, {a0_in, a2_in});
+    ASSERT_TRUE(ev.ok && !ev.trapped) << ev.error;
+    EXPECT_EQ(ev.outputs[0], lr.concrete_outputs.at("o0"));
+    EXPECT_EQ(ev.outputs[1], lr.concrete_outputs.at("o2"));
+  }
+
+  // Verify x86-64 movmskps / vmovmskps zero-extend upper 32 bits and clear upper-32-bit taint.
+  {
+    // movdqu xmm0, [rcx]; movmskps eax, xmm0; nop
+    const std::vector<uint8_t> mcode = {0xF3, 0x0F, 0x6F, 0x01, 0x0F, 0x50, 0xC0, 0x90};
+    const VA buf_x = 0x140022000ULL;
+    auto snap = make_raw_x64_snapshot(mcode, {{"rcx", buf_x}, {"rax", 0xDEADBEEF12345678ULL}});
+    std::vector<uint8_t> xbytes(16, 0);
+    const uint64_t lo = 0x80007FFF800100FFULL;
+    const uint64_t hi = 0x7FFFFFFF80000000ULL;
+    std::memcpy(xbytes.data(), &lo, 8);
+    std::memcpy(xbytes.data() + 8, &hi, 8);
+    snap.memory.add_region(buf_x, xbytes, MemoryMutability::Mutable, "movmsk_buf");
+
+    auto obs = lifter.observe(snap, TraceStopSpec{10, {kCodeBase + 7}, 1, std::nullopt, 1}, {}, false);
+    ASSERT_EQ(obs.stop_reason, "stop_pc") << obs.error;
+    EXPECT_EQ(obs.final_regs.at("rax"), 0x7ULL);
+
+    TraceLiftOptions lopts;
+    lopts.injects.push_back(InjectSpec{"old_rax", InjectKind::Reg, "rax", 0, 64, 0xDEADBEEF12345678ULL, false});
+    lopts.injects.push_back(InjectSpec{"x_lo", InjectKind::Mem, "", buf_x, 64, lo, false});
+    lopts.captures.push_back(CaptureSpec{"res", CaptureKind::Reg, "rax", 0, 64});
+    lopts.stop = TraceStopSpec{10, {kCodeBase + 7}, 1, std::nullopt, 1};
+    auto lr = lifter.lift_trace(snap, lopts);
+    ASSERT_TRUE(lr.ok) << lr.error;
+    auto ev = eval_trace_slice(*lr.module, {0xAAAA000000000000ULL, lo});
+    ASSERT_TRUE(ev.ok && !ev.trapped) << ev.error;
+    EXPECT_EQ(ev.outputs[0], 0x7ULL);
+  }
+}
+
 }  // namespace

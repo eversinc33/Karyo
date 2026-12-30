@@ -490,8 +490,13 @@ bool TaintState::handle_pure_op(const FlatOp& op, const uint8_t* in0_conc, const
 }
 
 bool TaintState::handle_callother(const FlatOp& op, std::string_view userop_name, const uint8_t* in0_conc,
-                                  const uint8_t* in1_conc, const uint8_t* /*out_conc*/) {
+                                  const uint8_t* in1_conc, const uint8_t* in2_conc, const uint8_t* /*out_conc*/) {
   if (!op.has_output || op.out.size == 0) return true;
+  auto clear_upper_gpr32 = [&]() {
+    if (arch_ == Arch::X86_64 && is_x64_gpr32_reg_vn(op.out)) {
+      clear_reg_taint(op.out.offset + 4, 4);
+    }
+  };
 
   const uint8_t n_in = std::min<uint8_t>(op.num_inputs, 3);
   bool any_tainted = false;
@@ -503,6 +508,7 @@ bool TaintState::handle_callother(const FlatOp& op, std::string_view userop_name
   }
   if (!any_tainted) {
     write_varnode_val(op.out, nullptr);
+    clear_upper_gpr32();
     return true;
   }
 
@@ -511,9 +517,7 @@ bool TaintState::handle_callother(const FlatOp& op, std::string_view userop_name
       uname == "CPUID" || uname == "rdrand" || uname == "rdrandIsValid" || uname == "rdseed" ||
       uname == "rdseedIsValid") {
     write_varnode_val(op.out, nullptr);
-    if ((uname == "rdrand" || uname == "rdseed") && arch_ == Arch::X86_64 && is_x64_gpr32_reg_vn(op.out)) {
-      clear_reg_taint(op.out.offset + 4, 4);
-    }
+    clear_upper_gpr32();
     return true;
   }
   const unsigned arity = karyo::pure_pcode_userop_arity(uname);
@@ -522,10 +526,10 @@ bool TaintState::handle_callother(const FlatOp& op, std::string_view userop_name
     return false;
   }
 
-  llvm::SmallVector<llvm::Value*, 2> args;
+  llvm::SmallVector<llvm::Value*, 3> args;
   args.reserve(arity);
   for (unsigned k = 0; k < arity; ++k) {
-    const uint8_t* conc = (k == 0) ? in0_conc : in1_conc;
+    const uint8_t* conc = (k == 0) ? in0_conc : ((k == 1) ? in1_conc : in2_conc);
     llvm::Value* v = materialize_operand(*this, ctx_, op.in[k], conc);
     if (v == nullptr) {
       write_varnode_val(op.out, nullptr);
@@ -541,11 +545,13 @@ bool TaintState::handle_callother(const FlatOp& op, std::string_view userop_name
   }
   if (llvm::isa<llvm::ConstantInt>(res)) {
     write_varnode_val(op.out, nullptr);
+    clear_upper_gpr32();
     return true;
   }
 
   ++tainted_ops_emitted_;
   write_varnode_val(op.out, res);
+  clear_upper_gpr32();
   return true;
 }
 

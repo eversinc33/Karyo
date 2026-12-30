@@ -490,6 +490,10 @@ SmtEvalResult smt_eval_pure_instruction(const llvm::Instruction* inst, const Smt
       case llvm::Intrinsic::smax:
       case llvm::Intrinsic::umin:
       case llvm::Intrinsic::umax:
+      case llvm::Intrinsic::sadd_sat:
+      case llvm::Intrinsic::uadd_sat:
+      case llvm::Intrinsic::ssub_sat:
+      case llvm::Intrinsic::usub_sat:
       case llvm::Intrinsic::abs:
         if (intr->arg_size() < 2) return SmtEvalResult::make_unsupported("Malformed scalar arithmetic intrinsic");
         break;
@@ -591,6 +595,33 @@ SmtEvalResult smt_eval_pure_instruction(const llvm::Instruction* inst, const Smt
         if (intr->arg_size() < 2) return SmtEvalResult::make_unsupported("Malformed umax intrinsic");
         smt::Expr b = eval_ctx.eval_operand(intr->getArgOperand(1));
         return SmtEvalResult::make_ok(smt::ite(smt::ugt(a, b), a, b));
+      }
+      case llvm::Intrinsic::sadd_sat:
+      case llvm::Intrinsic::ssub_sat: {
+        if (intr->arg_size() < 2) return SmtEvalResult::make_unsupported("Malformed signed sat intrinsic");
+        smt::Expr b = eval_ctx.eval_operand(intr->getArgOperand(1));
+        smt::Expr wa = smt::sext(a, 1);
+        smt::Expr wb = smt::sext(b, 1);
+        smt::Expr wres = (iid == llvm::Intrinsic::sadd_sat) ? (wa + wb) : (wa - wb);
+        smt::Expr smax = smt_bv_from_apint(ctx, llvm::APInt::getSignedMaxValue(bw).sext(bw + 1));
+        smt::Expr smin = smt_bv_from_apint(ctx, llvm::APInt::getSignedMinValue(bw).sext(bw + 1));
+        smt::Expr clamped = smt::ite(smt::sgt(wres, smax), smax, smt::ite(smt::slt(wres, smin), smin, wres));
+        return SmtEvalResult::make_ok(clamped.extract(bw - 1, 0));
+      }
+      case llvm::Intrinsic::uadd_sat: {
+        if (intr->arg_size() < 2) return SmtEvalResult::make_unsupported("Malformed uadd_sat intrinsic");
+        smt::Expr b = eval_ctx.eval_operand(intr->getArgOperand(1));
+        smt::Expr wa = smt::zext(a, 1);
+        smt::Expr wb = smt::zext(b, 1);
+        smt::Expr wsum = wa + wb;
+        smt::Expr umax = smt_bv_from_apint(ctx, llvm::APInt::getAllOnes(bw));
+        return SmtEvalResult::make_ok(
+            smt::ite(wsum.extract(bw, bw) == ctx.bv_val(1, 1), umax, wsum.extract(bw - 1, 0)));
+      }
+      case llvm::Intrinsic::usub_sat: {
+        if (intr->arg_size() < 2) return SmtEvalResult::make_unsupported("Malformed usub_sat intrinsic");
+        smt::Expr b = eval_ctx.eval_operand(intr->getArgOperand(1));
+        return SmtEvalResult::make_ok(smt::ite(smt::ult(a, b), ctx.bv_val(0, bw), a - b));
       }
       case llvm::Intrinsic::abs: {
         if (intr->arg_size() < 2) return SmtEvalResult::make_unsupported("Malformed abs intrinsic");

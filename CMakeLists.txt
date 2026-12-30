@@ -91,6 +91,7 @@ add_library(karyo_base STATIC
   src/pcode_normalize.cpp
   src/x86_semantics.cpp
   src/pcode_lowering.cpp
+  src/pcode_userop_lowering.cpp
   src/intrinsics.cpp
 )
 target_include_directories(karyo_base

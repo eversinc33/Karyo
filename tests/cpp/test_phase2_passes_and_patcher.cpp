@@ -16325,6 +16325,7 @@ declare i32 @llvm.smax.i32(i32, i32)
 declare i32 @llvm.umin.i32(i32, i32)
 declare i32 @llvm.umax.i32(i32, i32)
 declare i32 @llvm.uadd.sat.i32(i32, i32)
+declare i32 @llvm.smul.fix.i32(i32, i32, i32 immarg)
 
 define i32 @intrinsics_eval(i32 %x, i32 %y, i8 %b, i32 %unk) {
 entry:
@@ -16348,7 +16349,8 @@ entry:
   %v_poison_prop = call i32 @llvm.smin.i32(i32 %unk, i32 poison)
   %v_ovf = add nsw i32 %x, 2147483647
   %v_bswap_ovf = call i32 @llvm.bswap.i32(i32 %v_ovf)
-  %v_unsup = call i32 @llvm.uadd.sat.i32(i32 %x, i32 %y)
+  %v_uadd_sat = call i32 @llvm.uadd.sat.i32(i32 %x, i32 -1)
+  %v_unsup = call i32 @llvm.smul.fix.i32(i32 %x, i32 %y, i32 1)
   %z = zext i8 %v_bitrev to i32
   %s0 = add i32 %v_fshl, %v_fshr
   %s1 = add i32 %s0, %v_bswap
@@ -16368,8 +16370,9 @@ entry:
   %s15 = add i32 %s14, %v_umax
   %s16 = add i32 %s15, %v_poison_prop
   %s17 = add i32 %s16, %v_bswap_ovf
-  %s18 = add i32 %s17, %v_unsup
-  ret i32 %s18
+  %s18 = add i32 %s17, %v_uadd_sat
+  %s19 = add i32 %s18, %v_unsup
+  ret i32 %s19
 }
 )";
     auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
@@ -16416,6 +16419,7 @@ entry:
     check_val("v_smax", 0x11223344u);
     check_val("v_umin", 0u);
     check_val("v_umax", 0x11223344u);
+    check_val("v_uadd_sat", 0xFFFFFFFFu);
     check_poison("v_poison_prop");
     check_poison("v_bswap_ovf");
 

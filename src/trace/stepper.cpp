@@ -889,6 +889,7 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
 
             uint8_t in0_buf[kMaxVnBytes]{};
             uint8_t in1_buf[kMaxVnBytes]{};
+            uint8_t in2_buf[kMaxVnBytes]{};
             uint8_t out_buf[kMaxVnBytes]{};
             if (op.num_inputs >= 1) {
               if (const VnStatus st0 = read_vn_bytes(op.in[0], in0_buf, regs, uniq_mem.data(), mem, arch);
@@ -901,6 +902,13 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
               if (const VnStatus st1 = read_vn_bytes(op.in[1], in1_buf, regs, uniq_mem.data(), mem, arch);
                   st1 != VnStatus::Ok) {
                 fail_vn_status(st1, insn.va, op);
+                break;
+              }
+            }
+            if (op.num_inputs >= 3) {
+              if (const VnStatus st2 = read_vn_bytes(op.in[2], in2_buf, regs, uniq_mem.data(), mem, arch);
+                  st2 != VnStatus::Ok) {
+                fail_vn_status(st2, insn.va, op);
                 break;
               }
             }
@@ -1006,11 +1014,17 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
             } else if (const unsigned pure_arity = pure_pcode_userop_arity(uname);
                        pure_arity != 0 && op.has_output && op.num_inputs == pure_arity && op.out.size <= kMaxVnBytes &&
                        eval_pure_pcode_userop(uname, in0_buf, op.in[0].size, (op.num_inputs >= 2) ? in1_buf : nullptr,
-                                              (op.num_inputs >= 2) ? op.in[1].size : 0, out_buf, op.out.size)) {
+                                              (op.num_inputs >= 2) ? op.in[1].size : 0, out_buf, op.out.size,
+                                              (op.num_inputs >= 3) ? in2_buf : nullptr,
+                                              (op.num_inputs >= 3) ? op.in[2].size : 0)) {
               if (const VnStatus wst = write_vn_bytes(op.out, out_buf, regs, uniq_mem.data(), mem, arch);
                   wst != VnStatus::Ok) {
                 fail_vn_status(wst, insn.va, op);
                 break;
+              }
+              if (arch == Arch::X86_64 && TaintState::is_x64_gpr32_reg_vn(op.out)) {
+                regs.write_u64(op.out.offset + 4, 4, 0);
+                if (taint) taint->clear_reg_taint(op.out.offset + 4, 4);
               }
             } else {
               fail_unsupported(insn.va, "unsupported CALLOTHER userop '" + uname + "' at " + format_hex_va(insn.va));
@@ -1018,7 +1032,7 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
             }
 
             if (taint) {
-              if (!taint->handle_callother(op, uname, in0_buf, in1_buf, out_buf)) {
+              if (!taint->handle_callother(op, uname, in0_buf, in1_buf, in2_buf, out_buf)) {
                 fail_unsupported(insn.va,
                                  "unsupported symbolic CALLOTHER userop '" + uname + "' at " + format_hex_va(insn.va));
                 break;

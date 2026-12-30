@@ -43,10 +43,9 @@ bool is_benign_pcode_userop(llvm::StringRef userop_name);
 bool try_lower_pcode_fence_userop(llvm::IRBuilder<>& builder, llvm::StringRef userop_name);
 bool is_fastfail_pcode_userop(llvm::StringRef userop_name, const PCodeOp& op);
 /// Returns true iff `userop_name` is a recognized pure value-producing `CPUI_CALLOTHER`
-/// (e.g. `swap_bytes`/`bswap`, packed integer SIMD muls `pmulld`/`pmullw`/`pmulhw`/`pmulhuw`,
-/// packed abs `pabs*`/`vpabs*`, or byte shuffle `pshufb`/`vpshufb_*`).
+/// (e.g. `swap_bytes`/`bswap` or packed integer SSE2/SSSE3/SSE4/AVX/AVX2 SIMD userops).
 bool is_pure_pcode_userop(llvm::StringRef userop_name);
-/// Returns expected operand count (1 or 2) for recognized pure `CPUI_CALLOTHER` userops, or 0.
+/// Returns expected operand count (1..3) for recognized pure `CPUI_CALLOTHER` userops, or 0.
 unsigned pure_pcode_userop_arity(llvm::StringRef userop_name);
 /// Lowers pure value-producing x86 SLEIGH `CPUI_CALLOTHER` userops into scalar integer LLVM IR.
 /// Returns `nullptr` if `userop_name` or the operand/result widths are not recognized.
@@ -55,7 +54,8 @@ llvm::Value* try_lower_pure_pcode_userop(llvm::IRBuilder<>& builder, llvm::Strin
 /// Single-owner concrete evaluator for recognized pure `CPUI_CALLOTHER` userops on little-endian
 /// byte buffers (1..64 bytes). Returns true iff `userop_name` and operand/output widths are supported.
 bool eval_pure_pcode_userop(llvm::StringRef userop_name, const uint8_t* in0, uint8_t in0_sz, const uint8_t* in1,
-                            uint8_t in1_sz, uint8_t* out, uint8_t out_sz);
+                            uint8_t in1_sz, uint8_t* out, uint8_t out_sz, const uint8_t* in2 = nullptr,
+                            uint8_t in2_sz = 0);
 
 /// Single-owner concrete evaluator for IEEE-754 32-bit, 64-bit, and 80-bit x87 `CPUI_FLOAT_*`
 /// opcodes on little-endian byte buffers. Matches `lower_pure_pcode_op` semantics.
