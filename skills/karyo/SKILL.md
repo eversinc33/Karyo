@@ -255,7 +255,7 @@ emu = proj.emulate(
     watch_pcs=cmpxchg_vas,    # captures full GPR snapshots (`emu.bp_hits`) at watched PCs without halting
     watch_write_ranges=[(data_va, data_size)],  # required: `emu.mem_writes` is empty unless ranges are supplied
     watch_read_ranges=[(data_va, data_size)],   # required: `emu.mem_reads` is empty unless ranges are supplied
-    snapshot_ranges=[(data_va, data_size)],     # required: `emu.snapshots` is empty unless ranges are supplied
+    snapshot_ranges=[(data_va, data_size)],     # required: `emu.snapshots` is empty unless ranges are supplied; fails closed on unmapped ranges
     max_write_events=30000,
     max_read_events=30000,
     capture_read_regs=False,  # set True to populate `regs` on each `MemReadEvent` (mirrors `capture_write_regs`)
@@ -263,6 +263,8 @@ emu = proj.emulate(
     break_on_pc_hits=[karyo.BreakpointHitSpec(target_va, stop_on_hit=5)],  # stop on Nth hit of target_va
     max_insns=50000,
 )
+# Check `emu.halted_cleanly`, `emu.hit_insn_limit`, and `emu.halted_at_noreturn`. Passing `rsp`/`esp` in `regs`
+# preserves caller stack memory (skips writing `ret_sentinel` to the default stack slot) for clean snapshot resume.
 # Read deobfuscated registers from `emu.bp_hits[0].regs`, write events from `emu.mem_writes`, and pre-read events (`addr`, `pc`, `size`, `value`, `step`, `regs`) from `emu.mem_reads`!
 
 # 2b. Fast Trace Slicing & Perturbation (`capture_trace_snapshot` -> `trace_observe` / `lift_trace` / `concrete_oracle`)

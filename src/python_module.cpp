@@ -1332,6 +1332,8 @@ NB_MODULE(_karyo_native, m) {
 
   nb::class_<karyo::EmulationResult>(m, "EmulationResult")
       .def_ro("halted_cleanly", &karyo::EmulationResult::halted_cleanly)
+      .def_ro("hit_insn_limit", &karyo::EmulationResult::hit_insn_limit)
+      .def_ro("halted_at_noreturn", &karyo::EmulationResult::halted_at_noreturn)
       .def_ro("insns_executed", &karyo::EmulationResult::insns_executed)
       .def_ro("final_pc", &karyo::EmulationResult::final_pc)
       .def_ro("final_regs", &karyo::EmulationResult::final_regs)

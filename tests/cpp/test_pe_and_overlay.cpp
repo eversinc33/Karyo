@@ -1449,3 +1449,128 @@ TEST(MicroEmulatorTest, ProtectRangesLastWriterWinsPartialSplitAndValidation) {
     EXPECT_NE(res2.error.find("32-bit"), std::string::npos) << res2.error;
   }
 }
+
+TEST(MicroEmulatorTest, ResumePreservesStackSlotAndValidatesSnapshotRanges) {
+  // 1. x86-64 resume with explicit RSP must NOT clobber the default sp_init slot with ret_sentinel.
+  {
+    const karyo::VA text_va = 0x140001000ULL;
+    const karyo::VA sp_init =
+        karyo::MicroEmulator::kDefaultStackBase + karyo::MicroEmulator::kDefaultStackSize - 0x1000 - 8;
+    // mov rax, [rcx]; nop
+    const std::vector<uint8_t> code64 = {0x48, 0x8B, 0x01, 0x90};
+    auto img = karyo::PEImage::load_bytes(build_minimal_pe64(code64, std::vector<uint8_t>(8, 0)), "resume64.exe");
+    ASSERT_NE(img, nullptr);
+
+    const uint64_t live_val = 0x1122334455667788ULL;
+    std::vector<uint8_t> slot_bytes(8);
+    std::memcpy(slot_bytes.data(), &live_val, 8);
+    karyo::OverlayMap ov = img->clone_overlay();
+    ov.add_region(sp_init, slot_bytes, karyo::MemoryMutability::Mutable, "live_stack_slot");
+
+    karyo::EmulationOptions opts;
+    opts.initial_regs["RSP"] = sp_init - 0x20;
+    opts.initial_regs["rcx"] = sp_init;
+    opts.stop_va = text_va + 3;
+    karyo::MicroEmulator emu(karyo::Arch::X86_64);
+    auto res = emu.emulate(*img, text_va, &ov, opts);
+    ASSERT_TRUE(res.halted_cleanly) << res.error;
+    EXPECT_EQ(res.final_regs["rax"], live_val);
+    EXPECT_EQ(res.final_regs["rsp"], sp_init - 0x20);
+
+    // Combining explicit RSP with stack_args fails closed.
+    opts.stack_args = {0x42ULL};
+    auto res_bad = emu.emulate(*img, text_va, &ov, opts);
+    EXPECT_FALSE(res_bad.halted_cleanly);
+    EXPECT_NE(res_bad.error.find("stack_args"), std::string::npos) << res_bad.error;
+  }
+
+  // 2. x86-32 resume with explicit ESP must NOT clobber default sp_init slot.
+  {
+    const karyo::VA text_va = 0x00401000ULL;
+    const karyo::VA sp_init =
+        karyo::MicroEmulator::kDefaultStackBase + karyo::MicroEmulator::kDefaultStackSize - 0x1000 - 4;
+    // mov eax, [ecx]; nop
+    const std::vector<uint8_t> code32 = {0x8B, 0x01, 0x90};
+    auto img32 = karyo::PEImage::load_bytes(build_minimal_pe32(code32), "resume32.exe");
+    ASSERT_NE(img32, nullptr);
+
+    const uint32_t live_val = 0xCAFEBABEu;
+    std::vector<uint8_t> slot_bytes(4);
+    std::memcpy(slot_bytes.data(), &live_val, 4);
+    karyo::OverlayMap ov = img32->clone_overlay();
+    ov.add_region(sp_init, slot_bytes, karyo::MemoryMutability::Mutable, "live_stack_slot32");
+
+    karyo::EmulationOptions opts;
+    opts.initial_regs["esp"] = sp_init - 0x10;
+    opts.initial_regs["ecx"] = sp_init;
+    opts.stop_va = text_va + 2;
+    karyo::MicroEmulator emu32(karyo::Arch::X86);
+    auto res = emu32.emulate(*img32, text_va, &ov, opts);
+    ASSERT_TRUE(res.halted_cleanly) << res.error;
+    EXPECT_EQ(res.final_regs["eax"], live_val);
+    EXPECT_EQ(res.final_regs["esp"], sp_init - 0x10);
+  }
+
+  // 3. snapshot_ranges validation fails closed instead of silently dropping unmapped/OOB ranges.
+  {
+    const karyo::VA text_va = 0x140001000ULL;
+    auto img = karyo::PEImage::load_bytes(build_minimal_pe64({0x31, 0xC0, 0xC3}, std::vector<uint8_t>(8, 0)),
+                                          "snap_validate.exe");
+    ASSERT_NE(img, nullptr);
+    karyo::MicroEmulator emu(karyo::Arch::X86_64);
+
+    // Exact default stack range succeeds.
+    {
+      karyo::EmulationOptions opts;
+      opts.snapshot_ranges.emplace_back(karyo::MicroEmulator::kDefaultStackBase,
+                                        karyo::MicroEmulator::kDefaultStackSize);
+      opts.snapshot_ranges.emplace_back(text_va, 0);  // empty range ignored
+      auto res = emu.emulate(*img, text_va, nullptr, opts);
+      ASSERT_TRUE(res.halted_cleanly) << res.error;
+      ASSERT_TRUE(res.snapshots.contains(karyo::MicroEmulator::kDefaultStackBase));
+      EXPECT_EQ(res.snapshots.at(karyo::MicroEmulator::kDefaultStackBase).size(),
+                karyo::MicroEmulator::kDefaultStackSize);
+    }
+
+    // Extending 1 byte past default 512 KB stack fails closed with explicit error.
+    {
+      karyo::EmulationOptions opts;
+      opts.snapshot_ranges.emplace_back(karyo::MicroEmulator::kDefaultStackBase,
+                                        karyo::MicroEmulator::kDefaultStackSize + 1);
+      auto res = emu.emulate(*img, text_va, nullptr, opts);
+      EXPECT_FALSE(res.halted_cleanly);
+      EXPECT_NE(res.error.find("unmapped"), std::string::npos) << res.error;
+      EXPECT_TRUE(res.snapshots.empty());
+    }
+
+    // Completely unmapped range fails closed.
+    {
+      karyo::EmulationOptions opts;
+      opts.snapshot_ranges.emplace_back(0x160000000ULL, 0x100);
+      auto res = emu.emulate(*img, text_va, nullptr, opts);
+      EXPECT_FALSE(res.halted_cleanly);
+      EXPECT_NE(res.error.find("unmapped"), std::string::npos) << res.error;
+    }
+
+    // Address + size overflow fails closed.
+    {
+      karyo::EmulationOptions opts;
+      opts.snapshot_ranges.emplace_back(std::numeric_limits<uint64_t>::max() - 0x10ULL, 0x100);
+      auto res = emu.emulate(*img, text_va, nullptr, opts);
+      EXPECT_FALSE(res.halted_cleanly);
+      EXPECT_NE(res.error.find("overflow"), std::string::npos) << res.error;
+    }
+
+    // x86-32 range exceeding 4 GiB fails closed.
+    {
+      auto img32 = karyo::PEImage::load_bytes(build_minimal_pe32({0x31, 0xC0, 0xC3}), "snap_x86_4g.exe");
+      ASSERT_NE(img32, nullptr);
+      karyo::MicroEmulator emu32(karyo::Arch::X86);
+      karyo::EmulationOptions opts;
+      opts.snapshot_ranges.emplace_back(0xFFFFF000ULL, 0x1001);
+      auto res = emu32.emulate(*img32, 0x00401000ULL, nullptr, opts);
+      EXPECT_FALSE(res.halted_cleanly);
+      EXPECT_NE(res.error.find("32-bit"), std::string::npos) << res.error;
+    }
+  }
+}

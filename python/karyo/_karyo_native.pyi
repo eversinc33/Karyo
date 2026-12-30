@@ -159,6 +159,8 @@ class EmulationOptions:
 
 class EmulationResult:
     halted_cleanly: Final[bool]
+    hit_insn_limit: Final[bool]
+    halted_at_noreturn: Final[bool]
     insns_executed: Final[int]
     final_pc: Final[int]
     final_regs: Final[Dict[str, int]]

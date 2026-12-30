@@ -316,5 +316,40 @@ def test_python_b2b_emulator_and_trace_fixes(tmp_path):
     fn = proj.add_function(CODE_BASE, name="aes_kusd")
     emu_fn = fn.emulate(stack_size=0x400000, cpuid=custom_cpuid)
     assert emu_fn.halted_cleanly
+    assert emu_fn.hit_insn_limit is False
+    assert emu_fn.halted_at_noreturn is False
     with pytest.raises(RuntimeError, match="stack_size"):
         proj.capture_trace_snapshot(CODE_BASE, stack_size=0x1000)
+
+    # `EmulationResult.hit_insn_limit` is exposed on Python bindings.
+    emu_limit = proj_loop.emulate(CODE_BASE, regs={"rax": 1}, max_insns=16)
+    assert not emu_limit.halted_cleanly
+    assert emu_limit.hit_insn_limit is True
+    assert emu_limit.halted_at_noreturn is False
+
+    # Resuming with explicit `rsp` preserves `[sp_init]` in overlay, and OOB `snapshot_ranges` fails closed.
+    #   mov rax, [rcx]; nop
+    resume_code = bytes([0x48, 0x8B, 0x01, 0x90])
+    proj_res = karyo.from_raw_code("x86_64", 0x140000000, CODE_BASE, resume_code, str(tmp_path / "ws_resume"))
+    sp_init = 0x7FF00000 + 0x80000 - 0x1000 - 8
+    ov_res = proj_res.overlay
+    ov_res.add_mutable(sp_init, (0x1122334455667788).to_bytes(8, "little"), label="live_slot")
+    emu_res = proj_res.emulate(
+        CODE_BASE,
+        overlay=ov_res,
+        regs={"rsp": sp_init - 0x20, "rcx": sp_init},
+        stop_va=CODE_BASE + 3,
+    )
+    assert emu_res.halted_cleanly, emu_res.error
+    assert emu_res.final_regs["rax"] == 0x1122334455667788
+
+    emu_oob = proj_res.emulate(
+        CODE_BASE,
+        overlay=ov_res,
+        regs={"rsp": sp_init - 0x20, "rcx": sp_init},
+        stop_va=CODE_BASE + 3,
+        snapshot_ranges=[(0x7FF00000, 0x80001)],
+    )
+    assert not emu_oob.halted_cleanly
+    assert "unmapped" in emu_oob.error
+    assert emu_oob.snapshots == {}

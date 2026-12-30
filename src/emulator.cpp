@@ -1040,6 +1040,37 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
     }
   }
 
+  // Validate requested snapshot ranges upfront against the coalesced mapped intervals so an
+  // unmapped or partially-out-of-bounds range fails closed instead of being silently omitted.
+  for (const auto& [snap_va, snap_sz] : opts.snapshot_ranges) {
+    if (snap_sz == 0) continue;
+    const uint64_t sz = static_cast<uint64_t>(snap_sz);
+    if (sz > std::numeric_limits<uint64_t>::max() - snap_va) {
+      res.error = "snapshot_ranges address + size overflow";
+      return res;
+    }
+    const uint64_t end_va = snap_va + sz;
+    if (arch_ == Arch::X86 && end_va > (uint64_t{1} << 32)) {
+      std::ostringstream oss;
+      oss << "snapshot_ranges [0x" << std::hex << snap_va << ", 0x" << end_va << ") exceeds 32-bit x86 address space";
+      res.error = oss.str();
+      return res;
+    }
+    bool fully_mapped = false;
+    for (const auto& [iv_lo, iv_hi] : map_ivs) {
+      if (iv_lo <= snap_va && iv_hi >= end_va) {
+        fully_mapped = true;
+        break;
+      }
+    }
+    if (!fully_mapped) {
+      std::ostringstream oss;
+      oss << "snapshot_ranges covers unmapped memory [0x" << std::hex << snap_va << ", 0x" << end_va << ")";
+      res.error = oss.str();
+      return res;
+    }
+  }
+
   for (const auto& [iv_lo, iv_hi] : map_ivs) {
     if (!check_uc(uc_mem_map(guard.uc, iv_lo, static_cast<size_t>(iv_hi - iv_lo), KARYO_UC_PROT_ALL), "uc_mem_map")) {
       return res;
@@ -1176,27 +1207,35 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
     }
   }
 
-  const uint32_t ptr_sz = arch_ptr_size(arch_);
-  // RSP % 16 == 8 at Win64 function entry (simulating pushed return address), with room above
-  // `sp_init` for Win64 shadow space (`+0x08..+0x20`) and arbitrary caller stack arguments!
-  uint64_t sp_init = stack_base + stack_size - 0x1000 - ptr_sz;
-  if (arch_ == Arch::X86_64) {
-    uint64_t ret64 = ret_sentinel;
-    if (!check_uc(uc_mem_write(guard.uc, sp_init, &ret64, 8), "uc_mem_write(ret_addr)")) return res;
-    for (size_t i = 0; i < opts.stack_args.size(); ++i) {
-      uint64_t sarg = opts.stack_args[i];
-      if (!check_uc(uc_mem_write(guard.uc, sp_init + 0x28 + i * 8, &sarg, 8), "uc_mem_write(stack_arg)")) return res;
+  const std::string sp_reg = to_lower_str(sp_reg_name(arch_));
+  const bool caller_supplied_sp = has_reg_case_insensitive(opts.initial_regs, sp_reg);
+  if (caller_supplied_sp && !opts.stack_args.empty()) {
+    res.error = "Cannot combine explicit stack pointer (" + sp_reg + ") in initial_regs with stack_args";
+    return res;
+  }
+  if (!caller_supplied_sp) {
+    const uint32_t ptr_sz = arch_ptr_size(arch_);
+    // RSP % 16 == 8 at Win64 function entry (simulating pushed return address), with room above
+    // `sp_init` for Win64 shadow space (`+0x08..+0x20`) and arbitrary caller stack arguments!
+    uint64_t sp_init = stack_base + stack_size - 0x1000 - ptr_sz;
+    if (arch_ == Arch::X86_64) {
+      uint64_t ret64 = ret_sentinel;
+      if (!check_uc(uc_mem_write(guard.uc, sp_init, &ret64, 8), "uc_mem_write(ret_addr)")) return res;
+      for (size_t i = 0; i < opts.stack_args.size(); ++i) {
+        uint64_t sarg = opts.stack_args[i];
+        if (!check_uc(uc_mem_write(guard.uc, sp_init + 0x28 + i * 8, &sarg, 8), "uc_mem_write(stack_arg)")) return res;
+      }
+      if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_RSP, &sp_init), "uc_reg_write(RSP)")) return res;
+    } else {
+      uint32_t ret32 = static_cast<uint32_t>(ret_sentinel);
+      uint32_t sp32 = static_cast<uint32_t>(sp_init);
+      if (!check_uc(uc_mem_write(guard.uc, sp_init, &ret32, 4), "uc_mem_write(ret_addr)")) return res;
+      for (size_t i = 0; i < opts.stack_args.size(); ++i) {
+        uint32_t sarg = static_cast<uint32_t>(opts.stack_args[i]);
+        if (!check_uc(uc_mem_write(guard.uc, sp_init + 4 + i * 4, &sarg, 4), "uc_mem_write(stack_arg)")) return res;
+      }
+      if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_ESP, &sp32), "uc_reg_write(ESP)")) return res;
     }
-    if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_RSP, &sp_init), "uc_reg_write(RSP)")) return res;
-  } else {
-    uint32_t ret32 = static_cast<uint32_t>(ret_sentinel);
-    uint32_t sp32 = static_cast<uint32_t>(sp_init);
-    if (!check_uc(uc_mem_write(guard.uc, sp_init, &ret32, 4), "uc_mem_write(ret_addr)")) return res;
-    for (size_t i = 0; i < opts.stack_args.size(); ++i) {
-      uint32_t sarg = static_cast<uint32_t>(opts.stack_args[i]);
-      if (!check_uc(uc_mem_write(guard.uc, sp_init + 4 + i * 4, &sarg, 4), "uc_mem_write(stack_arg)")) return res;
-    }
-    if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_ESP, &sp32), "uc_reg_write(ESP)")) return res;
   }
 
   // Apply W^X page permissions now that all initial memory contents have been populated.
@@ -1447,9 +1486,20 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
   for (const auto& [snap_va, snap_sz] : opts.snapshot_ranges) {
     if (snap_sz == 0) continue;
     std::vector<uint8_t> buf(snap_sz, 0);
-    if (uc_mem_read(guard.uc, snap_va, buf.data(), snap_sz) == KARYO_UC_ERR_OK) {
+    uc_err snap_err = uc_mem_read(guard.uc, snap_va, buf.data(), snap_sz);
+    if (snap_err == KARYO_UC_ERR_OK) {
       post_mem.add_region(snap_va, buf, MemoryMutability::Constant, "emu_snap");
       res.snapshots[snap_va] = std::move(buf);
+    } else {
+      res.halted_cleanly = false;
+      std::ostringstream oss;
+      oss << "snapshot_ranges read failed for [0x" << std::hex << snap_va << ", 0x" << (snap_va + snap_sz)
+          << "): " << uc_strerror(snap_err);
+      if (res.error.empty()) {
+        res.error = oss.str();
+      } else {
+        res.error += "; " + oss.str();
+      }
     }
   }
 
