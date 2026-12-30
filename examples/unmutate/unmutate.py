@@ -303,7 +303,21 @@ def _unmutate_concolic(
                     break
         return pops, first
 
-    def make_call_hook(discovered_caves: set[int], discovered_chkstk: set[int], used_fallback_ind: list[bool]):
+    def _chkstk_end_va(start_va: int) -> int:
+        end_va = start_va + 0x20
+        for ins in proj.disasm(start_va, max_insns=30):
+            if ins["mnemonic"] in ("int3", "ud2", "hlt"):
+                return ins["va"]
+            end_va = ins["va"] + 8
+        return min(end_va, start_va + 0x38)
+
+    def make_call_hook(
+        cur_iranges: list[tuple[int, int]],
+        discovered_caves: set[int],
+        discovered_chkstk: set[int],
+        used_fallback_ind: list[bool],
+        allow_ebp_fsp: bool,
+    ):
         frame_sp: list[int | None] = [None]
 
         def _fallback_ind_effect():
@@ -327,8 +341,15 @@ def _unmutate_concolic(
                 if esp is None or not (stack_base <= esp <= stack_top):
                     return _fallback_ind_effect()
                 ret_va = state.mem(esp, 4)
-                if ret_va is None or ret_va == sentinel_va:
-                    # Keep leaf switch tables / tail-jumps open rather than fabricating a call.
+                if ret_va is None:
+                    return None
+                if ret_va == sentinel_va:
+                    # Keep `jmp`-based leaf switch tables open; in analysis mode allow `ret`-based
+                    # tail virtual calls (`push [vtable+off]; ret [N]`) to lower as tail calls.
+                    if not only_sound:
+                        term_ins = proj.disasm(state.pc, max_insns=1)
+                        if term_ins and term_ins[0]["mnemonic"] == "ret":
+                            return _fallback_ind_effect()
                     return None
                 cdecl_k = _caller_cleanup_bytes(ret_va)
                 if cdecl_k is not None:
@@ -340,11 +361,17 @@ def _unmutate_concolic(
                         volatile_clobber_policy="zero",
                     )
                 fsp = frame_sp[0]
+                if fsp is None and allow_ebp_fsp and not only_sound:
+                    ebp = state.reg("ebp")
+                    if ebp is not None and stack_base <= ebp <= stack_top:
+                        fsp = ebp
                 if fsp is None:
                     return _fallback_ind_effect()
                 pop = fsp - (esp + 4)
                 if not (0 <= pop <= 0x20 and (pop % 4) == 0):
                     return _fallback_ind_effect()
+                if frame_sp[0] is None:
+                    used_fallback_ind[0] = True
                 return karyo.CallEffect(
                     symbol_name="",
                     arity=1 + (pop // 4),
@@ -353,8 +380,20 @@ def _unmutate_concolic(
                     volatile_clobber_policy="zero",
                 )
 
-            if in_prot(target_va):
+            # Never hijack internal code ranges (protected sections, discovered caves, inlined __chkstk).
+            if any(lo <= target_va < hi for lo, hi in cur_iranges):
                 return None
+            # Reuse cached ABI for already-unmutated target callees before checking cave patterns.
+            if target_va != va and target_va in pop_cache and pop_cache[target_va] is not None:
+                eff = pop_cache[target_va]
+                if eff.calling_conv in ("thiscall", "stdcall"):
+                    esp = state.reg("esp")
+                    if esp is not None:
+                        post_sp = esp + 4 + eff.stdcall_pop_bytes
+                        if stack_base <= post_sp <= stack_top:
+                            if frame_sp[0] is None or post_sp < frame_sp[0]:
+                                frame_sp[0] = post_sp
+                return eff
             if is_mutated_cave(target_va):
                 discovered_caves.add(target_va)
                 return None
@@ -422,7 +461,18 @@ def _unmutate_concolic(
         passes.SimplifyCFG,
     ] + pipeline + [passes.DeadAllocaStores, passes.CompactStackFrame, passes.DeadAlloca]
 
-    def _run_explore(max_nodes: int, max_revisits: int, max_splits: int):
+    def _live_intrinsic_count(ir_text: str, name: str) -> int:
+        needle = f"@{name}("
+        return sum(1 for line in ir_text.splitlines() if "call " in line and needle in line)
+
+    def _run_explore(
+        max_nodes: int,
+        max_revisits: int,
+        max_splits: int,
+        *,
+        use_smt: bool = False,
+        allow_ebp_fsp: bool = False,
+    ):
         nonlocal extra_caves, extra_chkstk
         dev_res = None
         fallback_ind = [False]
@@ -451,12 +501,14 @@ def _unmutate_concolic(
                     auto_noop_security_cookie=True,
                     speculative_indirect_tail_calls=True,
                     volatile_clobber_policy="zero",
-                    custom_call_fn=make_call_hook(discovered, disc_chkstk, fallback_ind),
+                    custom_call_fn=make_call_hook(iranges, discovered, disc_chkstk, fallback_ind, allow_ebp_fsp),
                 ),
                 budgets=karyo.ConcolicBudgetSpec(
                     max_nodes=max_nodes, max_node_revisits=max_revisits, max_node_splits=max_splits
                 ),
-                indirect=karyo.ConcolicIndirectSpec(finite_domain=True, max_rounds=8, use_smt=False),
+                indirect=karyo.ConcolicIndirectSpec(
+                    finite_domain=True, max_rounds=12 if use_smt else 8, use_smt=use_smt
+                ),
                 post_opt=karyo.ConcolicPostOptSpec(level="full"),
             )
             dev_res = proj.explore_concolic(cfg)
@@ -469,22 +521,67 @@ def _unmutate_concolic(
             for c in sorted(new_caves):
                 iranges.append((c, c + 0x80))
             for c in sorted(new_chkstk):
-                iranges.append((c, c + 0x30))
+                iranges.append((c, _chkstk_end_va(c)))
         assert dev_res is not None
         lifted = dev_res.ir
         lifted.run_passes(concolic_cleanup)
-        return lifted, fallback_ind[0]
+        return dev_res, lifted, fallback_ind[0]
 
-    ir, has_fallback_ind = _run_explore(4000, 8, 32)
-    if any("call " in line and "@karyo.intrinsic.unexplored(" in line for line in ir.text.splitlines()):
-        ir, has_fallback_ind = _run_explore(12000, 24, 64)
+    dev_res, ir, has_fallback_ind = _run_explore(4000, 8, 32)
+    ir_txt = ir.text
+    ji_cnt = _live_intrinsic_count(ir_txt, "karyo.jump_indirect")
+    if ji_cnt > 0 and has_fallback_ind and not only_sound:
+        dev2, ir2, fb2 = _run_explore(4000, 8, 32, allow_ebp_fsp=True)
+        ir2_txt = ir2.text
+        if _live_intrinsic_count(ir2_txt, "karyo.jump_indirect") < ji_cnt:
+            dev_res, ir, has_fallback_ind, ir_txt = dev2, ir2, fb2, ir2_txt
+            ji_cnt = _live_intrinsic_count(ir_txt, "karyo.jump_indirect")
+    has_open_jmp_switch = any(
+        getattr(s, "xfer_kind", "") == "jmp" for s in getattr(dev_res, "jump_indirect_sites", ())
+    )
+    if ji_cnt > 0 and has_open_jmp_switch:
+        dev3, ir3, fb3 = _run_explore(4000, 8, 32, use_smt=True, allow_ebp_fsp=(has_fallback_ind and not only_sound))
+        ir3_txt = ir3.text
+        if _live_intrinsic_count(ir3_txt, "karyo.jump_indirect") < ji_cnt:
+            dev_res, ir, has_fallback_ind, ir_txt = dev3, ir3, fb3, ir3_txt
+            ji_cnt = _live_intrinsic_count(ir_txt, "karyo.jump_indirect")
+    if _live_intrinsic_count(ir_txt, "karyo.intrinsic.unexplored") > 0:
+        dev4, ir4, fb4 = _run_explore(
+            12000, 24, 64, use_smt=(ji_cnt > 0 and has_open_jmp_switch), allow_ebp_fsp=(has_fallback_ind and not only_sound)
+        )
+        dev_res, ir, has_fallback_ind, ir_txt = dev4, ir4, fb4, ir4.text
+
+    # Cache recovered x86-32 return stack-pop (`stack_top_delta`) so callers in a batch run
+    # get exact ABI specs if they call this mutated function directly.
+    if proj.arch == "x86" and ji_cnt == 0 and dev_res.vm_exits > 0:
+        deltas = {
+            rs.stack_top_delta
+            for rs in getattr(dev_res, "ret_sites", ())
+            if getattr(rs, "stack_top_delta", None) is not None and rs.stack_top_delta >= 0 and (rs.stack_top_delta % 4) == 0
+        }
+        if len(deltas) == 1:
+            n = next(iter(deltas))
+            is_this = "%ecx" in ir_txt.splitlines()[0] if ir_txt else False
+            for line in ir_txt.splitlines():
+                if line.startswith("define "):
+                    is_this = "inreg %ecx" in line and "%ecx" in ir_txt.split("{", 1)[-1]
+                    break
+            cc = "thiscall" if is_this else ("stdcall" if n > 0 else "cdecl")
+            arity = -1 if cc == "cdecl" else ((n // 4) + (1 if is_this else 0))
+            pop_cache[va] = karyo.CallEffect(
+                symbol_name=f"__karyo_va_{va:x}",
+                arity=arity,
+                stdcall_pop_bytes=n,
+                calling_conv=cc,
+                volatile_clobber_policy="zero",
+            )
 
     ok, err = ir.verify()
     if not ok:
         raise RuntimeError(f"Concolic LLVM IR verification failed at {va:#x}: {err}")
     has_default_ind_call = proj.arch == "x86" and has_fallback_ind and any(
         "call " in line and " %" in line and "(" in line and "x86_thiscallcc" not in line and "x86_stdcallcc" not in line
-        for line in ir.text.splitlines()
+        for line in ir_txt.splitlines()
     )
     if only_sound and has_default_ind_call:
         raise RuntimeError(
