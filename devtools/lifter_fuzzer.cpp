@@ -1315,9 +1315,10 @@ std::optional<BodyUnit> generate_compound_unit(RegPool& rp, bool has_stack_frame
       req.operands[0].reg.value = rp.pick_reg(cw);
       req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
       req.operands[1].reg.value = rp.pick_reg(cw);
-    } else if (sub >= 2 && sub <= 4) {
-      static constexpr ZydisMnemonic kBmi1[] = {ZYDIS_MNEMONIC_BLSI, ZYDIS_MNEMONIC_BLSMSK, ZYDIS_MNEMONIC_BLSR};
-      req.mnemonic = kBmi1[sub - 2];
+    } else if (sub == 4) {
+      // Unicorn 2.1.4 computes BLSI/BLSMSK CF incorrectly (inverted for BLSI, always 1 for
+      // BLSMSK); BLSR agrees with hardware on CF/ZF/SF.
+      req.mnemonic = ZYDIS_MNEMONIC_BLSR;
       req.operand_count = 2;
       req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
       req.operands[0].reg.value = rp.pick_reg(w);
