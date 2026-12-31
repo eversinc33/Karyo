@@ -202,6 +202,12 @@ karyo::VA py_to_va(nb::handle obj, const char* what = "Expected integer VA") {
   return cast_or_type_error<karyo::VA>(obj, what);
 }
 
+std::optional<karyo::VA> py_to_optional_va(nb::handle obj, const char* what) {
+  if (!obj || obj.is_none()) return std::nullopt;
+  if (!PyLong_Check(obj.ptr())) throw nb::type_error(what);
+  return py_to_va(obj, what);
+}
+
 uint64_t py_to_const_u64_mask(nb::handle obj, const char* what) {
   if (!obj || obj.is_none() || PyBool_Check(obj.ptr()) || !PyLong_Check(obj.ptr())) {
     throw nb::type_error(what);
@@ -2318,7 +2324,12 @@ NB_MODULE(_karyo_native, m) {
       .def_rw("concrete_value", &karyo::InjectSpec::concrete_value)
       .def_rw("override_snapshot", &karyo::InjectSpec::override_snapshot)
       .def_rw("at_step", &karyo::InjectSpec::at_step)
-      .def_rw("at_pc", &karyo::InjectSpec::at_pc)
+      .def_prop_rw(
+          "at_pc", [](const karyo::InjectSpec& spec) -> const std::optional<karyo::VA>& { return spec.at_pc; },
+          [](karyo::InjectSpec& spec, nb::handle value) {
+            spec.at_pc = py_to_optional_va(value, "at_pc must be an integer VA or None");
+          },
+          nb::for_setter(nb::arg().none().noconvert()))
       .def_rw("at_pc_hit", &karyo::InjectSpec::at_pc_hit)
       .def_rw("xor_delta", &karyo::InjectSpec::xor_delta)
       .def_static(
@@ -2407,11 +2418,17 @@ NB_MODULE(_karyo_native, m) {
                                             stop_on_write_hit};
           },
           nb::arg("max_steps") = 5000000, nb::arg("stop_pcs") = std::vector<karyo::VA>{}, nb::arg("stop_pc_hit") = 1,
-          nb::arg("stop_on_write_addr") = std::nullopt, nb::arg("stop_on_write_hit") = 1)
+          nb::arg("stop_on_write_addr").none().noconvert() = nb::none(), nb::arg("stop_on_write_hit") = 1)
       .def_rw("max_steps", &karyo::TraceStopSpec::max_steps)
       .def_rw("stop_pcs", &karyo::TraceStopSpec::stop_pcs)
       .def_rw("stop_pc_hit", &karyo::TraceStopSpec::stop_pc_hit)
-      .def_rw("stop_on_write_addr", &karyo::TraceStopSpec::stop_on_write_addr)
+      .def_prop_rw(
+          "stop_on_write_addr",
+          [](const karyo::TraceStopSpec& spec) -> const std::optional<karyo::VA>& { return spec.stop_on_write_addr; },
+          [](karyo::TraceStopSpec& spec, nb::handle value) {
+            spec.stop_on_write_addr = py_to_optional_va(value, "stop_on_write_addr must be an integer VA or None");
+          },
+          nb::for_setter(nb::arg().none().noconvert()))
       .def_rw("stop_on_write_hit", &karyo::TraceStopSpec::stop_on_write_hit);
 
   nb::class_<karyo::TraceLiftOptions>(m, "TraceLiftOptions")
@@ -3205,8 +3222,13 @@ NB_MODULE(_karyo_native, m) {
         if (path.empty() || path.find('\0') != std::string::npos) {
           throw nb::value_error("Pass plugin path must be non-empty and contain no NUL bytes");
         }
-        nb::gil_scoped_release rel;
-        return karyo::load_pass_plugin(path);
+        try {
+          nb::gil_scoped_release rel;
+          return karyo::load_pass_plugin(path);
+        } catch (const std::runtime_error& error) {
+          PyErr_SetObject(PyExc_RuntimeError, py_str_lossy(error.what()).ptr());
+          throw nb::python_error();
+        }
       },
       nb::arg("path"));
   m.def("loaded_pass_plugins", []() { return karyo::loaded_pass_plugins(); });

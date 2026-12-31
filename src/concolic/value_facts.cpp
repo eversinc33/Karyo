@@ -123,10 +123,11 @@ ValueFacts::KnownBits ValueFacts::known_bits(ValueId root) const {
       continue;
     }
 
-    const auto opc = static_cast<ghidra::OpCode>(n.opcode);
+    const uint32_t raw_opcode = n.opcode;
+    const auto opc = (raw_opcode > ghidra::CPUI_MAX) ? ghidra::CPUI_MAX : static_cast<ghidra::OpCode>(raw_opcode);
     ValueId kids[2] = {0, 0};
     size_t n_kids = 0;
-    if (n.opcode == ValueGraph::kSelect) {
+    if (raw_opcode == ValueGraph::kSelect) {
       kids[0] = n.a;
       kids[1] = n.b;
       n_kids = 2;

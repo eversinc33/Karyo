@@ -22,8 +22,11 @@ function(karyo_windows_targets)
     list(TRANSFORM pdb_deps REPLACE "^.*/diaguids[.]lib$" "${host_dia}")
     set_property(TARGET LLVMDebugInfoPDB PROPERTY INTERFACE_LINK_LIBRARIES "${pdb_deps}")
   endif()
-  if(TARGET karyo_test_pass_plugin AND NOT TARGET LLVM)
-    target_link_libraries(karyo_test_pass_plugin PRIVATE LLVMCore LLVMPasses)
+  if(TARGET karyo_test_pass_plugin)
+    target_link_options(karyo_test_pass_plugin PRIVATE /EXPORT:llvmGetPassPluginInfo)
+    if(NOT TARGET LLVM)
+      target_link_libraries(karyo_test_pass_plugin PRIVATE LLVMCore LLVMPasses)
+    endif()
   endif()
 
   # lld-link interprets the ELF rpath argument as a filename.
@@ -49,6 +52,50 @@ function(karyo_windows_targets)
   list(TRANSFORM opts REPLACE "^-std=c[+][+]23$" "/std:c++latest")
   set_source_files_properties(src/cobra_mba.cpp PROPERTIES COMPILE_OPTIONS "${opts}")
 
+  if(KARYO_ENABLE_SANITIZERS)
+    execute_process(
+      COMMAND "${CMAKE_CXX_COMPILER}" /clang:-print-resource-dir
+      OUTPUT_VARIABLE sanitizer_resource_dir OUTPUT_STRIP_TRAILING_WHITESPACE
+      COMMAND_ERROR_IS_FATAL ANY)
+    set(sanitizer_search_dirs
+      "${sanitizer_resource_dir}/lib/windows"
+      "${sanitizer_resource_dir}/lib/x86_64-pc-windows-msvc")
+    find_file(asan_runtime NAMES clang_rt.asan-x86_64.lib
+      PATHS ${sanitizer_search_dirs} NO_DEFAULT_PATH NO_CACHE REQUIRED)
+    find_file(asan_cxx_runtime NAMES clang_rt.asan_cxx-x86_64.lib
+      PATHS ${sanitizer_search_dirs} NO_DEFAULT_PATH NO_CACHE REQUIRED)
+    get_property(karyo_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(tgt IN LISTS karyo_targets)
+      get_property(compile_opts TARGET ${tgt} PROPERTY COMPILE_OPTIONS)
+      if(NOT "-fsanitize=address,undefined" IN_LIST compile_opts)
+        continue()
+      endif()
+      list(TRANSFORM compile_opts REPLACE "^-fno-omit-frame-pointer$" "/clang:-fno-omit-frame-pointer")
+      # The prebuilt LIEF static library emits /FAILIFMISMATCH:annotate_string=0
+      # and annotate_vector=0; clang-cl's MSVC STL headers emit 1 when ASan is
+      # enabled. Align that ABI metadata without disabling ASan/UBSan instrumentation.
+      list(APPEND compile_opts "/D_DISABLE_STL_ANNOTATION")
+      set_property(TARGET ${tgt} PROPERTY COMPILE_OPTIONS "${compile_opts}")
+      foreach(prop LINK_OPTIONS INTERFACE_LINK_OPTIONS)
+        get_property(link_opts TARGET ${tgt} PROPERTY ${prop})
+        list(FILTER link_opts EXCLUDE REGEX "^-fsanitize=address,undefined$")
+        set_property(TARGET ${tgt} PROPERTY ${prop} "${link_opts}")
+      endforeach()
+      get_property(target_type TARGET ${tgt} PROPERTY TYPE)
+      if(target_type MATCHES "^(EXECUTABLE|MODULE_LIBRARY|SHARED_LIBRARY)$")
+        # The static ASan runtime already contains the UBSan handlers.
+        target_link_libraries(${tgt} PRIVATE "${asan_runtime}" "${asan_cxx_runtime}")
+        target_link_options(${tgt} PRIVATE /INFERASANLIBS:NO /INCREMENTAL:NO
+          "/wholearchive:${asan_runtime}" "/wholearchive:${asan_cxx_runtime}")
+      endif()
+    endforeach()
+    # ASan frame instrumentation exceeds the PE default 1 MB stack reserve in
+    # deep recursive analysis tests. Increase only the instrumented test binary.
+    if(TARGET karyo_tests)
+      target_link_options(karyo_tests PRIVATE /STACK:2097152)
+    endif()
+  endif()
+
   # CPython loads extension dependencies from the module directory, not PATH.
   set(runtime_files
     "${uc_libdir}/unicorn.dll"
@@ -56,7 +103,7 @@ function(karyo_windows_targets)
     "${_karyo_sdk}/bz-msvc/bin/libgcc_s_seh-1.dll"
     "${_karyo_sdk}/msvc-sdk/bin/zlib.dll" "${_karyo_sdk}/msvc-sdk/bin/zstd.dll"
     "${_karyo_sdk}/msvc-sdk/bin/sqlite3.dll")
-  foreach(tgt _karyo_native karyo_tests)
+  foreach(tgt _karyo_native karyo_tests karyo-fuzzer)
     if(TARGET ${tgt})
       set_property(TARGET ${tgt} APPEND PROPERTY LINK_DEPENDS ${runtime_files})
       add_custom_command(TARGET ${tgt} PRE_LINK

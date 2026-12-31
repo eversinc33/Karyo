@@ -173,7 +173,7 @@ std::optional<VA> try_extract_stack_base_va(const ValueGraph& g, ValueId id, Val
   if (stack_base_val == 0 || id == 0 || id >= g.size()) return std::nullopt;
   if (id == stack_base_val) return stack_base;
   const ValueGraph::Node& n = g.node(id);
-  if (n.kind != ValueGraph::Kind::Op || n.bits != ptr_bits) return std::nullopt;
+  if (n.kind != ValueGraph::Kind::Op || n.bits != ptr_bits || n.opcode > ghidra::CPUI_MAX) return std::nullopt;
   const auto opc = static_cast<ghidra::OpCode>(n.opcode);
   const uint64_t mask = (ptr_bits >= 64) ? ~uint64_t{0} : ((uint64_t{1} << ptr_bits) - 1u);
   if (opc == ghidra::CPUI_INT_ADD) {

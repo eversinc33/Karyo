@@ -84,3 +84,35 @@ Expect `1 passed`. Opening a missing workspace must leave its directory absent.
 The test then creates a Unicode workspace, checks `state.sqlite` and compressed
 objects, reopens it and reads back the original bytes without executing them.
 These checks do not run the full Python or C++ suites.
+
+## ASan + UBSan and differential fuzzing
+
+Use a separate build directory in the same prepared x64 developer shell.
+Do not reconfigure an existing non-sanitized build or reuse its object files.
+The Windows fragment resolves the compiler's matching static ASan and ASan C++
+runtimes and links them into instrumented executables and modules. These runtimes
+already provide the UBSan handlers. Adding `ubsan_standalone` as well introduces
+duplicate sanitizer definitions. The fragment also preserves frame pointers,
+exports the test plugin entry point and stages dependencies for `karyo-fuzzer`.
+The prebuilt SDK libraries are not rebuilt or instrumented by this recipe.
+
+```cmd
+cmake -S . -B .tmp\native-llvm19-asan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo ^
+  "-DUNICORN_LIBRARY=%ROOT%/.deps/unicorn-sdk/lib/unicorn.lib" ^
+  "-DCMAKE_PROJECT_karyo_INCLUDE=%ROOT%/cmake/windows-native.cmake" ^
+  "-DGTest_DIR=%ROOT%/.deps/gtest-mt/lib/cmake/GTest" ^
+  -DKARYO_ENABLE_SANITIZERS=ON -DKARYO_BUILD_PYTHON=OFF ^
+  -DKARYO_BUILD_DEVTOOLS=ON -DLIEF_SHARED_LIBS=OFF ^
+  -DCMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE=PRE_TEST
+cmake --build .tmp\native-llvm19-asan -j1
+set "ASAN_OPTIONS=halt_on_error=1:quarantine_size_mb=32:detect_leaks=0:abort_on_error=1:malloc_context_size=1"
+set "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1"
+ctest --test-dir .tmp\native-llvm19-asan --output-on-failure --no-tests=error -j1
+.tmp\native-llvm19-asan\karyo-fuzzer.exe --arch x86_64 --duration 60 --jobs 2
+.tmp\native-llvm19-asan\karyo-fuzzer.exe --arch x86 --duration 60 --jobs 2
+```
+
+The environment assignments affect only this shell. Start with one compilation
+job on memory-constrained hosts. A linked plugin, a compiler canary or a partial
+test selection is not evidence that the complete sanitizer and fuzzer gates pass.
+Keep the full logs and actual exit codes, including any sanitizer finding.

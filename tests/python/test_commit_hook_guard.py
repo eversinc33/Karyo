@@ -1,7 +1,11 @@
 """Tests for the architecture guard installed in .githooks/."""
 
+import shutil
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 GUARD = Path(__file__).resolve().parents[2] / ".githooks" / "karyo-guard"
 
@@ -20,7 +24,7 @@ def _stage(repo: Path, rel: str, body: str) -> None:
 
 
 def _check(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([str(GUARD), *args], cwd=repo, capture_output=True, text=True)
+    return subprocess.run([sys.executable, str(GUARD), *args], cwd=repo, capture_output=True, text=True)
 
 
 def test_text_find_workaround_is_rejected(tmp_path: Path) -> None:
@@ -488,6 +492,54 @@ def test_cmake_dag_genex_transitive_leaf_and_cycle_rejected(tmp_path: Path) -> N
         assert expected_msg in res.stderr
 
 
+def _find_archive(build_dir: Path, lib: str) -> Path:
+    candidates = [build_dir / f"lib{lib}.a", build_dir / f"{lib}.lib"]
+    archives = [path for path in candidates if path.is_file()]
+    assert archives, f"Missing archive for {lib}, expected one of: {candidates}"
+    assert len(archives) == 1, f"Ambiguous archives for {lib}: {archives}"
+    return archives[0]
+
+
+def _find_nm() -> str:
+    nm = shutil.which("llvm-nm") or shutil.which("nm")
+    assert nm is not None, "Missing symbol inspection tool: install llvm-nm or nm on PATH"
+    return nm
+
+
+@pytest.mark.parametrize("filename", ["libkaryo_base.a", "karyo_base.lib"])
+def test_archive_selection_accepts_platform_filename(tmp_path: Path, filename: str) -> None:
+    archive = tmp_path / filename
+    archive.write_bytes(b"!<arch>\n")
+    assert _find_archive(tmp_path, "karyo_base") == archive
+
+
+def test_archive_selection_rejects_missing_archive(tmp_path: Path) -> None:
+    with pytest.raises(AssertionError, match="Missing archive for karyo_base"):
+        _find_archive(tmp_path, "karyo_base")
+
+
+def test_archive_selection_rejects_ambiguous_archives(tmp_path: Path) -> None:
+    for filename in ["libkaryo_base.a", "karyo_base.lib"]:
+        (tmp_path / filename).write_bytes(b"!<arch>\n")
+    with pytest.raises(AssertionError, match="Ambiguous archives for karyo_base"):
+        _find_archive(tmp_path, "karyo_base")
+
+
+@pytest.mark.parametrize(
+    ("available", "expected"),
+    [({"llvm-nm", "nm"}, "llvm-nm"), ({"llvm-nm"}, "llvm-nm"), ({"nm"}, "nm")],
+)
+def test_nm_selection_prefers_llvm_nm(monkeypatch, available: set[str], expected: str) -> None:
+    monkeypatch.setattr(shutil, "which", lambda name: name if name in available else None)
+    assert _find_nm() == expected
+
+
+def test_nm_selection_rejects_missing_tools(monkeypatch) -> None:
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    with pytest.raises(AssertionError, match="Missing symbol inspection tool"):
+        _find_nm()
+
+
 def test_live_repo_archives_have_zero_upward_symbol_deps() -> None:
     repo_root = Path(__file__).resolve().parents[2]
     try:
@@ -518,14 +570,14 @@ def test_live_repo_archives_have_zero_upward_symbol_deps() -> None:
         },
     }
 
+    nm = _find_nm()
     defined: dict[str, set[str]] = {}
     undef: dict[str, set[str]] = {}
     for lib in allowed_deps:
-        archive = build_dir / f"lib{lib}.a"
-        assert archive.is_file(), f"Missing archive {archive}"
-        out_def = subprocess.check_output(["nm", "-g", "--defined-only", str(archive)], text=True)
+        archive = _find_archive(build_dir, lib)
+        out_def = subprocess.check_output([nm, "-g", "--defined-only", str(archive)], text=True)
         defined[lib] = {ln.split()[-1] for ln in out_def.splitlines() if " " in ln}
-        out_und = subprocess.check_output(["nm", "-u", str(archive)], text=True)
+        out_und = subprocess.check_output([nm, "-u", str(archive)], text=True)
         undef[lib] = {ln.split()[-1] for ln in out_und.splitlines() if "karyo" in ln}
 
     violations: list[str] = []
