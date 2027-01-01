@@ -13,12 +13,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgtest-dev \
     libmpfr-dev \
     libsqlite3-dev \
-    libunicorn-dev \
     libzstd-dev \
     libzydis-dev \
     llvm-19-dev \
     meson \
     ninja-build \
+    p7zip-full \
     pkg-config \
     python3 \
     python3-dev \
@@ -35,13 +35,10 @@ RUN mkdir -p /opt/lief \
 COPY devtools/install-bitwuzla.sh /tmp/install-bitwuzla.sh
 RUN bash /tmp/install-bitwuzla.sh /opt/bitwuzla && rm -f /tmp/install-bitwuzla.sh
 
-# Install Unicorn 2.1.4 (Ubuntu 24.04 ships 2.0.1 which lacks rdrand & PC-sync fixes required by Karyo v0.3.0)
-RUN apt-get update && apt-get install -y --no-install-recommends p7zip-full \
-    && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /opt/unicorn \
-    && curl -fsSL https://github.com/unicorn-engine/unicorn/releases/download/2.1.4/ubuntu-cmake-shared-x64.7z -o /tmp/unicorn.7z \
-    && 7z x /tmp/unicorn.7z -o/opt/unicorn 'include/*' 'lib/*' -y >/dev/null \
-    && rm -f /tmp/unicorn.7z \
+# Install Unicorn 2.1.4 (Ubuntu 24.04 ships 2.0.1 which lacks rdrand & PC-sync fixes)
+COPY devtools/install-unicorn.sh /tmp/install-unicorn.sh
+RUN bash /tmp/install-unicorn.sh /opt/unicorn && rm -f /tmp/install-unicorn.sh \
+    && cp -a /opt/unicorn/include/. /usr/local/include/ \
     && cp -a /opt/unicorn/lib/libunicorn.so* /usr/local/lib/ \
     && ldconfig
 
@@ -66,7 +63,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libllvm19 \
     libmpfr6 \
     libsqlite3-0 \
-    libunicorn2t64 \
     libzstd1 \
     libzydis4.0t64 \
     llvm-19-dev \
@@ -77,7 +73,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /opt/bitwuzla/lib /opt/bitwuzla/lib
-COPY --from=builder /opt/unicorn/lib/libunicorn.so* /usr/local/lib/
+COPY --from=builder /opt/unicorn/lib /usr/local/lib
 RUN ldconfig
 COPY --from=builder /opt/karyo/build/python /opt/karyo/build/python
 COPY --from=builder /opt/karyo/python /opt/karyo/python
