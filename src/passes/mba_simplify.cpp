@@ -1,5 +1,6 @@
 #include "mba_simplify_internal.hpp"
 
+#include <karyo/llvm_compat.hpp>
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/PostOrderIterator.h>
@@ -850,11 +851,7 @@ llvm::Value* try_simplify_select_linear_form(llvm::Instruction* I, LinearForm& l
     if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(c)) {
       llvm::Value* x = tr->getOperand(0);
       if (!x->getType()->isIntegerTy() || x->getType()->getIntegerBitWidth() <= 1) return false;
-#if LLVM_VERSION_MAJOR >= 22
-      if (llvm::computeKnownBits(x, dl, /*AC=*/nullptr, I, &DT).countMaxActiveBits() <= 1) {
-#else
-      if (llvm::computeKnownBits(x, dl, /*Depth=*/0, /*AC=*/nullptr, I, &DT).countMaxActiveBits() <= 1) {
-#endif
+      if (llvm_compat::compute_known_bits(x, dl, /*ac=*/nullptr, I, &DT).countMaxActiveBits() <= 1) {
         out_x = x;
         out_true_when_one = true;
         return true;
@@ -871,11 +868,7 @@ llvm::Value* try_simplify_select_linear_form(llvm::Instruction* I, LinearForm& l
         x = ic->getOperand(1);
       }
       if (!x || x->getType()->getIntegerBitWidth() <= 1 || !(k->isZero() || k->isOne())) return false;
-#if LLVM_VERSION_MAJOR >= 22
-      if (llvm::computeKnownBits(x, dl, /*AC=*/nullptr, I, &DT).countMaxActiveBits() <= 1) {
-#else
-      if (llvm::computeKnownBits(x, dl, /*Depth=*/0, /*AC=*/nullptr, I, &DT).countMaxActiveBits() <= 1) {
-#endif
+      if (llvm_compat::compute_known_bits(x, dl, /*ac=*/nullptr, I, &DT).countMaxActiveBits() <= 1) {
         out_x = x;
         out_true_when_one = (ic->getPredicate() == llvm::ICmpInst::ICMP_EQ) ? k->isOne() : k->isZero();
         return true;

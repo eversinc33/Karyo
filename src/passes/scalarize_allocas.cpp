@@ -1206,17 +1206,9 @@ uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_allo
       for (llvm::IntrinsicInst* lt : plan.whole_lifetimes) {
         llvm::IRBuilder<> B(lt);
         if (lt->getIntrinsicID() == llvm::Intrinsic::lifetime_start) {
-#if LLVM_VERSION_MAJOR >= 21
-          B.CreateLifetimeStart(slice_ai);
-#else
-          B.CreateLifetimeStart(slice_ai, B.getInt64(width));
-#endif
+          llvm_compat::create_lifetime_start(B, slice_ai, B.getInt64(width));
         } else {
-#if LLVM_VERSION_MAJOR >= 21
-          B.CreateLifetimeEnd(slice_ai);
-#else
-          B.CreateLifetimeEnd(slice_ai, B.getInt64(width));
-#endif
+          llvm_compat::create_lifetime_end(B, slice_ai, B.getInt64(width));
         }
       }
 

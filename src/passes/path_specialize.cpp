@@ -2,6 +2,7 @@
 #include <karyo/alloca_analysis.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/Analysis/AssumptionCache.h>
@@ -30,6 +31,7 @@
 #include <memory>
 #include <queue>
 #include <set>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -414,11 +416,8 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
           if (succ == disp_bb) return cur == disp_bb ? nullptr : cur;
           if (!succ->phis().empty()) return cur == disp_bb ? nullptr : cur;
           if (all_insts_evaluated &&
-#if LLVM_VERSION_MAJOR >= 20
-              cur->size() == 1 + static_cast<size_t>(std::distance(cur->phis().begin(), cur->phis().end()))) {
-#else
-              cur->sizeWithoutDebug() == 1 + std::distance(cur->phis().begin(), cur->phis().end())) {
-#endif
+              llvm_compat::bb_size_without_debug(cur) ==
+                  1 + static_cast<size_t>(std::distance(cur->phis().begin(), cur->phis().end()))) {
             cur = succ;
             continue;
           }
@@ -687,11 +686,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
             }
           }
           if (!safe_loop) break;
-#if LLVM_VERSION_MAJOR >= 20
-          inst_count += BB->size();
-#else
-          inst_count += BB->sizeWithoutDebug();
-#endif
+          inst_count += llvm_compat::bb_size_without_debug(BB);
           if (inst_count > kMaxLoopInsts) break;
           if (!has_ji && bb_calls_jump_indirect(BB)) has_ji = true;
         }
@@ -734,14 +729,25 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
 
       cap_local_names(F);
       llvm::ValueToValueMapTy vmap;
-#if LLVM_VERSION_MAJOR >= 22
-      llvm::peelLoop(target_loop, /*PeelCount=*/1, /*PeelLast=*/false, &LI, &SE, DT, &AC, /*PreserveLCSSA=*/true, vmap);
+      auto peel_one = [&](auto* lp) -> bool {
+#if LLVM_VERSION_MAJOR >= 21
+        using RetT = decltype(llvm::peelLoop(lp, /*PeelCount=*/1, /*PeelLast=*/false, &LI, &SE, DT, &AC,
+                                             /*PreserveLCSSA=*/true, vmap));
+        if constexpr (std::is_void_v<RetT>) {
+          llvm::peelLoop(lp, /*PeelCount=*/1, /*PeelLast=*/false, &LI, &SE, DT, &AC, /*PreserveLCSSA=*/true, vmap);
+          return true;
+        } else {
+          return llvm::peelLoop(lp, /*PeelCount=*/1, /*PeelLast=*/false, &LI, &SE, DT, &AC, /*PreserveLCSSA=*/true,
+                                vmap);
+        }
 #else
-      if (!llvm::peelLoop(target_loop, /*PeelCount=*/1, &LI, &SE, DT, &AC, /*PreserveLCSSA=*/true, vmap)) {
+        return llvm::peelLoop(lp, /*PeelCount=*/1, &LI, &SE, DT, &AC, /*PreserveLCSSA=*/true, vmap);
+#endif
+      };
+      if (!peel_one(target_loop)) {
         exhausted_headers.push_back(hdr_vh);
         continue;
       }
-#endif
 
       ++peeled_total;
       if (cfg_mutated) *cfg_mutated = true;
@@ -902,11 +908,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
 
               if (auto* sp = llvm::dyn_cast<llvm::PHINode>(inc)) {
                 if (sp->getParent() == pred && pred != &BB && sp->getNumIncomingValues() >= 2 &&
-#if LLVM_VERSION_MAJOR >= 20
-                    pred->size() <= 16) {
-#else
-                    pred->sizeWithoutDebug() <= 16) {
-#endif
+                    llvm_compat::bb_size_without_debug(pred) <= 16) {
                   bool has_call = false;
                   for (auto& I : *pred) {
                     if (llvm::isa<llvm::CallBase>(&I)) {

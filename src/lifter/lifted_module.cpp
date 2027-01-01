@@ -1,6 +1,7 @@
 #include "lifter_internal.hpp"
 
 #include <karyo/intrinsics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
 
@@ -74,11 +75,7 @@ void restore_image_bounds_from_metadata(const llvm::Module& mod, VA& image_base,
 
 void stamp_default_windows_target(llvm::Module& mod, Arch arch) {
   if (mod.getTargetTriple().empty()) {
-#if LLVM_VERSION_MAJOR >= 21
-    mod.setTargetTriple(llvm::Triple(lifter_detail::windows_triple(arch)));
-#else
-    mod.setTargetTriple(lifter_detail::windows_triple(arch));
-#endif
+    llvm_compat::set_target_triple(mod, lifter_detail::windows_triple(arch));
   }
   if (mod.getDataLayoutStr().empty()) {
     mod.setDataLayout(lifter_detail::windows_datalayout(arch));
@@ -212,11 +209,7 @@ LiftedModule::LiftedModule(Arch arch, std::string func_name, VA entry_va)
       entry_va_(entry_va),
       ctx_(std::make_unique<llvm::LLVMContext>()),
       mod_(std::make_unique<llvm::Module>("karyo_" + func_name_, *ctx_)) {
-#if LLVM_VERSION_MAJOR >= 21
-  mod_->setTargetTriple(llvm::Triple(lifter_detail::windows_triple(arch)));
-#else
-  mod_->setTargetTriple(lifter_detail::windows_triple(arch));
-#endif
+  llvm_compat::set_target_triple(*mod_, lifter_detail::windows_triple(arch));
   mod_->setDataLayout(lifter_detail::windows_datalayout(arch));
 }
 

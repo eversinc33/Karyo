@@ -2,6 +2,7 @@
 
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
 
@@ -152,11 +153,7 @@ std::vector<uint8_t> LiftedModule::emit_coff_object(bool allow_preview, const Ov
   // Clone module so codegen passes & addrspace legalization don't mutate the lifted IR
   auto cloned = llvm::CloneModule(*mod_);
   cloned->setDataLayout(tm->createDataLayout());
-#if LLVM_VERSION_MAJOR >= 21
-  cloned->setTargetTriple(triple);
-#else
-  cloned->setTargetTriple(triple_str);
-#endif
+  llvm_compat::set_target_triple(*cloned, triple_str);
 
   if (allow_preview) {
     passes::strip_site_bundles(*cloned);

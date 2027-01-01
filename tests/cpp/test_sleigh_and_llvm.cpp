@@ -5,6 +5,7 @@
 #include <karyo/func_summary.hpp>
 #include <karyo/iat_binding.hpp>
 #include <karyo/intrinsics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/overlay.hpp>
 #include <karyo/pcode_lowering.hpp>
@@ -3382,30 +3383,18 @@ TEST(SleighLLVMTest, FromIrAndFromBitcodeStampWindowsTripleAndDataLayout) {
     const std::string expected_triple =
         (arch == karyo::Arch::X86_64) ? "x86_64-pc-windows-msvc" : "i386-pc-windows-msvc";
     const unsigned expected_ptr_sz = karyo::arch_ptr_size(arch);
-#if LLVM_VERSION_MAJOR >= 21
-    EXPECT_EQ(from_ir_mod->module().getTargetTriple().str(), expected_triple);
-#else
-    EXPECT_EQ(from_ir_mod->module().getTargetTriple(), expected_triple);
-#endif
+    EXPECT_EQ(karyo::llvm_compat::get_target_triple_str(from_ir_mod->module()), expected_triple);
     EXPECT_FALSE(from_ir_mod->module().getDataLayoutStr().empty());
     EXPECT_TRUE(from_ir_mod->module().getDataLayout().isLittleEndian());
     EXPECT_EQ(from_ir_mod->module().getDataLayout().getPointerSize(0), expected_ptr_sz);
 
     // Clear Triple and DataLayout, serialize to bitcode, and verify from_bitcode restores them cleanly.
-#if LLVM_VERSION_MAJOR >= 21
-    from_ir_mod->module().setTargetTriple(llvm::Triple());
-#else
-    from_ir_mod->module().setTargetTriple("");
-#endif
+    karyo::llvm_compat::set_target_triple(from_ir_mod->module(), "");
     from_ir_mod->module().setDataLayout("");
     auto bc = from_ir_mod->to_bitcode();
     auto from_bc_mod = karyo::LiftedModule::from_bitcode(bc, arch);
     ASSERT_NE(from_bc_mod, nullptr);
-#if LLVM_VERSION_MAJOR >= 21
-    EXPECT_EQ(from_bc_mod->module().getTargetTriple().str(), expected_triple);
-#else
-    EXPECT_EQ(from_bc_mod->module().getTargetTriple(), expected_triple);
-#endif
+    EXPECT_EQ(karyo::llvm_compat::get_target_triple_str(from_bc_mod->module()), expected_triple);
     EXPECT_FALSE(from_bc_mod->module().getDataLayoutStr().empty());
     EXPECT_TRUE(from_bc_mod->module().getDataLayout().isLittleEndian());
     EXPECT_EQ(from_bc_mod->module().getDataLayout().getPointerSize(0), expected_ptr_sz);

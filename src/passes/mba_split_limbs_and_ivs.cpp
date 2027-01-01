@@ -1,5 +1,7 @@
 #include "mba_simplify_internal.hpp"
 
+#include <karyo/llvm_compat.hpp>
+
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Dominators.h>
@@ -563,11 +565,7 @@ llvm::Value* try_simplify_split_mul(llvm::Instruction* I, const llvm::DataLayout
           const llvm::APInt* mask_ap = nullptr;
           if (!match(lo_and, m_c_And(m_Specific(X), m_APInt(mask_ap)))) return nullptr;
           if (*mask_ap != shifted_lo_mask && *mask_ap != lo_mask) return nullptr;
-#if LLVM_VERSION_MAJOR >= 22
-          const llvm::KnownBits kb = llvm::computeKnownBits(low_part, dl, /*AC=*/nullptr, I, &DT);
-#else
-          const llvm::KnownBits kb = llvm::computeKnownBits(low_part, dl, /*Depth=*/0, /*AC=*/nullptr, I, &DT);
-#endif
+          const llvm::KnownBits kb = llvm_compat::compute_known_bits(low_part, dl, /*ac=*/nullptr, I, &DT);
           if (kb.hasConflict() || kb.countMinLeadingZeros() < bw - s) return nullptr;
           if (!x_not_undef && (!hi_mul->hasOneUse() || !lo_mul->hasOneUse() || !hi_lshr->hasOneUse() ||
                                !lo_or->hasOneUse() || !lo_and->hasOneUse())) {

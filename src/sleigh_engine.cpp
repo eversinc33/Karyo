@@ -7,6 +7,7 @@
 #include "sleigh.hh"
 #include "xml.hh"
 
+#include <algorithm>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
@@ -17,6 +18,9 @@
 #elif defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
 #endif
 #include <windows.h>
 #ifdef LoadImage
@@ -171,12 +175,13 @@ SleighEngine::SleighEngine(Arch arch, const std::string& spec_dir) : arch_(arch)
   if (sla_path.empty()) {
     static const int kModuleAnchor = 0;
     HMODULE mod = nullptr;
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCSTR>(&kModuleAnchor), &mod) &&
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&kModuleAnchor), &mod) &&
         mod) {
-      std::string buf(MAX_PATH, '\0');
+      std::wstring buf(MAX_PATH, L'\0');
+      constexpr size_t kMaxPathChars = 32768;
       for (;;) {
-        DWORD n = GetModuleFileNameA(mod, buf.data(), static_cast<DWORD>(buf.size()));
+        DWORD n = GetModuleFileNameW(mod, buf.data(), static_cast<DWORD>(buf.size()));
         if (n == 0) {
           buf.clear();
           break;
@@ -185,7 +190,11 @@ SleighEngine::SleighEngine(Arch arch, const std::string& spec_dir) : arch_(arch)
           buf.resize(n);
           break;
         }
-        buf.resize(buf.size() * 2);
+        if (buf.size() >= kMaxPathChars) {
+          buf.clear();
+          break;
+        }
+        buf.resize(std::min(buf.size() * 2, kMaxPathChars));
       }
       if (!buf.empty()) {
         std::filesystem::path lib_dir = std::filesystem::path(buf).parent_path();
