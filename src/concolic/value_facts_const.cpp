@@ -1,3 +1,4 @@
+#include <karyo/llvm_compat.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/pcode_lowering.hpp>
 #include <karyo/smt_engine.hpp>
@@ -515,7 +516,7 @@ std::optional<uint64_t> ValueFacts::try_prove_const_smt(ValueId root, bool* out_
     // (only reached after all concrete probes matched `candidate`).
     auto get_const_ret = [&]() -> std::optional<uint64_t> {
       if (fn->size() != 1) return std::nullopt;
-      auto* r = llvm::dyn_cast_or_null<llvm::ReturnInst>(fn->getEntryBlock().getTerminator());
+      auto* r = llvm::dyn_cast_or_null<llvm::ReturnInst>(llvm_compat::get_terminator_or_null(&fn->getEntryBlock()));
       if (!r || !r->getReturnValue()) return std::nullopt;
       if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(r->getReturnValue()); ci && ci->getBitWidth() <= 64) {
         return mask_bits(ci->getZExtValue(), rn.bits);

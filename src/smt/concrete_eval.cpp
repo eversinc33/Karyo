@@ -246,7 +246,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
       unsigned bw = arg->getType()->isIntegerTy() ? arg->getType()->getIntegerBitWidth() : ptr_bits;
       std::string key = resolve_unique_arg_key(arg, i, arg_keys, used_arg_keys);
       uint64_t v = inputs.contains(key) ? inputs.at(key) : 0;
-      env[arg] = llvm::APInt(bw, v);
+      env[arg] = llvm::APInt(bw, v, /*isSigned=*/false, /*implicitTrunc=*/true);
     }
   }
 
@@ -997,10 +997,10 @@ std::vector<ConcreteTermEnv> make_concrete_term_samples(const std::vector<bitwuz
 
   auto make_rand_apint = [&](unsigned bw) -> llvm::APInt {
     if (bw <= 64) {
-      return llvm::APInt(bw, next_u64());
+      return llvm::APInt(bw, next_u64(), /*isSigned=*/false, /*implicitTrunc=*/true);
     }
     llvm::APInt lo(64, next_u64());
-    llvm::APInt hi(bw - 64, next_u64());
+    llvm::APInt hi(bw - 64, next_u64(), /*isSigned=*/false, /*implicitTrunc=*/true);
     return hi.concat(lo);
   };
 
@@ -1017,7 +1017,7 @@ std::vector<ConcreteTermEnv> make_concrete_term_samples(const std::vector<bitwuz
       case 4:
         return llvm::APInt::getSignedMaxValue(bw);
       default:
-        return llvm::APInt(bw, 2);
+        return llvm::APInt(bw, 2, /*isSigned=*/false, /*implicitTrunc=*/true);
     }
   };
 
@@ -1055,14 +1055,14 @@ std::vector<ConcreteTermEnv> make_concrete_term_samples(const std::vector<bitwuz
       if (s <= 4) {
         val = make_boundary_apint(bw, s);
       } else if (s == 5) {
-        val = llvm::APInt(bw, static_cast<uint64_t>(j + 2));
+        val = llvm::APInt(bw, static_cast<uint64_t>(j + 2), /*isSigned=*/false, /*implicitTrunc=*/true);
       } else if (s == 6) {
-        val = llvm::APInt(bw, static_cast<uint64_t>(leaves.size() + 2 - j));
+        val = llvm::APInt(bw, static_cast<uint64_t>(leaves.size() + 2 - j), /*isSigned=*/false, /*implicitTrunc=*/true);
       } else if (s == 7) {
-        val = -llvm::APInt(bw, static_cast<uint64_t>(j + 2));
+        val = -llvm::APInt(bw, static_cast<uint64_t>(j + 2), /*isSigned=*/false, /*implicitTrunc=*/true);
       } else if (s < 12) {
         const uint64_t mask = (s < 10) ? 0xFu : 0xFFu;
-        val = llvm::APInt(bw, next_u64() & mask);
+        val = llvm::APInt(bw, next_u64() & mask, /*isSigned=*/false, /*implicitTrunc=*/true);
       } else if (s < 16) {
         const uint64_t r = next_u64();
         if ((r & 3u) == 0) {

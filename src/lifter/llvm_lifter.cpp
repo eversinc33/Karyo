@@ -4,6 +4,7 @@
 #include <karyo/iat_binding.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/pcode_lowering.hpp>
@@ -964,7 +965,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
     // Emit P-Code instructions for this basic block
     for (size_t i_idx = 0; i_idx < pblock.insns.size(); ++i_idx) {
       const auto& pinsn = pblock.insns[i_idx];
-      if (builder.GetInsertBlock()->getTerminator() != nullptr) break;
+      if (llvm_compat::get_terminator_or_null(builder.GetInsertBlock()) != nullptr) break;
 
       llvm::MDNode* insn_va_md = make_va_md(pinsn.va);
       llvm::BasicBlock* start_bb = builder.GetInsertBlock();
@@ -1150,7 +1151,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
       llvm::BasicBlock* insn_start_bb = nullptr;
       if (has_self_loop) {
         insn_start_bb = llvm::BasicBlock::Create(ctx, "insn_loop", fn);
-        if (builder.GetInsertBlock()->getTerminator() == nullptr) {
+        if (llvm_compat::get_terminator_or_null(builder.GetInsertBlock()) == nullptr) {
           builder.CreateBr(insn_start_bb);
         }
         unique_segs.clear();
@@ -1173,7 +1174,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
         cur_op_idx = op_i;
         if (auto it = intra_bbs.find(op_i); it != intra_bbs.end()) {
           cur_in_entry_dom = false;
-          if (builder.GetInsertBlock()->getTerminator() == nullptr) {
+          if (llvm_compat::get_terminator_or_null(builder.GetInsertBlock()) == nullptr) {
             record_edge_segs(it->second);
             builder.CreateBr(it->second);
           }
@@ -1181,7 +1182,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
           enter_intra_bb(it->second, in_back_loop);
         }
 
-        if (builder.GetInsertBlock()->getTerminator() != nullptr) continue;
+        if (llvm_compat::get_terminator_or_null(builder.GetInsertBlock()) != nullptr) continue;
 
         const auto& op = pinsn.ops[op_i];
         auto opc = static_cast<ghidra::OpCode>(op.opcode);
@@ -1596,7 +1597,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
 
       // If an intra-instruction jump targeted end-of-instruction (pinsn.ops.size())
       if (auto it = intra_bbs.find(pinsn.ops.size()); it != intra_bbs.end()) {
-        if (builder.GetInsertBlock()->getTerminator() == nullptr) {
+        if (llvm_compat::get_terminator_or_null(builder.GetInsertBlock()) == nullptr) {
           builder.CreateBr(it->second);
         }
         unique_segs.clear();
@@ -1605,17 +1606,17 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
 
       // Join any intra-block `inst_next` skip (e.g. CMOVcc) before continuing to instruction i_idx+1
       if (next_insn_bb != nullptr) {
-        if (builder.GetInsertBlock()->getTerminator() == nullptr) {
+        if (llvm_compat::get_terminator_or_null(builder.GetInsertBlock()) == nullptr) {
           builder.CreateBr(next_insn_bb);
         }
         unique_segs.clear();
         builder.SetInsertPoint(next_insn_bb);
       }
-      if (builder.GetInsertBlock()->getTerminator() != nullptr) break;
+      if (llvm_compat::get_terminator_or_null(builder.GetInsertBlock()) != nullptr) break;
     }
 
     // Ensure basic block has a valid LLVM terminator (failing closed on truncated/missing successors)
-    if (builder.GetInsertBlock()->getTerminator() == nullptr) {
+    if (llvm_compat::get_terminator_or_null(builder.GetInsertBlock()) == nullptr) {
       llvm::Instruction* term = nullptr;
       VA fall_va = pblock.insns.empty() ? bb_va : (pblock.insns.back().va + pblock.insns.back().length);
       VA term_va = pblock.insns.empty() ? bb_va : pblock.insns.back().va;

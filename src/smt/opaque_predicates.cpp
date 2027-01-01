@@ -1,3 +1,4 @@
+#include <karyo/llvm_compat.hpp>
 #include "smt_internal.hpp"
 
 #include <karyo/ir_semantics.hpp>
@@ -175,7 +176,7 @@ bool SmtEngine::prove_pure_return_constant(const llvm::Module& mod, const llvm::
                                            const std::vector<std::vector<uint64_t>>& arg_domains, uint32_t timeout_ms) {
   if (fn.isDeclaration() || fn.size() != 1) return false;
   const llvm::BasicBlock& bb = fn.getEntryBlock();
-  const auto* ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(bb.getTerminator());
+  const auto* ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(llvm_compat::get_terminator_or_null(&bb));
   if (!ret || !ret->getReturnValue()) return false;
   const auto* ret_ty = llvm::dyn_cast<llvm::IntegerType>(ret->getReturnValue()->getType());
   if (!ret_ty || ret_ty->getBitWidth() == 0 || ret_ty->getBitWidth() > 64) return false;

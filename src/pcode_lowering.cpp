@@ -1,4 +1,5 @@
 #include <karyo/intrinsics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/pcode_lowering.hpp>
 #include <karyo/x86_semantics.hpp>
 
@@ -330,7 +331,7 @@ void emit_fastfail_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, Arch
 }
 
 void emit_trap_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod) {
-  llvm::Function* trap_fn = llvm::Intrinsic::getDeclaration(&mod, llvm::Intrinsic::trap);
+  llvm::Function* trap_fn = llvm_compat::get_or_insert_intrinsic(&mod, llvm::Intrinsic::trap);
   builder.CreateCall(trap_fn);
   builder.CreateUnreachable();
 }
@@ -342,7 +343,8 @@ llvm::Value* emit_caller_stack_slot_ptr(llvm::IRBuilder<>& builder, llvm::Module
   llvm::Type* iptr_ty = llvm::Type::getIntNTy(ctx, arch_ptr_size(arch) * 8);
   llvm::Value* base_p = cached_aora_base;
   if (!base_p) {
-    llvm::Function* fn_aora = llvm::Intrinsic::getDeclaration(&mod, llvm::Intrinsic::addressofreturnaddress, {ptr0_ty});
+    llvm::Function* fn_aora =
+        llvm_compat::get_or_insert_intrinsic(&mod, llvm::Intrinsic::addressofreturnaddress, {ptr0_ty});
     base_p = builder.CreateCall(fn_aora, {});
   }
   llvm::Value* base_i = builder.CreatePtrToInt(base_p, iptr_ty);
@@ -399,7 +401,7 @@ llvm::BasicBlock* create_div_trap_block(llvm::Module& mod, llvm::Function* fn, l
                                         llvm::SmallVectorImpl<llvm::BasicBlock*>* created_bbs) {
   auto* trap_bb = llvm::BasicBlock::Create(mod.getContext(), "div_trap", fn, insert_before);
   llvm::IRBuilder<> tb(trap_bb);
-  llvm::Function* trap_fn = llvm::Intrinsic::getDeclaration(&mod, llvm::Intrinsic::trap);
+  llvm::Function* trap_fn = llvm_compat::get_or_insert_intrinsic(&mod, llvm::Intrinsic::trap);
   tb.CreateCall(trap_fn);
   tb.CreateUnreachable();
   if (created_bbs) created_bbs->push_back(trap_bb);
@@ -413,7 +415,7 @@ llvm::Value* emit_guarded_div_rem(llvm::IRBuilder<>& builder, llvm::Module& mod,
   llvm::Function* fn = cur_bb->getParent();
   auto* cdef = llvm::dyn_cast<llvm::ConstantInt>(defined);
   if (cdef && cdef->isZero()) {
-    llvm::Function* trap_fn = llvm::Intrinsic::getDeclaration(&mod, llvm::Intrinsic::trap);
+    llvm::Function* trap_fn = llvm_compat::get_or_insert_intrinsic(&mod, llvm::Intrinsic::trap);
     builder.CreateCall(trap_fn);
     builder.CreateUnreachable();
     auto* dead_cont = llvm::BasicBlock::Create(mod.getContext(), "div_dead_cont", fn, cur_bb->getNextNode());
@@ -701,7 +703,8 @@ llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, 
     }
 
     case ghidra::CPUI_LZCOUNT: {
-      llvm::Function* ctlz = llvm::Intrinsic::getDeclaration(&mod, llvm::Intrinsic::ctlz, {inputs[0]->getType()});
+      llvm::Function* ctlz =
+          llvm_compat::get_or_insert_intrinsic(&mod, llvm::Intrinsic::ctlz, {inputs[0]->getType()});
       llvm::Value* lz = builder.CreateCall(ctlz, {inputs[0], llvm::ConstantInt::getFalse(ctx)});
       return coerce_pcode_int(builder, lz, out_bits);
     }
@@ -806,7 +809,7 @@ llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, 
         r = builder.CreateFNeg(fv);
       } else {
         llvm::Intrinsic::ID iid = (opc == ghidra::CPUI_FLOAT_ABS) ? llvm::Intrinsic::fabs : llvm::Intrinsic::sqrt;
-        llvm::Function* fn = llvm::Intrinsic::getDeclaration(&mod, iid, {fty});
+        llvm::Function* fn = llvm_compat::get_or_insert_intrinsic(&mod, iid, {fty});
         r = builder.CreateCall(fn, {fv});
       }
       return builder.CreateBitCast(r, out_ty);

@@ -1,6 +1,7 @@
 #include <karyo/alloca_analysis.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/DenseMap.h>
@@ -930,21 +931,30 @@ uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_allo
               aborted = true;
               break;
             }
-            if (ii->arg_size() < 2 || ii->getArgOperand(1) != cur) {
+            if (llvm_compat::lifetime_ptr_arg(ii) != cur) {
               aborted = true;
               break;
             }
             if (!seen_mem_users.insert(ii).second) continue;
-            auto* sz_ci = llvm::dyn_cast<llvm::ConstantInt>(ii->getArgOperand(0));
             uint64_t off = 0;
-            if (!sz_ci || !resolve_const_off(cur, off)) {
+            if (!resolve_const_off(cur, off)) {
               aborted = true;
               break;
             }
-            if (off == 0 && (sz_ci->isMinusOne() ||
-                             (sz_ci->getValue().getActiveBits() <= 64 && sz_ci->getZExtValue() == alloc_bytes))) {
+            llvm::ConstantInt* sz_ci = nullptr;
+            bool full_size_ok = true;
+            if (llvm::Value* sz_v = llvm_compat::lifetime_size_arg(ii)) {
+              sz_ci = llvm::dyn_cast<llvm::ConstantInt>(sz_v);
+              if (!sz_ci) {
+                aborted = true;
+                break;
+              }
+              full_size_ok = sz_ci->isMinusOne() ||
+                             (sz_ci->getValue().getActiveBits() <= 64 && sz_ci->getZExtValue() == alloc_bytes);
+            }
+            if (off == 0 && full_size_ok) {
               whole_lifetimes.push_back(ii);
-            } else if (sz_ci->getValue().getActiveBits() <= 64 && in_bounds(off, sz_ci->getZExtValue())) {
+            } else if (sz_ci && sz_ci->getValue().getActiveBits() <= 64 && in_bounds(off, sz_ci->getZExtValue())) {
               const uint64_t len = sz_ci->getZExtValue();
               if (len > 0) blocked.push_back(ByteInterval{off, off + len});
             } else {
@@ -1196,9 +1206,17 @@ uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_allo
       for (llvm::IntrinsicInst* lt : plan.whole_lifetimes) {
         llvm::IRBuilder<> B(lt);
         if (lt->getIntrinsicID() == llvm::Intrinsic::lifetime_start) {
+#if LLVM_VERSION_MAJOR >= 21
+          B.CreateLifetimeStart(slice_ai);
+#else
           B.CreateLifetimeStart(slice_ai, B.getInt64(width));
+#endif
         } else {
+#if LLVM_VERSION_MAJOR >= 21
+          B.CreateLifetimeEnd(slice_ai);
+#else
           B.CreateLifetimeEnd(slice_ai, B.getInt64(width));
+#endif
         }
       }
 

@@ -338,6 +338,7 @@ TEST(TraceLifter, ProjectEndToEndCaptureAndLift) {
   EXPECT_EQ(res.concrete_outputs.at("ret"), (0x1000ULL ^ 0x55AA55AAULL) + 0x42ULL);
   EXPECT_TRUE(res.module->is_trace_slice());
 
+  proj.reset();
   std::filesystem::remove_all(ws_dir);
 }
 

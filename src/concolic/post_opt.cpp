@@ -6,6 +6,7 @@
 #include <karyo/alloca_analysis.hpp>
 #include <karyo/iat_binding.hpp>
 #include <karyo/intrinsics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
 
@@ -895,7 +896,7 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
   }
   for (const FoldedSentinelSite& fs : folded_sentinels) {
     if (!fs.bb || !fs.ji_call || fs.ji_call->getParent() != fs.bb) continue;
-    if (fs.bb->getTerminator()) {
+    if (llvm_compat::get_terminator_or_null(fs.bb)) {
       llvm::SmallVector<llvm::BasicBlock*, 4> succs(llvm::successors(fs.bb));
       for (llvm::BasicBlock* s : succs) {
         s->removePredecessor(fs.bb);

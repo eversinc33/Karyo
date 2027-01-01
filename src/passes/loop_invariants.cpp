@@ -265,7 +265,7 @@ uint32_t prove_loop_invariants(llvm::Module& mod, Arch arch, const OverlayMap* o
             cand.const_int = ci->getValue();
           } else if (auto* cn = llvm::dyn_cast<llvm::ConstantPointerNull>(init_v)) {
             cand.kind = CandidateKind::ConstNull;
-            cand.ptr_addrspace = cn->getType()->getAddressSpace();
+            cand.ptr_addrspace = cn->getType()->getPointerAddressSpace();
           } else if (auto* gv = llvm::dyn_cast<llvm::GlobalValue>(init_v)) {
             if (!gv->hasName()) continue;
             cand.kind = CandidateKind::Global;
@@ -783,7 +783,7 @@ uint32_t prove_loop_invariants(llvm::Module& mod, Arch arch, const OverlayMap* o
                     break;
                   case CandidateKind::ConstNull:
                     if (const auto* cn = llvm::dyn_cast<llvm::ConstantPointerNull>(actual)) {
-                      matches = (cn->getType()->getAddressSpace() == c.ptr_addrspace);
+                      matches = (cn->getType()->getPointerAddressSpace() == c.ptr_addrspace);
                     }
                     break;
                   case CandidateKind::Global:

@@ -40,8 +40,13 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
 foreach(_bz_pc_dir "${CMAKE_SOURCE_DIR}/.deps/bitwuzla/lib/pkgconfig" "/opt/bitwuzla/lib/pkgconfig")
   if(EXISTS "${_bz_pc_dir}")
+    if(WIN32)
+      set(_karyo_pc_sep ";")
+    else()
+      set(_karyo_pc_sep ":")
+    endif()
     if(DEFINED ENV{PKG_CONFIG_PATH} AND NOT "$ENV{PKG_CONFIG_PATH}" STREQUAL "")
-      set(ENV{PKG_CONFIG_PATH} "$ENV{PKG_CONFIG_PATH}:${_bz_pc_dir}")
+      set(ENV{PKG_CONFIG_PATH} "$ENV{PKG_CONFIG_PATH}${_karyo_pc_sep}${_bz_pc_dir}")
     else()
       set(ENV{PKG_CONFIG_PATH} "${_bz_pc_dir}")
     endif()
@@ -110,6 +115,9 @@ target_link_libraries(karyo_base
     Zydis::Zydis
     ${KARYO_LLVM_LIBS}
 )
+if(WIN32)
+  target_link_libraries(karyo_base PUBLIC ws2_32)
+endif()
 karyo_configure_lib(karyo_base)
 
 add_library(karyo_ir_analysis STATIC
@@ -144,9 +152,24 @@ target_link_libraries(karyo_smt
     karyo_ir_analysis
     PkgConfig::BITWUZLA
 )
-foreach(_bz_libdir IN LISTS BITWUZLA_LIBRARY_DIRS)
-  target_link_options(karyo_smt PUBLIC "LINKER:-rpath,${_bz_libdir}")
-endforeach()
+if(NOT WIN32)
+  foreach(_bz_libdir IN LISTS BITWUZLA_LIBRARY_DIRS)
+    target_link_options(karyo_smt PUBLIC "LINKER:-rpath,${_bz_libdir}")
+  endforeach()
+else()
+  foreach(_bz_libdir IN LISTS BITWUZLA_LIBRARY_DIRS)
+    get_filename_component(_bz_bindir "${_bz_libdir}/../bin" ABSOLUTE)
+    if(IS_DIRECTORY "${_bz_bindir}")
+      file(GLOB _bz_dlls "${_bz_bindir}/*.dll")
+      if(_bz_dlls)
+        file(COPY ${_bz_dlls} DESTINATION "${CMAKE_BINARY_DIR}")
+        if(KARYO_BUILD_PYTHON)
+          file(COPY ${_bz_dlls} DESTINATION "${CMAKE_BINARY_DIR}/python")
+        endif()
+      endif()
+    endif()
+  endforeach()
+endif()
 karyo_configure_lib(karyo_smt)
 
 add_library(karyo_passes STATIC
@@ -329,14 +352,23 @@ if(KARYO_BUILD_PYTHON)
       RESULT_VARIABLE _nb_res
       ERROR_QUIET
     )
-    if(NOT _nb_res EQUAL 0 AND EXISTS "${CMAKE_SOURCE_DIR}/.venv/bin/python3")
-      execute_process(
-        COMMAND "${CMAKE_SOURCE_DIR}/.venv/bin/python3" -m nanobind --cmake_dir
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        OUTPUT_VARIABLE _nb_cmake_dir
-        RESULT_VARIABLE _nb_res
-        ERROR_QUIET
-      )
+    if(NOT _nb_res EQUAL 0)
+      if(WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/.venv/Scripts/python.exe")
+        set(_karyo_venv_py "${CMAKE_SOURCE_DIR}/.venv/Scripts/python.exe")
+      elseif(EXISTS "${CMAKE_SOURCE_DIR}/.venv/bin/python3")
+        set(_karyo_venv_py "${CMAKE_SOURCE_DIR}/.venv/bin/python3")
+      else()
+        set(_karyo_venv_py "")
+      endif()
+      if(_karyo_venv_py)
+        execute_process(
+          COMMAND "${_karyo_venv_py}" -m nanobind --cmake_dir
+          OUTPUT_STRIP_TRAILING_WHITESPACE
+          OUTPUT_VARIABLE _nb_cmake_dir
+          RESULT_VARIABLE _nb_res
+          ERROR_QUIET
+        )
+      endif()
     endif()
     if(_nb_res EQUAL 0 AND EXISTS "${_nb_cmake_dir}")
       set(nanobind_DIR "${_nb_cmake_dir}")
@@ -349,6 +381,11 @@ if(KARYO_BUILD_PYTHON)
   set_target_properties(_karyo_native PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python"
   )
+  if(WIN32)
+    set_target_properties(_karyo_native PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python"
+    )
+  endif()
 endif()
 
 # ---------------------------------------------------------------------------

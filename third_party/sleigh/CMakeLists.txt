@@ -31,6 +31,9 @@ set(SLEIGH_SOURCES
 add_library(karyo_sleigh STATIC ${SLEIGH_SOURCES})
 target_include_directories(karyo_sleigh SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(karyo_sleigh PUBLIC ZLIB::ZLIB)
+if(WIN32)
+  target_compile_definitions(karyo_sleigh PRIVATE _WINDOWS)
+endif()
 set_target_properties(karyo_sleigh PROPERTIES
   CXX_STANDARD 17
   POSITION_INDEPENDENT_CODE ON

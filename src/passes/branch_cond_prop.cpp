@@ -455,11 +455,19 @@ using bcp_detail::is_undef_sound_for_cone;
 using bcp_detail::try_simplify_under_env;
 using bcp_detail::unwind_non_int_select_under_env;
 
+static bool bcp_is_single_edge(const llvm::BasicBlockEdge& edge) {
+  unsigned count = 0;
+  for (const llvm::BasicBlock* s : llvm::successors(edge.getStart())) {
+    if (s == edge.getEnd()) ++count;
+  }
+  return count == 1;
+}
+
 uint32_t propagate_dominating_bools(llvm::Function& F, llvm::DominatorTree& DT, const llvm::DataLayout& dl) {
   uint32_t changes = 0;
 
   auto propagate_bit0_on_edge = [&](llvm::Value* x, bool val, const llvm::BasicBlockEdge& edge) {
-    if (!edge.isSingleEdge() || !x || llvm::isa<llvm::Constant>(x) || !x->getType()->isIntegerTy()) return;
+    if (!bcp_is_single_edge(edge) || !x || llvm::isa<llvm::Constant>(x) || !x->getType()->isIntegerTy()) return;
     auto replace_01 = [&](llvm::Value* v01, bool v) {
       if (!v01 || llvm::isa<llvm::Constant>(v01) || !v01->getType()->isIntegerTy()) return;
       llvm::Constant* c = llvm::ConstantInt::get(v01->getType(), v ? 1 : 0);
@@ -481,7 +489,7 @@ uint32_t propagate_dominating_bools(llvm::Function& F, llvm::DominatorTree& DT, 
   };
 
   auto propagate_selects_on_edge = [&](llvm::Value* bcond, bool bval, const llvm::BasicBlockEdge& edge) {
-    if (!edge.isSingleEdge() || !bcond || llvm::isa<llvm::Constant>(bcond) || !bcond->getType()->isIntegerTy(1)) {
+    if (!bcp_is_single_edge(edge) || !bcond || llvm::isa<llvm::Constant>(bcond) || !bcond->getType()->isIntegerTy(1)) {
       return;
     }
     llvm::SmallVector<llvm::User*, 8> b_users(bcond->users().begin(), bcond->users().end());
@@ -502,7 +510,7 @@ uint32_t propagate_dominating_bools(llvm::Function& F, llvm::DominatorTree& DT, 
   };
 
   auto propagate_bool_on_edge = [&](llvm::Value* cond, bool is_true, const llvm::BasicBlockEdge& edge) {
-    if (!edge.isSingleEdge() || !cond || llvm::isa<llvm::Constant>(cond)) return;
+    if (!bcp_is_single_edge(edge) || !cond || llvm::isa<llvm::Constant>(cond)) return;
     propagate_bit0_on_edge(cond, is_true, edge);
     propagate_selects_on_edge(cond, is_true, edge);
     if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(cond)) {
@@ -786,7 +794,7 @@ uint32_t specialize_under_dominating_conditions(llvm::Function& F, const llvm::D
 
         // 2. Direct single-edge equality bindings for non-boolean-cone branches/switches.
         llvm::BasicBlockEdge edge(pred, BB);
-        if (edge.isSingleEdge()) {
+        if (bcp_is_single_edge(edge)) {
           if (auto* br = llvm::dyn_cast<llvm::BranchInst>(pred_term);
               br && br->isConditional() && !llvm::isa<llvm::Constant>(br->getCondition())) {
             record_bool(env, br->getCondition(), BB == br->getSuccessor(0), undo);
@@ -961,7 +969,7 @@ uint32_t specialize_cond_branch_phi_edges(llvm::Function& F, const llvm::Dominat
     const std::pair<llvm::BasicBlock*, bool> arms[2] = {{t_succ, true}, {f_succ, false}};
     for (const auto& [succ, branch_val] : arms) {
       if (succ->phis().empty()) continue;
-      if (!llvm::BasicBlockEdge(&Pred, succ).isSingleEdge()) continue;
+      if (!bcp_is_single_edge(llvm::BasicBlockEdge(&Pred, succ))) continue;
 
       llvm::DenseMap<llvm::Value*, llvm::APInt> edge_env;
       llvm::DenseMap<llvm::Value*, llvm::APInt> strict_edge_env;

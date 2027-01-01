@@ -111,7 +111,11 @@ llvm::FunctionCallee get_or_insert_clobber_range(llvm::Module& mod) {
   if (auto* fdecl = llvm::dyn_cast<llvm::Function>(fn_cal.getCallee())) {
     fdecl->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Mod));
     fdecl->addParamAttr(0, llvm::Attribute::WriteOnly);
+#if LLVM_VERSION_MAJOR >= 21
+    fdecl->addParamAttr(0, llvm::Attribute::getWithCaptureInfo(ctx, llvm::CaptureInfo::none()));
+#else
     fdecl->addParamAttr(0, llvm::Attribute::NoCapture);
+#endif
     fdecl->setDoesNotThrow();
     fdecl->setWillReturn();
   }

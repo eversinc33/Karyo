@@ -125,7 +125,12 @@ std::vector<uint8_t> LiftedModule::emit_coff_object(bool allow_preview, const Ov
 
   std::string triple_str = lifter_detail::windows_triple(arch_);
   std::string err;
+#if LLVM_VERSION_MAJOR >= 21
+  llvm::Triple triple(triple_str);
+  const llvm::Target* target = llvm::TargetRegistry::lookupTarget(triple, err);
+#else
   const llvm::Target* target = llvm::TargetRegistry::lookupTarget(triple_str, err);
+#endif
   if (!target) {
     throw std::runtime_error("LLVM TargetRegistry lookup failed for " + triple_str + ": " + err);
   }
@@ -135,7 +140,11 @@ std::vector<uint8_t> LiftedModule::emit_coff_object(bool allow_preview, const Ov
   // Enable SSE2 on 32-bit x86 so IEEE-754 float/double IR lowers to SSE/SSE2 instructions
   // (`cvtsi2ss`, `ucomiss`, etc.) rather than 80-bit x87 extended precision (`fild`/`fucompp`).
   const std::string features = (arch_ == Arch::X86) ? "+sse2" : "";
+#if LLVM_VERSION_MAJOR >= 21
+  std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(triple, "generic", features, opt, rm));
+#else
   std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(triple_str, "generic", features, opt, rm));
+#endif
   if (!tm) {
     throw std::runtime_error("Failed to create LLVM TargetMachine for " + triple_str);
   }
@@ -143,7 +152,11 @@ std::vector<uint8_t> LiftedModule::emit_coff_object(bool allow_preview, const Ov
   // Clone module so codegen passes & addrspace legalization don't mutate the lifted IR
   auto cloned = llvm::CloneModule(*mod_);
   cloned->setDataLayout(tm->createDataLayout());
+#if LLVM_VERSION_MAJOR >= 21
+  cloned->setTargetTriple(triple);
+#else
   cloned->setTargetTriple(triple_str);
+#endif
 
   if (allow_preview) {
     passes::strip_site_bundles(*cloned);

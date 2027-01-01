@@ -55,6 +55,7 @@ TEST(WorkspaceTest, ExperimentCommitRollbackAndDiff) {
   ws2->checkout(c1);
   EXPECT_EQ(ws2->load_function_metrics(0x140001000ULL)->insn_count, 100u);
 
+  ws2.reset();
   std::filesystem::remove_all(tmp);
 }
 
@@ -71,6 +72,7 @@ TEST(WorkspaceTest, GetBlobRejectsPathTraversalAndMalformedHashes) {
   // Valid 64-hex hash that does not exist returns nullopt cleanly
   EXPECT_FALSE(ws->get_blob(std::string(64, 'a')).has_value());
 
+  ws.reset();
   std::filesystem::remove_all(tmp);
 }
 
@@ -106,6 +108,7 @@ TEST(WorkspaceTest, FromRawCodeProjectCanBeReopenedForX64AndX86) {
     EXPECT_TRUE(emu.halted_cleanly) << emu.error;
     EXPECT_EQ(emu.final_regs.at("rax"), 42ULL);
 
+    reopened.reset();
     std::filesystem::remove_all(tmp);
   }
 
@@ -132,6 +135,7 @@ TEST(WorkspaceTest, FromRawCodeProjectCanBeReopenedForX64AndX86) {
     EXPECT_TRUE(emu.halted_cleanly) << emu.error;
     EXPECT_EQ(emu.final_regs.at("eax"), 15ULL);
 
+    reopened.reset();
     std::filesystem::remove_all(tmp);
   }
 
@@ -166,6 +170,7 @@ TEST(WorkspaceTest, FromRawCodeProjectCanBeReopenedForX64AndX86) {
     EXPECT_EQ(reopened->image().path(), "<raw>");
     EXPECT_TRUE(reopened->workspace().raw_code().has_value());
     EXPECT_TRUE(reopened->workspace().raw_code()->empty());
+    reopened.reset();
     std::filesystem::remove_all(tmp);
   }
 

@@ -1,6 +1,7 @@
 #include "cone_eval.hpp"
 
 #include <karyo/ir_semantics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/x86_semantics.hpp>
 
@@ -60,7 +61,7 @@ uint32_t canonicalize_correlated_select_phis(llvm::Function& F, const llvm::Domi
     } else {
       continue;
     }
-    if (!DT.isReachableFromEntry(Pre) || !DT.isReachableFromEntry(Back) || !Back->getTerminator()) continue;
+    if (!DT.isReachableFromEntry(Pre) || !DT.isReachableFromEntry(Back) || !llvm_compat::get_terminator_or_null(Back)) continue;
 
     llvm::Instruction* hdr_insert = &*H.getFirstInsertionPt();
     auto dominates_header_noundef = [&](llvm::Value* v) -> bool {

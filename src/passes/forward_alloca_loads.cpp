@@ -1,6 +1,7 @@
 #include <karyo/alloca_analysis.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/DenseMap.h>
@@ -491,8 +492,8 @@ uint32_t forward_same_base_as1_loads(llvm::Module& mod) {
 
         if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
           if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb); ii && ii->isLifetimeStartOrEnd()) {
-            if (ii->arg_size() >= 2) {
-              if (auto* uai = tctx.find_underlying(ii->getArgOperand(1)); uai && !currently_escaped.contains(uai)) {
+            if (llvm::Value* lptr = llvm_compat::lifetime_ptr_arg(ii)) {
+              if (auto* uai = tctx.find_underlying(lptr); uai && !currently_escaped.contains(uai)) {
                 continue;
               }
             }
@@ -1117,8 +1118,8 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
             auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb);
             if (ii && (ii->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
                        ii->getIntrinsicID() == llvm::Intrinsic::lifetime_end)) {
-              if (ii->arg_size() >= 2) {
-                invalidate_alloca_range(ii, ii->getArgOperand(1), ii->getArgOperand(0));
+              if (llvm::Value* lptr = llvm_compat::lifetime_ptr_arg(ii)) {
+                invalidate_alloca_range(ii, lptr, llvm_compat::lifetime_size_arg(ii));
               }
               continue;
             }

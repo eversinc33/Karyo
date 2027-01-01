@@ -2,6 +2,7 @@
 
 #include <karyo/alloca_analysis.hpp>
 #include <karyo/intrinsics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/pcode_lowering.hpp>
@@ -537,8 +538,8 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
     auto get_caller_frame_base = [&]() -> llvm::Value* {
       if (caller_frame_base) return caller_frame_base;
       llvm::IRBuilder<> eb(&F.getEntryBlock(), F.getEntryBlock().getFirstInsertionPt());
-      llvm::Function* fn_aora = llvm::Intrinsic::getDeclaration(&mod, llvm::Intrinsic::addressofreturnaddress,
-                                                                {llvm::PointerType::get(ctx, 0)});
+      llvm::Function* fn_aora =
+          llvm_compat::get_or_insert_intrinsic(&mod, llvm::Intrinsic::addressofreturnaddress, {llvm::PointerType::get(ctx, 0)});
       caller_frame_base = eb.CreateCall(fn_aora, {}, "caller_sp_base");
       return caller_frame_base;
     };

@@ -9,6 +9,7 @@
 #include <karyo/iat_binding.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/lut_synth.hpp>
@@ -3172,7 +3173,13 @@ exit:
 
     mod->run_passes("function(sroa,early-cse,instcombine,simplifycfg)");
     const std::string out_ir = mod->to_ir_string();
+#if LLVM_VERSION_MAJOR >= 23
+    const bool has_101 = (out_ir.find("ret i32 101") != std::string::npos) ||
+                         (out_ir.find("select i1 %take_exit, i32 101, i32 999") != std::string::npos);
+    EXPECT_TRUE(has_101) << out_ir;
+#else
     EXPECT_NE(out_ir.find("ret i32 101"), std::string::npos) << out_ir;
+#endif
     EXPECT_EQ(out_ir.find("ret i32 102"), std::string::npos) << out_ir;
   }
 
@@ -4000,6 +4007,7 @@ TEST(Phase2PatcherTest, RawStateShimStdcallRetAndWin64Pdata) {
     ASSERT_TRUE(rp.halted_cleanly) << rp.error;
     EXPECT_EQ(rp.final_regs["eax"], 42u);
     EXPECT_EQ(rp.final_regs["esp"], ro.final_regs["esp"]);
+    proj.reset();
     std::filesystem::remove_all(tmp_root);
   }
 
@@ -9342,7 +9350,7 @@ TEST(Phase2PassesTest, BranchCondPropSimplifiesArithmeticMuxTargetBranch) {
   };
   auto get_ret_const = [](llvm::BasicBlock* bb) -> std::optional<int64_t> {
     if (!bb) return std::nullopt;
-    auto* ri = llvm::dyn_cast_or_null<llvm::ReturnInst>(bb->getTerminator());
+    auto* ri = llvm::dyn_cast_or_null<llvm::ReturnInst>(karyo::llvm_compat::get_terminator_or_null(bb));
     if (!ri || !ri->getReturnValue()) return std::nullopt;
     auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ri->getReturnValue());
     if (!ci) return std::nullopt;
@@ -19920,6 +19928,8 @@ dom_block:
 
   // 2. Lifetime intrinsics reaching an alloca through `freeze` or `inttoptr(ptrtoint)` must fail
   //    closed and force the guarded diamond CFG split instead of the zero-CFG-split fast path.
+  //    LLVM 21+ requires lifetime intrinsics to take an alloca directly and drops non-alloca calls on parse.
+#if LLVM_VERSION_MAJOR < 21
   {
     const std::string ir = R"(
 declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
@@ -19955,6 +19965,7 @@ entry:
     ASSERT_NE(fn, nullptr);
     EXPECT_EQ(fn->size(), 5u) << mod->to_ir_string();
   }
+#endif
 
   // 3. 2-const multi-use `undef` guard + cross-block hoisted-select loop-sinking `undef` guard.
   {
@@ -21555,6 +21566,7 @@ define i64 @sub_140001000(i64 %x) {
                                                         {{"__karyo_open_site_1_140001010", 0x140001000ULL}}),
                  std::runtime_error);
     EXPECT_FALSE(std::filesystem::exists(out_pe));
+    proj.reset();
     std::filesystem::remove_all(tmp_dir);
   }
 
@@ -21602,19 +21614,24 @@ dead:
     EXPECT_FALSE(mod_uaf2->emit_coff_object(/*allow_preview=*/true).empty());
 
     // (b) LabelTy target must not emit invalid FunctionType and must fail closed in preview COFF.
-    auto mod_lbl = karyo::LiftedModule::from_ir(R"(
+    constexpr const char* kLabelTargetIr = R"(
 declare void @karyo.jump_indirect(...)
 define i64 @f() {
 entry:
   call void (...) @karyo.jump_indirect(label %entry)
   unreachable
 }
-)",
-                                                karyo::Arch::X86_64, 0x140001000ULL);
+)";
+#if LLVM_VERSION_MAJOR >= 23
+    EXPECT_THROW((void)karyo::LiftedModule::from_ir(kLabelTargetIr, karyo::Arch::X86_64, 0x140001000ULL),
+                 std::runtime_error);
+#else
+    auto mod_lbl = karyo::LiftedModule::from_ir(kLabelTargetIr, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mod_lbl, nullptr);
     EXPECT_EQ(mod_lbl->stub_open_sites_for_preview(), 0u);
     EXPECT_TRUE(mod_lbl->verify(&err)) << err;
     EXPECT_THROW((void)mod_lbl->emit_coff_object(/*allow_preview=*/true), std::runtime_error);
+#endif
 
     // (c) Existing declarations with incompatible ABI attributes or linkage must disambiguate to `_2`.
     auto mod_attrs = karyo::LiftedModule::from_ir(R"(

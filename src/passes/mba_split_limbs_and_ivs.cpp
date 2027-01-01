@@ -563,7 +563,11 @@ llvm::Value* try_simplify_split_mul(llvm::Instruction* I, const llvm::DataLayout
           const llvm::APInt* mask_ap = nullptr;
           if (!match(lo_and, m_c_And(m_Specific(X), m_APInt(mask_ap)))) return nullptr;
           if (*mask_ap != shifted_lo_mask && *mask_ap != lo_mask) return nullptr;
+#if LLVM_VERSION_MAJOR >= 22
+          const llvm::KnownBits kb = llvm::computeKnownBits(low_part, dl, /*AC=*/nullptr, I, &DT);
+#else
           const llvm::KnownBits kb = llvm::computeKnownBits(low_part, dl, /*Depth=*/0, /*AC=*/nullptr, I, &DT);
+#endif
           if (kb.hasConflict() || kb.countMinLeadingZeros() < bw - s) return nullptr;
           if (!x_not_undef && (!hi_mul->hasOneUse() || !lo_mul->hasOneUse() || !hi_lshr->hasOneUse() ||
                                !lo_or->hasOneUse() || !lo_and->hasOneUse())) {
@@ -598,7 +602,7 @@ uint32_t cse_assoc_i1_logic(llvm::Function& F, const llvm::DominatorTree& DT) {
 
   struct Frame {
     const llvm::DomTreeNode* node = nullptr;
-    size_t child_idx = 0;
+    llvm::DomTreeNode::const_iterator next_child;
     bool visited = false;
     std::vector<LeafVec> added_or;
     std::vector<LeafVec> added_and;
@@ -606,7 +610,8 @@ uint32_t cse_assoc_i1_logic(llvm::Function& F, const llvm::DominatorTree& DT) {
 
   uint32_t changed = 0;
   std::vector<Frame> stack;
-  stack.push_back(Frame{DT.getRootNode(), 0, false, {}, {}});
+  const llvm::DomTreeNode* root = DT.getRootNode();
+  stack.push_back(Frame{root, root->begin(), false, {}, {}});
 
   while (!stack.empty()) {
     Frame& fr = stack.back();
@@ -685,9 +690,9 @@ uint32_t cse_assoc_i1_logic(llvm::Function& F, const llvm::DominatorTree& DT) {
       }
     }
 
-    if (fr.child_idx < fr.node->getNumChildren()) {
-      const llvm::DomTreeNode* child = fr.node->begin()[fr.child_idx++];
-      stack.push_back(Frame{child, 0, false, {}, {}});
+    if (fr.next_child != fr.node->end()) {
+      const llvm::DomTreeNode* child = *fr.next_child++;
+      stack.push_back(Frame{child, child->begin(), false, {}, {}});
     } else {
       for (const LeafVec& k : fr.added_or)
         seen_or.erase(k);

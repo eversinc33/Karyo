@@ -5,6 +5,7 @@
 #include <karyo/alloca_analysis.hpp>
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/ir_semantics.hpp>
 
 #include <llvm/ADT/DenseMap.h>
@@ -1428,9 +1429,8 @@ void probe_site_state_from_func(const EvalWalkEnv& env, EvalWalk& walk, const ll
           if (const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb);
               ii && (ii->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
                      ii->getIntrinsicID() == llvm::Intrinsic::lifetime_end)) {
-            if (ii->arg_size() >= 2) {
-              const llvm::Value* ptr = ii->getArgOperand(1);
-              const auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(ii->getArgOperand(0));
+            if (const llvm::Value* ptr = llvm_compat::lifetime_ptr_arg(ii)) {
+              const auto* len_ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(llvm_compat::lifetime_size_arg(ii));
               int64_t off = 0;
               if (resolve_cstack_const_off(ptr, off)) {
                 if (len_ci && len_ci->getBitWidth() <= 64 && !len_ci->isNegative()) {
