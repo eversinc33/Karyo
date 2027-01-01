@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(karyo VERSION 0.2.2 LANGUAGES CXX C)
+project(karyo VERSION 0.3.0 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
