@@ -3382,18 +3382,30 @@ TEST(SleighLLVMTest, FromIrAndFromBitcodeStampWindowsTripleAndDataLayout) {
     const std::string expected_triple =
         (arch == karyo::Arch::X86_64) ? "x86_64-pc-windows-msvc" : "i386-pc-windows-msvc";
     const unsigned expected_ptr_sz = karyo::arch_ptr_size(arch);
+#if LLVM_VERSION_MAJOR >= 21
+    EXPECT_EQ(from_ir_mod->module().getTargetTriple().str(), expected_triple);
+#else
     EXPECT_EQ(from_ir_mod->module().getTargetTriple(), expected_triple);
+#endif
     EXPECT_FALSE(from_ir_mod->module().getDataLayoutStr().empty());
     EXPECT_TRUE(from_ir_mod->module().getDataLayout().isLittleEndian());
     EXPECT_EQ(from_ir_mod->module().getDataLayout().getPointerSize(0), expected_ptr_sz);
 
     // Clear Triple and DataLayout, serialize to bitcode, and verify from_bitcode restores them cleanly.
+#if LLVM_VERSION_MAJOR >= 21
+    from_ir_mod->module().setTargetTriple(llvm::Triple());
+#else
     from_ir_mod->module().setTargetTriple("");
+#endif
     from_ir_mod->module().setDataLayout("");
     auto bc = from_ir_mod->to_bitcode();
     auto from_bc_mod = karyo::LiftedModule::from_bitcode(bc, arch);
     ASSERT_NE(from_bc_mod, nullptr);
+#if LLVM_VERSION_MAJOR >= 21
+    EXPECT_EQ(from_bc_mod->module().getTargetTriple().str(), expected_triple);
+#else
     EXPECT_EQ(from_bc_mod->module().getTargetTriple(), expected_triple);
+#endif
     EXPECT_FALSE(from_bc_mod->module().getDataLayoutStr().empty());
     EXPECT_TRUE(from_bc_mod->module().getDataLayout().isLittleEndian());
     EXPECT_EQ(from_bc_mod->module().getDataLayout().getPointerSize(0), expected_ptr_sz);

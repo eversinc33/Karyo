@@ -1,3 +1,4 @@
+#include <karyo/llvm_compat.hpp>
 #include <karyo/pcode_lowering.hpp>
 
 #include <llvm/IR/Constants.h>
@@ -295,7 +296,7 @@ llvm::Value* lower_swap_bytes(llvm::IRBuilder<>& builder, llvm::Value* val, uint
   if ((out_bytes == 2 || out_bytes == 4 || out_bytes == 8) && builder.GetInsertBlock() &&
       builder.GetInsertBlock()->getModule()) {
     llvm::Function* fn =
-        llvm::Intrinsic::getDeclaration(builder.GetInsertBlock()->getModule(), llvm::Intrinsic::bswap, {ity});
+        llvm_compat::get_or_insert_intrinsic(builder.GetInsertBlock()->getModule(), llvm::Intrinsic::bswap, {ity});
     return builder.CreateCall(fn, {val});
   }
   auto* i8_ty = llvm::Type::getInt8Ty(builder.getContext());

@@ -1,6 +1,7 @@
 """Tests for the architecture guard installed in .githooks/."""
 
 import subprocess
+import sys
 from pathlib import Path
 
 GUARD = Path(__file__).resolve().parents[2] / ".githooks" / "karyo-guard"
@@ -20,7 +21,8 @@ def _stage(repo: Path, rel: str, body: str) -> None:
 
 
 def _check(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([str(GUARD), *args], cwd=repo, capture_output=True, text=True)
+    cmd = [sys.executable, str(GUARD), *args] if sys.platform == "win32" else [str(GUARD), *args]
+    return subprocess.run(cmd, cwd=repo, capture_output=True, text=True)
 
 
 def test_text_find_workaround_is_rejected(tmp_path: Path) -> None:

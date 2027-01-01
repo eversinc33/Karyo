@@ -1,6 +1,7 @@
 #include <karyo/alloca_analysis.hpp>
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
 
@@ -580,7 +581,7 @@ uint32_t stub_open_sites_for_preview(llvm::Module& mod, bool zero_clobber_regs, 
       base_name = intrinsics::kSymOpenSitePrefix.str() + sid_str + "_" + va_hex;
     }
 
-    if (llvm::Instruction* term = BB->getTerminator()) {
+    if (llvm::Instruction* term = llvm_compat::get_terminator_or_null(BB)) {
       llvm::SmallVector<llvm::BasicBlock*, 4> succs;
       succs.reserve(term->getNumSuccessors());
       for (unsigned s = 0; s < term->getNumSuccessors(); ++s) {

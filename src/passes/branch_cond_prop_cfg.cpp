@@ -1,3 +1,4 @@
+#include <karyo/llvm_compat.hpp>
 #include "branch_cond_prop_internal.hpp"
 #include "cone_eval.hpp"
 
@@ -392,7 +393,7 @@ uint32_t specialize_phi_loop_exits(llvm::Function& F, const llvm::DominatorTree&
     } else {
       continue;
     }
-    if (!DT.isReachableFromEntry(Pre) || !DT.isReachableFromEntry(Back) || !Back->getTerminator()) continue;
+    if (!DT.isReachableFromEntry(Pre) || !DT.isReachableFromEntry(Back) || !llvm_compat::get_terminator_or_null(Back)) continue;
 
     llvm::Value* br_cond = br->getCondition();
     bool cond_flipped = false;

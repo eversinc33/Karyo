@@ -1,6 +1,7 @@
 #include <karyo/alloca_analysis.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/APInt.h>
@@ -314,8 +315,17 @@ StackCompactionResult compact_stack_frame_in_func(llvm::Function& fn, Arch arch,
         }
         if (!next_const) {
           has_any_dyn_gep = true;
-          dyn_gep_min = std::min<uint64_t>(dyn_gep_min, next_r.getUnsignedMin().getZExtValue());
-          dyn_gep_max = std::max<uint64_t>(dyn_gep_max, next_r.getUnsignedMax().getZExtValue());
+          bool only_ptr_arith_users = !gep->use_empty();
+          for (const llvm::User* gu : gep->users()) {
+            if (!llvm::isa<llvm::GetElementPtrInst>(gu)) {
+              only_ptr_arith_users = false;
+              break;
+            }
+          }
+          if (!only_ptr_arith_users) {
+            dyn_gep_min = std::min<uint64_t>(dyn_gep_min, next_r.getUnsignedMin().getZExtValue());
+            dyn_gep_max = std::max<uint64_t>(dyn_gep_max, next_r.getUnsignedMax().getZExtValue());
+          }
         }
         if (cur.is_const && !next_const) {
           root_dyn_geps.push_back(DynGepInfo{gep, cur.const_off, dyn_idx, dyn_stride, next_r});
@@ -413,10 +423,12 @@ StackCompactionResult compact_stack_frame_in_func(llvm::Function& fn, Arch arch,
       } else if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(u);
                  ii && (ii->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
                         ii->getIntrinsicID() == llvm::Intrinsic::lifetime_end)) {
-        if (op_no != 1 || !cur.is_const || cur.const_off != 0) return result;
-        auto* sz_ci = llvm::dyn_cast<llvm::ConstantInt>(ii->getArgOperand(0));
-        if (!sz_ci || sz_ci->getBitWidth() > 64) return result;
-        if (!sz_ci->isMinusOne() && sz_ci->getZExtValue() != stk_size) return result;
+        if (llvm_compat::lifetime_ptr_arg(ii) != cur.ptr || !cur.is_const || cur.const_off != 0) return result;
+        if (llvm::Value* sz_v = llvm_compat::lifetime_size_arg(ii)) {
+          auto* sz_ci = llvm::dyn_cast<llvm::ConstantInt>(sz_v);
+          if (!sz_ci || sz_ci->getBitWidth() > 64) return result;
+          if (!sz_ci->isMinusOne() && sz_ci->getZExtValue() != stk_size) return result;
+        }
         whole_lifetimes.push_back(ii);
       } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(u)) {
         if (op_no != llvm::LoadInst::getPointerOperandIndex()) return result;
@@ -1303,6 +1315,15 @@ StackCompactionResult compact_stack_frame_in_func(llvm::Function& fn, Arch arch,
   for (llvm::IntrinsicInst* lt : whole_lifetimes) {
     llvm::IRBuilder<> lb(lt);
     const bool is_start = (lt->getIntrinsicID() == llvm::Intrinsic::lifetime_start);
+#if LLVM_VERSION_MAJOR >= 21
+    auto emit_lt = [&](llvm::AllocaInst* ai, uint64_t /*sz*/) {
+      if (is_start) {
+        lb.CreateLifetimeStart(ai);
+      } else {
+        lb.CreateLifetimeEnd(ai);
+      }
+    };
+#else
     const bool is_neg1 = llvm::cast<llvm::ConstantInt>(lt->getArgOperand(0))->isMinusOne();
     auto emit_lt = [&](llvm::AllocaInst* ai, uint64_t sz) {
       llvm::ConstantInt* sz_ci = is_neg1 ? nullptr : lb.getInt64(sz);
@@ -1312,6 +1333,7 @@ StackCompactionResult compact_stack_frame_in_func(llvm::Function& fn, Arch arch,
         lb.CreateLifetimeEnd(ai, sz_ci);
       }
     };
+#endif
     emit_lt(esc_ai, esc_sz);
     if (priv_ai) {
       emit_lt(priv_ai, priv_sz);
@@ -1367,8 +1389,25 @@ StackCompactionResult compact_stack_frame_in_func(llvm::Function& fn, Arch arch,
     if (delta != 0) {
       byte_off = gb.CreateAdd(byte_off, llvm::ConstantInt::get(idx_ty, static_cast<uint64_t>(delta)));
     }
-    llvm::Value* new_gep = dg.gep->isInBounds() ? gb.CreateInBoundsGEP(i8_ty, esc_ai, byte_off, dg.gep->getName())
-                                                : gb.CreateGEP(i8_ty, esc_ai, byte_off, dg.gep->getName());
+    const bool keep_inbounds = dg.gep->isInBounds() && delta >= 0;
+    llvm::Value* new_gep = keep_inbounds ? gb.CreateInBoundsGEP(i8_ty, esc_ai, byte_off, dg.gep->getName())
+                                         : gb.CreateGEP(i8_ty, esc_ai, byte_off, dg.gep->getName());
+    if (delta < 0) {
+      llvm::SmallVector<llvm::Value*, 8> work{dg.gep};
+      llvm::DenseSet<const llvm::Value*> visited;
+      while (!work.empty()) {
+        llvm::Value* cur_v = work.pop_back_val();
+        if (!visited.insert(cur_v).second) continue;
+        for (llvm::User* usr : cur_v->users()) {
+          if (auto* child_gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
+            child_gep->setIsInBounds(false);
+            work.push_back(child_gep);
+          } else if (auto* child_bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
+            work.push_back(child_bc);
+          }
+        }
+      }
+    }
     dg.gep->replaceAllUsesWith(new_gep);
     dg.gep->eraseFromParent();
   }

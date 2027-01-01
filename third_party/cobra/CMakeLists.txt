@@ -31,11 +31,12 @@ target_include_directories(karyo_cobra
     ${LLVM_INCLUDE_DIRS}
 )
 
+separate_arguments(_cobra_llvm_defs NATIVE_COMMAND "${LLVM_DEFINITIONS}")
+target_compile_options(karyo_cobra PRIVATE ${_cobra_llvm_defs})
+
 target_compile_definitions(karyo_cobra
   PUBLIC
     COBRA_HAS_SMT=1
-  PRIVATE
-    ${LLVM_DEFINITIONS}
 )
 
 target_link_libraries(karyo_cobra

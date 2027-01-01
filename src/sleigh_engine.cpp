@@ -14,6 +14,14 @@
 #include <stdexcept>
 #if defined(__linux__) || defined(__APPLE__)
 #include <dlfcn.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#ifdef LoadImage
+#undef LoadImage
+#endif
 #endif
 
 namespace karyo {
@@ -155,6 +163,39 @@ SleighEngine::SleighEngine(Arch arch, const std::string& spec_dir) : arch_(arch)
         if (std::filesystem::exists(cand)) {
           sla_path = cand;
           break;
+        }
+      }
+    }
+  }
+#elif defined(_WIN32)
+  if (sla_path.empty()) {
+    static const int kModuleAnchor = 0;
+    HMODULE mod = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&kModuleAnchor), &mod) &&
+        mod) {
+      std::string buf(MAX_PATH, '\0');
+      for (;;) {
+        DWORD n = GetModuleFileNameA(mod, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n == 0) {
+          buf.clear();
+          break;
+        }
+        if (n < buf.size()) {
+          buf.resize(n);
+          break;
+        }
+        buf.resize(buf.size() * 2);
+      }
+      if (!buf.empty()) {
+        std::filesystem::path lib_dir = std::filesystem::path(buf).parent_path();
+        for (const auto& rel : {std::filesystem::path("sleigh_specs"), std::filesystem::path("../sleigh_specs"),
+                                std::filesystem::path("karyo/sleigh_specs")}) {
+          std::filesystem::path cand = lib_dir / rel / sla_name;
+          if (std::filesystem::exists(cand)) {
+            sla_path = cand;
+            break;
+          }
         }
       }
     }

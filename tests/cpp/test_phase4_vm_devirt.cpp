@@ -219,7 +219,7 @@ TEST(Phase4VMDevirtTest, StackVMWithMBAHandlerDevirtualizesToPureNativeCode) {
 
   {
     auto pe_bytes = build_vm_pe64(assemble_stack_vm(), bytecode);
-    FILE* f = std::fopen(orig_pe.c_str(), "wb");
+    FILE* f = std::fopen(orig_pe.string().c_str(), "wb");
     ASSERT_NE(f, nullptr);
     std::fwrite(pe_bytes.data(), 1, pe_bytes.size(), f);
     std::fclose(f);
@@ -282,6 +282,7 @@ TEST(Phase4VMDevirtTest, StackVMWithMBAHandlerDevirtualizesToPureNativeCode) {
   EXPECT_TRUE(v_res.passed) << v_res.reason;
   EXPECT_EQ(v_res.vectors_tested, 3u);
 
+  proj.reset();
   std::filesystem::remove_all(tmp);
 }
 
@@ -295,7 +296,7 @@ TEST(Phase6DevirtPrimitivesTest, ShowDisassemblyFindBytesAndEmulatorWatchpoints)
 
   {
     auto pe_bytes = build_vm_pe64(assemble_stack_vm(), bytecode);
-    FILE* f = std::fopen(orig_pe.c_str(), "wb");
+    FILE* f = std::fopen(orig_pe.string().c_str(), "wb");
     ASSERT_NE(f, nullptr);
     std::fwrite(pe_bytes.data(), 1, pe_bytes.size(), f);
     std::fclose(f);
@@ -345,6 +346,7 @@ TEST(Phase6DevirtPrimitivesTest, ShowDisassemblyFindBytesAndEmulatorWatchpoints)
   EXPECT_EQ(eres.mem_writes[0].addr, 0x140003000ULL);
   EXPECT_EQ(eres.mem_writes[0].value, 0x140000000ULL);
 
+  proj.reset();
   std::filesystem::remove_all(tmp);
 }
 

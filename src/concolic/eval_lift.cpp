@@ -4,6 +4,7 @@
 #include "site_mem_bundle.hpp"
 
 #include <karyo/intrinsics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/pcode_lowering.hpp>
 
 #include <opcodes.hh>
@@ -727,10 +728,11 @@ class DirectSsaLifter {
 
   llvm::Value* get_entry_aora_base() {
     if (aora_base_) return aora_base_;
-    llvm::IRBuilder<> eb(entry_bb_,
-                         entry_bb_->getTerminator() ? entry_bb_->getTerminator()->getIterator() : entry_bb_->end());
+    auto* term = llvm_compat::get_terminator_or_null(entry_bb_);
+    llvm::IRBuilder<> eb(entry_bb_, term ? term->getIterator() : entry_bb_->end());
     auto* ptr0_ty = llvm::PointerType::get(*ctx_, 0);
-    llvm::Function* aora_fn = llvm::Intrinsic::getDeclaration(mod_, llvm::Intrinsic::addressofreturnaddress, {ptr0_ty});
+    llvm::Function* aora_fn =
+        llvm_compat::get_or_insert_intrinsic(mod_, llvm::Intrinsic::addressofreturnaddress, {ptr0_ty});
     aora_base_ = eb.CreateCall(aora_fn, {});
     return aora_base_;
   }
@@ -773,15 +775,15 @@ class DirectSsaLifter {
     if (it != entry_reg_cache_.end()) {
       base = it->second;
     } else {
-      llvm::IRBuilder<> eb(entry_bb_,
-                           entry_bb_->getTerminator() ? entry_bb_->getTerminator()->getIterator() : entry_bb_->end());
+      auto* term = llvm_compat::get_terminator_or_null(entry_bb_);
+      llvm::IRBuilder<> eb(entry_bb_, term ? term->getIterator() : entry_bb_->end());
       auto er_fn = intrinsics::get_or_insert_entry_reg(*mod_, ptr_bits_);
       base = eb.CreateCall(er_fn, {eb.getInt32(idx)});
       entry_reg_cache_.emplace(idx, base);
     }
     if (base->getType()->getIntegerBitWidth() == bits) return base;
-    llvm::IRBuilder<> eb(entry_bb_,
-                         entry_bb_->getTerminator() ? entry_bb_->getTerminator()->getIterator() : entry_bb_->end());
+    auto* term = llvm_compat::get_terminator_or_null(entry_bb_);
+    llvm::IRBuilder<> eb(entry_bb_, term ? term->getIterator() : entry_bb_->end());
     return coerce_pcode_int(eb, base, bits);
   }
 
@@ -994,7 +996,7 @@ class DirectSsaLifter {
       };
       if (all_children_spec && place_bb != ir.GetInsertBlock()) {
         llvm::IRBuilder<> pb(place_bb);
-        if (llvm::Instruction* term = place_bb->getTerminator()) pb.SetInsertPoint(term);
+        if (llvm::Instruction* term = llvm_compat::get_terminator_or_null(place_bb)) pb.SetInsertPoint(term);
         res = emit_select(pb);
       } else {
         res = emit_select(ir);
@@ -1060,7 +1062,7 @@ class DirectSsaLifter {
       };
       if (all_children_spec && place_bb != ir.GetInsertBlock()) {
         llvm::IRBuilder<> pb(place_bb);
-        if (llvm::Instruction* term = place_bb->getTerminator()) pb.SetInsertPoint(term);
+        if (llvm::Instruction* term = llvm_compat::get_terminator_or_null(place_bb)) pb.SetInsertPoint(term);
         res = emit_op(pb);
       } else {
         res = emit_op(ir);

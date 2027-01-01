@@ -414,7 +414,11 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
           if (succ == disp_bb) return cur == disp_bb ? nullptr : cur;
           if (!succ->phis().empty()) return cur == disp_bb ? nullptr : cur;
           if (all_insts_evaluated &&
+#if LLVM_VERSION_MAJOR >= 20
+              cur->size() == 1 + static_cast<size_t>(std::distance(cur->phis().begin(), cur->phis().end()))) {
+#else
               cur->sizeWithoutDebug() == 1 + std::distance(cur->phis().begin(), cur->phis().end())) {
+#endif
             cur = succ;
             continue;
           }
@@ -683,7 +687,11 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
             }
           }
           if (!safe_loop) break;
+#if LLVM_VERSION_MAJOR >= 20
+          inst_count += BB->size();
+#else
           inst_count += BB->sizeWithoutDebug();
+#endif
           if (inst_count > kMaxLoopInsts) break;
           if (!has_ji && bb_calls_jump_indirect(BB)) has_ji = true;
         }
@@ -726,10 +734,14 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
 
       cap_local_names(F);
       llvm::ValueToValueMapTy vmap;
+#if LLVM_VERSION_MAJOR >= 22
+      llvm::peelLoop(target_loop, /*PeelCount=*/1, /*PeelLast=*/false, &LI, &SE, DT, &AC, /*PreserveLCSSA=*/true, vmap);
+#else
       if (!llvm::peelLoop(target_loop, /*PeelCount=*/1, &LI, &SE, DT, &AC, /*PreserveLCSSA=*/true, vmap)) {
         exhausted_headers.push_back(hdr_vh);
         continue;
       }
+#endif
 
       ++peeled_total;
       if (cfg_mutated) *cfg_mutated = true;
@@ -890,7 +902,11 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
 
               if (auto* sp = llvm::dyn_cast<llvm::PHINode>(inc)) {
                 if (sp->getParent() == pred && pred != &BB && sp->getNumIncomingValues() >= 2 &&
+#if LLVM_VERSION_MAJOR >= 20
+                    pred->size() <= 16) {
+#else
                     pred->sizeWithoutDebug() <= 16) {
+#endif
                   bool has_call = false;
                   for (auto& I : *pred) {
                     if (llvm::isa<llvm::CallBase>(&I)) {

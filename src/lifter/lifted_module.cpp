@@ -74,7 +74,11 @@ void restore_image_bounds_from_metadata(const llvm::Module& mod, VA& image_base,
 
 void stamp_default_windows_target(llvm::Module& mod, Arch arch) {
   if (mod.getTargetTriple().empty()) {
+#if LLVM_VERSION_MAJOR >= 21
+    mod.setTargetTriple(llvm::Triple(lifter_detail::windows_triple(arch)));
+#else
     mod.setTargetTriple(lifter_detail::windows_triple(arch));
+#endif
   }
   if (mod.getDataLayoutStr().empty()) {
     mod.setDataLayout(lifter_detail::windows_datalayout(arch));
@@ -208,7 +212,11 @@ LiftedModule::LiftedModule(Arch arch, std::string func_name, VA entry_va)
       entry_va_(entry_va),
       ctx_(std::make_unique<llvm::LLVMContext>()),
       mod_(std::make_unique<llvm::Module>("karyo_" + func_name_, *ctx_)) {
+#if LLVM_VERSION_MAJOR >= 21
+  mod_->setTargetTriple(llvm::Triple(lifter_detail::windows_triple(arch)));
+#else
   mod_->setTargetTriple(lifter_detail::windows_triple(arch));
+#endif
   mod_->setDataLayout(lifter_detail::windows_datalayout(arch));
 }
 

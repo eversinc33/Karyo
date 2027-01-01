@@ -208,7 +208,7 @@ std::unique_ptr<Workspace> Workspace::create(const std::string& workspace_dir, c
   ws->impl_->objects_dir = dir / "objects";
 
   std::filesystem::path db_path = dir / "state.sqlite";
-  if (sqlite3_open(db_path.c_str(), &ws->impl_->db) != SQLITE_OK) {
+  if (sqlite3_open(db_path.string().c_str(), &ws->impl_->db) != SQLITE_OK) {
     throw std::runtime_error("Failed to open SQLite DB: " + db_path.string());
   }
   sqlite3_busy_timeout(ws->impl_->db, 5000);
@@ -270,7 +270,7 @@ std::unique_ptr<Workspace> Workspace::open(const std::string& workspace_dir) {
   ws->impl_->objects_dir = dir / "objects";
   std::filesystem::create_directories(ws->impl_->objects_dir);
 
-  if (sqlite3_open(db_path.c_str(), &ws->impl_->db) != SQLITE_OK) {
+  if (sqlite3_open(db_path.string().c_str(), &ws->impl_->db) != SQLITE_OK) {
     throw std::runtime_error("Failed to open SQLite DB: " + db_path.string());
   }
   sqlite3_busy_timeout(ws->impl_->db, 5000);
