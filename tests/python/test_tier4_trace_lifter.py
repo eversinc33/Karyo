@@ -522,3 +522,108 @@ def test_python_b2b_emulator_and_trace_fixes(tmp_path):
     cycle_refs = _make_cycle_refs()
     gc.collect()
     assert all(r() is None for r in cycle_refs)
+
+    # `max_insns=0` in `capture_trace_snapshot` preserves TEB/PEB/stack snapshots & `gs_base`,
+    # and 128-bit Python int in `regs={"xmm0": (hi << 64) | lo}` auto-splits into `xmm0` + `xmm0_hi`
+    # without overriding an explicit `xmm0_hi`.
+    teb_xmm_code = bytes([
+        0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00,  # mov rax, gs:[0x30]
+        0xF3, 0x0F, 0x7F, 0x01,                                 # movdqu [rcx], xmm0
+        0x90,
+    ])
+    proj_tx = karyo.from_raw_code("x86_64", 0x140000000, CODE_BASE, teb_xmm_code, str(tmp_path / "ws_tx"))
+    ov_tx = proj_tx.overlay
+    out_buf = 0x140020000
+    ov_tx.add_mutable(out_buf, bytes(16), label="xmm_out")
+    val128 = (0x4141414141414141 << 64) | 0x77AA137B8AF7FC2E
+    snap0 = proj_tx.capture_trace_snapshot(
+        CODE_BASE,
+        overlay=ov_tx,
+        regs={"rcx": out_buf, "xmm0": val128},
+        max_insns=0,
+        map_teb_peb=True,
+    )
+    assert snap0.regs["gs_base"] == 0x7FFDF0000000
+    assert snap0.regs["xmm0"] == 0x77AA137B8AF7FC2E
+    assert snap0.regs["xmm0_hi"] == 0x4141414141414141
+    snap_explicit_hi = proj_tx.capture_trace_snapshot(
+        CODE_BASE,
+        overlay=ov_tx,
+        regs={"rcx": out_buf, "xmm0": val128, "XMM0_HI": 0x1122334455667788},
+        max_insns=0,
+        map_teb_peb=True,
+    )
+    assert snap_explicit_hi.regs["xmm0"] == 0x77AA137B8AF7FC2E
+    assert snap_explicit_hi.regs["xmm0_hi"] == 0x1122334455667788
+
+    # Sibling setters (`EmulationOptions.initial_regs`, `TraceSnapshot.regs`), case-collision
+    # merge with `base_options`, and leading-zero `"xmm00"` guard all behave consistently.
+    emu_opts_128 = _karyo_native.EmulationOptions()
+    emu_opts_128.initial_regs = {"xmm0": val128, "xmm00": val128}
+    assert emu_opts_128.initial_regs["xmm0"] == 0x77AA137B8AF7FC2E
+    assert emu_opts_128.initial_regs["xmm0_hi"] == 0x4141414141414141
+    assert "xmm00_hi" not in emu_opts_128.initial_regs
+
+    snap_setter = _karyo_native.TraceSnapshot()
+    snap_setter.regs = {"XMM0": val128}
+    assert snap_setter.regs["XMM0"] == 0x77AA137B8AF7FC2E
+    assert snap_setter.regs["xmm0_hi"] == 0x4141414141414141
+
+    base_ci = _karyo_native.EmulationOptions()
+    base_ci.initial_regs = {"xmm0": 0x1111, "xmm0_hi": 0xDEADBEEF}
+    base_ci.max_insns = 0
+    snap_ci = proj_tx._handle.capture_trace_snapshot(
+        CODE_BASE,
+        overlay=ov_tx._handle,
+        regs={"XMM0": (0x2222333344445555 << 64) | 0x6666777788889999},
+        options=base_ci,
+    )
+    assert snap_ci.regs["xmm0"] == 0x6666777788889999
+    assert snap_ci.regs["xmm0_hi"] == 0x2222333344445555
+
+    ora_tx = proj_tx.concrete_oracle(snap0)
+    tx_out = ora_tx.eval(
+        [],
+        [
+            CaptureSpec.reg("teb", "rax"),
+            CaptureSpec.mem("lo", out_buf, 64),
+            CaptureSpec.mem("hi", out_buf + 8, 64),
+        ],
+        TraceStopSpec(max_steps=16, stop_pcs=[CODE_BASE + len(teb_xmm_code) - 1]),
+    )
+    assert tx_out["teb"] == 0x7FFDF0000000
+    assert tx_out["lo"] == 0x77AA137B8AF7FC2E
+    assert tx_out["hi"] == 0x4141414141414141
+
+    # Online rotation cancellation (`rol rax, 13; rol rax, 51`) collapses cleanly to `ret i64 %x`.
+    rot_code = bytes([0x48, 0xC1, 0xC0, 0x0D, 0x48, 0xC1, 0xC0, 0x33, 0xC3])
+    proj_rot = karyo.from_raw_code("x86_64", 0x140000000, CODE_BASE, rot_code, str(tmp_path / "ws_rot"))
+    snap_rot = proj_rot.capture_trace_snapshot(CODE_BASE, regs={"rax": 0x123456789ABCDEF0}, max_insns=0)
+    res_rot = proj_rot.lift_trace(
+        snap_rot,
+        injects=[InjectSpec.reg("x", "rax")],
+        captures=[CaptureSpec.reg("out", "rax")],
+        stop=TraceStopSpec(max_steps=16, stop_pcs=[CODE_BASE + len(rot_code) - 1]),
+        optimize_ir=True,
+    )
+    assert res_rot.ok, res_rot.error
+    assert "ret i64 %x" in res_rot.ir.text
+
+    # SSE4.1 `pblendw xmm0, xmm1, 0xaa; movq rax, xmm0; ret` executes and lifts cleanly in TraceLifter.
+    blend_code = bytes([0x66, 0x0F, 0x3A, 0x0E, 0xC1, 0xAA, 0x66, 0x48, 0x0F, 0x7E, 0xC0, 0xC3])
+    proj_bl = karyo.from_raw_code("x86_64", 0x140000000, CODE_BASE, blend_code, str(tmp_path / "ws_bl"))
+    snap_bl = proj_bl.capture_trace_snapshot(
+        CODE_BASE,
+        regs={"xmm0": 0x1111222233334444, "xmm1": 0xAAAABBBBCCCCDDDD},
+        max_insns=0,
+    )
+    res_bl = proj_bl.lift_trace(
+        snap_bl,
+        injects=[InjectSpec.reg("x0", "xmm0")],
+        captures=[CaptureSpec.reg("out", "rax")],
+        stop=TraceStopSpec(max_steps=16, stop_pcs=[CODE_BASE + len(blend_code) - 1]),
+        optimize_ir=True,
+    )
+    assert res_bl.ok, res_bl.error
+    # imm8 = 0xAA = 0b10101010 -> words 0,2 from xmm0 (0x4444, 0x2222), words 1,3 from xmm1 (0xCCCC, 0xAAAA).
+    assert res_bl.concrete_outputs["out"] == 0xAAAA2222CCCC4444

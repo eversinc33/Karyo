@@ -344,8 +344,9 @@ class TaintState {
   struct BuilderHolder;
   llvm::Value* assemble_bytes(const TaintedByte* slots, const uint8_t* concrete_bytes, uint32_t size);
   /// Simplifies instructions emitted strictly after `mark` using LLVM `InstructionSimplify`,
-  /// bounded XOR / wrapping add-sub linear cancellation, and straight-line CSE, erasing dead newly
-  /// emitted non-terminator instructions without ever invalidating pre-existing `TaintState` values.
+  /// constant-rotation fusion, bounded `KnownBits` bit-slice/Feistel peeling, bounded XOR / wrapping
+  /// add-sub linear cancellation, and straight-line CSE, erasing dead newly emitted non-terminator
+  /// instructions without invalidating pre-existing `TaintState` values.
   llvm::Value* simplify_online(llvm::Value* val, EmitMark mark, bool& emitted_new);
 
   Arch arch_;
@@ -441,6 +442,9 @@ struct StepperResult {
 StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMemory& mem, RegFile& regs, VA start_pc,
                                 const TraceStopSpec& stop, ObserverState* observer, TaintState* taint,
                                 StepperHooks* hooks = nullptr, const CpuidMap* cpuid = nullptr);
+
+/// Fuses chained constant-distance `@llvm.fshl`/`@llvm.fshr` rotations across all defined functions in `mod`.
+unsigned fuse_chained_rotations(llvm::Module& mod);
 
 }  // namespace karyo::trace_detail
 

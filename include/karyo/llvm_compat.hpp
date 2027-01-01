@@ -139,11 +139,11 @@ inline std::string get_target_triple_str(const llvm::Module& mod) {
 
 inline llvm::KnownBits compute_known_bits(const llvm::Value* v, const llvm::DataLayout& dl,
                                           llvm::AssumptionCache* ac = nullptr, const llvm::Instruction* cxt_i = nullptr,
-                                          const llvm::DominatorTree* dt = nullptr) {
+                                          const llvm::DominatorTree* dt = nullptr, unsigned depth = 0) {
 #if LLVM_VERSION_MAJOR >= 21
-  return llvm::computeKnownBits(v, dl, ac, cxt_i, dt);
+  return llvm::computeKnownBits(v, dl, ac, cxt_i, dt, /*UseInstrInfo=*/true, depth);
 #else
-  return llvm::computeKnownBits(v, dl, /*Depth=*/0, ac, cxt_i, dt);
+  return llvm::computeKnownBits(v, dl, depth, ac, cxt_i, dt);
 #endif
 }
 

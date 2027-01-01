@@ -47,6 +47,10 @@ bool is_fastfail_pcode_userop(llvm::StringRef userop_name, const PCodeOp& op);
 bool is_pure_pcode_userop(llvm::StringRef userop_name);
 /// Returns expected operand count (1..3) for recognized pure `CPUI_CALLOTHER` userops, or 0.
 unsigned pure_pcode_userop_arity(llvm::StringRef userop_name);
+/// Returns true iff `userop_name` is a recognized pure `CPUI_CALLOTHER` userop that supports
+/// lowering and concrete evaluation for the given operand byte widths (`arg_bytes`) and output width (`out_bytes`).
+bool pure_pcode_userop_supports_widths(llvm::StringRef userop_name, llvm::ArrayRef<uint32_t> arg_bytes,
+                                       uint32_t out_bytes);
 /// Lowers pure value-producing x86 SLEIGH `CPUI_CALLOTHER` userops into scalar integer LLVM IR.
 /// Returns `nullptr` if `userop_name` or the operand/result widths are not recognized.
 llvm::Value* try_lower_pure_pcode_userop(llvm::IRBuilder<>& builder, llvm::StringRef userop_name,

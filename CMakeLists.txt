@@ -305,6 +305,7 @@ add_library(karyo_trace_lifter STATIC
   src/trace/stepper.cpp
   src/trace/observers.cpp
   src/trace/taint_lift.cpp
+  src/trace/taint_simplify.cpp
   src/trace/concrete_oracle.cpp
 )
 target_link_libraries(karyo_trace_lifter

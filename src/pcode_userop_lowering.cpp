@@ -49,9 +49,11 @@ enum class PureUseropKind : uint8_t {
   PackedAbs1,  // unary (src)
   PackedAbs2,  // binary (dst_ignored, src)
   Pshufb,
-  MoveMask,       // arity 1 (VEX) or 2 (SSE: dst_ignored, src)
-  PackedExt,      // pmovsx* / pmovzx*: arity 1 (VEX) or 2 (SSE: dst_ignored, src)
-  PackedShufImm,  // pshufhw / pshuflw / vpshufd: arity 2 (VEX) or 3 (SSE)
+  MoveMask,        // arity 1 (VEX) or 2 (SSE: dst_ignored, src)
+  PackedExt,       // pmovsx* / pmovzx*: arity 1 (VEX) or 2 (SSE: dst_ignored, src)
+  PackedShufImm,   // pshufhw / pshuflw / vpshufd: arity 2 (VEX) or 3 (SSE)
+  PackedBlendImm,  // pblendw / vpblendd / blendps / blendpd: arity 3 (src1, src2, imm)
+  PackedBlendVar,  // pblendvb / blendvps / blendvpd: arity 3 (src1, src2, mask)
 };
 
 enum class ShufImmMode : uint8_t {
@@ -65,7 +67,8 @@ struct PureUseropInfo {
   PureUseropKind kind = PureUseropKind::None;
   unsigned arity = 0;
   unsigned lane_bits = 0;
-  unsigned aux_bits = 0;  // dst_lane_bits for PackedExt, or ShufImmMode for PackedShufImm
+  unsigned aux_bits =
+      0;  // dst_lane_bits for PackedExt, ShufImmMode for PackedShufImm, or repeat_per_128 for PackedBlendImm
   bool is_signed = false;
 };
 
@@ -215,6 +218,18 @@ PureUseropInfo classify_pure_pcode_userop(llvm::StringRef userop_name) {
   if (stem == "pshufd" && is_vex) {
     return {PureUseropKind::PackedShufImm, 2u, 32, static_cast<unsigned>(ShufImmMode::Dwords), false};
   }
+
+  // Packed immediate blend.
+  if (stem == "pblendw") return {PureUseropKind::PackedBlendImm, 3u, 16u, 1u, false};
+  if (stem == "pblendd") return {PureUseropKind::PackedBlendImm, 3u, 32u, 0u, false};
+  if (stem == "blendps") return {PureUseropKind::PackedBlendImm, 3u, 32u, 0u, false};
+  if (stem == "blendpd") return {PureUseropKind::PackedBlendImm, 3u, 64u, 0u, false};
+
+  // Packed variable-mask blend.
+  if (stem == "pblendvb") return {PureUseropKind::PackedBlendVar, 3u, 8u, 0u, false};
+  if (stem == "blendvps") return {PureUseropKind::PackedBlendVar, 3u, 32u, 0u, false};
+  if (stem == "blendvpd") return {PureUseropKind::PackedBlendVar, 3u, 64u, 0u, false};
+
   return {};
 }
 
@@ -708,10 +723,162 @@ llvm::Value* lower_packed_shuf_imm(llvm::IRBuilder<>& builder, llvm::Value* src,
   return acc;
 }
 
+llvm::Value* lower_packed_blend_imm(llvm::IRBuilder<>& builder, llvm::Value* src1, llvm::Value* src2,
+                                    llvm::Value* imm_val, unsigned lane_bits, bool repeat_per_128, uint32_t out_bytes) {
+  if (out_bytes != 16 && out_bytes != 32) return nullptr;
+  auto* ity = llvm::dyn_cast_or_null<llvm::IntegerType>(src1 ? src1->getType() : nullptr);
+  auto* imty = llvm::dyn_cast_or_null<llvm::IntegerType>(imm_val ? imm_val->getType() : nullptr);
+  if (!ity || !src2 || src2->getType() != ity || !imty || imty->getBitWidth() < 8u ||
+      ity->getBitWidth() != out_bytes * 8u) {
+    return nullptr;
+  }
+  const unsigned total_bits = ity->getBitWidth();
+  if (lane_bits == 0 || (total_bits % lane_bits) != 0) return nullptr;
+  const unsigned lanes = total_bits / lane_bits;
+  const unsigned lanes_per_128 = 128u / lane_bits;
+  if (repeat_per_128) {
+    if (lanes_per_128 == 0 || lanes_per_128 > 8u) return nullptr;
+  } else {
+    if (lanes > 8u) return nullptr;
+  }
+
+  auto* ci_imm = llvm::dyn_cast<llvm::ConstantInt>(imm_val);
+  auto* i1_ty = llvm::Type::getInt1Ty(builder.getContext());
+  llvm::Value* acc = nullptr;
+  for (unsigned j = 0; j < lanes; ++j) {
+    const unsigned bit_idx = repeat_per_128 ? (j % lanes_per_128) : j;
+    llvm::Value* lane1 = extract_lane(builder, src1, j, lane_bits);
+    llvm::Value* lane2 = extract_lane(builder, src2, j, lane_bits);
+    llvm::Value* chosen = nullptr;
+    if (ci_imm != nullptr) {
+      chosen = ci_imm->getValue()[bit_idx] ? lane2 : lane1;
+    } else {
+      llvm::Value* shifted =
+          (bit_idx == 0) ? imm_val : builder.CreateLShr(imm_val, llvm::ConstantInt::get(imty, bit_idx));
+      llvm::Value* bit = builder.CreateTrunc(shifted, i1_ty);
+      chosen = builder.CreateSelect(bit, lane2, lane1);
+    }
+    acc = insert_lane(builder, acc, chosen, j, lane_bits, ity);
+  }
+  return acc;
+}
+
+llvm::Value* lower_packed_blend_var(llvm::IRBuilder<>& builder, llvm::Value* src1, llvm::Value* src2, llvm::Value* mask,
+                                    unsigned lane_bits, uint32_t out_bytes) {
+  if (out_bytes != 16 && out_bytes != 32) return nullptr;
+  auto* ity = llvm::dyn_cast_or_null<llvm::IntegerType>(src1 ? src1->getType() : nullptr);
+  if (!ity || !src2 || src2->getType() != ity || !mask || mask->getType() != ity ||
+      ity->getBitWidth() != out_bytes * 8u) {
+    return nullptr;
+  }
+  const unsigned total_bits = ity->getBitWidth();
+  if (lane_bits == 0 || total_bits < lane_bits || (total_bits % lane_bits) != 0) return nullptr;
+  const unsigned lanes = total_bits / lane_bits;
+  auto* lane_ty = llvm::Type::getIntNTy(builder.getContext(), lane_bits);
+  llvm::Value* zero = llvm::ConstantInt::get(lane_ty, 0);
+  llvm::Value* acc = nullptr;
+  for (unsigned j = 0; j < lanes; ++j) {
+    llvm::Value* lane1 = extract_lane(builder, src1, j, lane_bits);
+    llvm::Value* lane2 = extract_lane(builder, src2, j, lane_bits);
+    llvm::Value* m = extract_lane(builder, mask, j, lane_bits);
+    llvm::Value* is_neg = builder.CreateICmpSLT(m, zero);
+    llvm::Value* chosen = builder.CreateSelect(is_neg, lane2, lane1);
+    acc = insert_lane(builder, acc, chosen, j, lane_bits, ity);
+  }
+  return acc;
+}
+
 }  // namespace
 
 unsigned pure_pcode_userop_arity(llvm::StringRef userop_name) {
   return classify_pure_pcode_userop(userop_name).arity;
+}
+
+bool pure_pcode_userop_supports_widths(llvm::StringRef userop_name, llvm::ArrayRef<uint32_t> arg_bytes,
+                                       uint32_t out_bytes) {
+  if (out_bytes == 0 || out_bytes > 64) return false;
+  const PureUseropInfo info = classify_pure_pcode_userop(userop_name);
+  if (info.kind == PureUseropKind::None || arg_bytes.size() != info.arity) return false;
+  for (uint32_t b : arg_bytes) {
+    if (b == 0 || b > 64) return false;
+  }
+
+  switch (info.kind) {
+    case PureUseropKind::MoveMask: {
+      const uint32_t src_sz = arg_bytes[info.arity - 1u];
+      const unsigned lb = info.lane_bits / 8u;
+      if (lb == 0 || (src_sz % lb) != 0) return false;
+      const unsigned lanes = src_sz / lb;
+      return lanes > 0 && lanes <= 64u && lanes <= out_bytes * 8u;
+    }
+    case PureUseropKind::PackedExt: {
+      const uint32_t src_sz = arg_bytes[info.arity - 1u];
+      const unsigned src_lb = info.lane_bits / 8u;
+      const unsigned dst_lb = info.aux_bits / 8u;
+      if (src_lb == 0 || dst_lb <= src_lb || (out_bytes % dst_lb) != 0) return false;
+      const unsigned out_lanes = out_bytes / dst_lb;
+      return src_sz >= out_lanes * src_lb;
+    }
+    case PureUseropKind::PackedShufImm: {
+      const uint32_t src_sz = arg_bytes[info.arity - 2u];
+      const uint32_t imm_sz = arg_bytes[info.arity - 1u];
+      return (out_bytes == 16 || out_bytes == 32) && src_sz == out_bytes && imm_sz >= 1u;
+    }
+    case PureUseropKind::PackedBlendImm: {
+      if ((out_bytes != 16 && out_bytes != 32) || arg_bytes[0] != out_bytes || arg_bytes[1] != out_bytes ||
+          arg_bytes[2] < 1u) {
+        return false;
+      }
+      const unsigned lb = info.lane_bits / 8u;
+      if (lb == 0 || (out_bytes % lb) != 0) return false;
+      if (info.aux_bits != 0) {
+        const unsigned lanes_per_128 = 16u / lb;
+        return lanes_per_128 > 0 && lanes_per_128 <= 8u;
+      }
+      return (out_bytes / lb) <= 8u;
+    }
+    default:
+      break;
+  }
+
+  for (uint32_t b : arg_bytes) {
+    if (b != out_bytes) return false;
+  }
+  const unsigned total_bits = out_bytes * 8u;
+  switch (info.kind) {
+    case PureUseropKind::SwapBytes:
+      return true;
+    case PureUseropKind::Pshufb:
+      return out_bytes == 8 || out_bytes == 16 || out_bytes == 32;
+    case PureUseropKind::PackedBlendVar:
+      return (out_bytes == 16 || out_bytes == 32) && info.lane_bits != 0 && total_bits >= info.lane_bits &&
+             (total_bits % info.lane_bits) == 0;
+    case PureUseropKind::PackedAbs1:
+    case PureUseropKind::PackedAbs2:
+      return info.lane_bits != 0 && total_bits >= info.lane_bits && (total_bits % info.lane_bits) == 0;
+    case PureUseropKind::PackedPackSigned:
+    case PureUseropKind::PackedPackUnsigned:
+    case PureUseropKind::PackedHAdd:
+    case PureUseropKind::PackedHSub:
+    case PureUseropKind::PackedHAddSatSigned:
+    case PureUseropKind::PackedHSubSatSigned:
+    case PureUseropKind::PackedUnpackLow:
+    case PureUseropKind::PackedUnpackHigh:
+      return (out_bytes == 8 || out_bytes == 16 || out_bytes == 32) && info.lane_bits != 0 &&
+             (total_bits % info.lane_bits) == 0;
+    case PureUseropKind::PackedMulEvenSigned:
+    case PureUseropKind::PackedMulEvenUnsigned:
+    case PureUseropKind::PackedSadBw:
+      return (total_bits % 64u) == 0;
+    case PureUseropKind::PackedMaddWd:
+      return (total_bits % 32u) == 0;
+    case PureUseropKind::PackedMaddUbsw:
+      return (total_bits % 16u) == 0;
+    case PureUseropKind::None:
+      return false;
+    default:
+      return info.lane_bits != 0 && total_bits >= info.lane_bits && (total_bits % info.lane_bits) == 0;
+  }
 }
 
 bool is_pure_pcode_userop(llvm::StringRef userop_name) {
@@ -735,6 +902,8 @@ llvm::Value* try_lower_pure_pcode_userop(llvm::IRBuilder<>& builder, llvm::Strin
     case PureUseropKind::PackedShufImm:
       return lower_packed_shuf_imm(builder, args[info.arity - 2u], args[info.arity - 1u], info.lane_bits,
                                    static_cast<ShufImmMode>(info.aux_bits), out_bytes);
+    case PureUseropKind::PackedBlendImm:
+      return lower_packed_blend_imm(builder, args[0], args[1], args[2], info.lane_bits, info.aux_bits != 0, out_bytes);
     default:
       break;
   }
@@ -752,6 +921,8 @@ llvm::Value* try_lower_pure_pcode_userop(llvm::IRBuilder<>& builder, llvm::Strin
       return lower_packed_abs(builder, args[1], info.lane_bits);
     case PureUseropKind::Pshufb:
       return lower_pshufb(builder, args[0], args[1], out_bytes);
+    case PureUseropKind::PackedBlendVar:
+      return lower_packed_blend_var(builder, args[0], args[1], args[2], info.lane_bits, out_bytes);
     case PureUseropKind::None:
       return nullptr;
     default:
@@ -770,7 +941,7 @@ bool eval_pure_pcode_userop(llvm::StringRef userop_name, const uint8_t* in0, uin
 
   uint8_t tmp[64]{};
 
-  // Width-changing userops (MoveMask, PackedExt, PackedShufImm).
+  // Width-changing userops (MoveMask, PackedExt, PackedShufImm, PackedBlendImm).
   if (info.kind == PureUseropKind::MoveMask) {
     const uint8_t* src = (info.arity == 1) ? in0 : in1;
     const uint8_t src_sz = (info.arity == 1) ? in0_sz : in1_sz;
@@ -828,10 +999,32 @@ bool eval_pure_pcode_userop(llvm::StringRef userop_name, const uint8_t* in0, uin
     std::memcpy(out, tmp, out_sz);
     return true;
   }
+  if (info.kind == PureUseropKind::PackedBlendImm) {
+    if (in0_sz != out_sz || in1_sz != out_sz || (out_sz != 16 && out_sz != 32)) return false;
+    const unsigned lb = info.lane_bits / 8u;
+    if (lb == 0 || (out_sz % lb) != 0) return false;
+    const unsigned lanes = out_sz / lb;
+    const unsigned lanes_per_128 = 16u / lb;
+    const bool repeat_per_128 = (info.aux_bits != 0);
+    if (repeat_per_128) {
+      if (lanes_per_128 == 0 || lanes_per_128 > 8u) return false;
+    } else {
+      if (lanes > 8u) return false;
+    }
+    const uint8_t imm8 = in2[0];
+    for (unsigned j = 0; j < lanes; ++j) {
+      const unsigned bit_idx = repeat_per_128 ? (j % lanes_per_128) : j;
+      const uint8_t* src = ((imm8 >> bit_idx) & 1u) != 0 ? in1 : in0;
+      write_lane_u64(tmp, j * lb, lb, read_lane_u64(src, j * lb, lb));
+    }
+    std::memcpy(out, tmp, out_sz);
+    return true;
+  }
 
   // Same-width ops.
   if (in0_sz != out_sz) return false;
-  if (info.arity == 2 && in1_sz != out_sz) return false;
+  if (info.arity >= 2 && in1_sz != out_sz) return false;
+  if (info.arity >= 3 && in2_sz != out_sz) return false;
 
   const unsigned lb = info.lane_bits / 8u;
 
@@ -1084,6 +1277,18 @@ bool eval_pure_pcode_userop(llvm::StringRef userop_name, const uint8_t* in0, uin
           const uint8_t ctrl = in1[base + bi];
           tmp[base + bi] = (ctrl & 0x80u) ? 0u : in0[base + (ctrl & mask)];
         }
+      }
+      std::memcpy(out, tmp, out_sz);
+      return true;
+    }
+    case PureUseropKind::PackedBlendVar: {
+      if (out_sz != 16 && out_sz != 32) return false;
+      if (lb == 0 || (out_sz % lb) != 0) return false;
+      const unsigned lanes = out_sz / lb;
+      for (unsigned j = 0; j < lanes; ++j) {
+        const bool take_src2 = (in2[(j + 1u) * lb - 1u] & 0x80u) != 0;
+        const uint8_t* src = take_src2 ? in1 : in0;
+        write_lane_u64(tmp, j * lb, lb, read_lane_u64(src, j * lb, lb));
       }
       std::memcpy(out, tmp, out_sz);
       return true;

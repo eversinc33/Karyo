@@ -1847,11 +1847,21 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
           for (size_t k = 1; k < op.inputs.size(); ++k) {
             uargs.push_back(materialize_for_symbolic(read_vn_with_uprov(op.inputs[k])));
           }
-          const unsigned pure_arity = pure_pcode_userop_arity(uname);
-          bool pure_widths_ok = (op.output.has_value() && pure_arity != 0 && uargs.size() == pure_arity);
-          for (unsigned ai = 0; pure_widths_ok && ai < pure_arity; ++ai) {
-            if (ctx_.graph.bits(uargs[ai]) != op.output->size * 8u) pure_widths_ok = false;
+          llvm::SmallVector<uint32_t, 4> uarg_bytes;
+          bool all_byte_aligned = op.output.has_value();
+          if (all_byte_aligned) {
+            uarg_bytes.reserve(uargs.size());
+            for (ValueId ua : uargs) {
+              const unsigned bits = ctx_.graph.bits(ua);
+              if (bits == 0 || (bits % 8u) != 0) {
+                all_byte_aligned = false;
+                break;
+              }
+              uarg_bytes.push_back(bits / 8u);
+            }
           }
+          const bool pure_widths_ok =
+              all_byte_aligned && pure_pcode_userop_supports_widths(uname, uarg_bytes, op.output->size);
           bool any_uarg_stk = false;
           if (ctx_.env.opts().fresh_stack) {
             for (ValueId ua : uargs) {

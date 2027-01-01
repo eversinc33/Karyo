@@ -32,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -325,10 +326,80 @@ std::unordered_set<karyo::VA> parse_va_set(nb::handle obj, const char* what) {
 std::map<std::string, uint64_t> parse_reg_map(nb::handle obj) {
   std::map<std::string, uint64_t> out;
   if (!obj || obj.is_none()) return out;
-  for (auto [k, v] : nb::cast<nb::dict>(obj)) {
-    out[nb::cast<std::string>(k)] = py_to_u64_mask(v);
+  nb::dict d = nb::cast<nb::dict>(obj);
+
+  std::unordered_set<std::string> explicit_lower;
+  explicit_lower.reserve(d.size());
+  for (auto [k, v] : d) {
+    (void)v;
+    std::string key = nb::cast<std::string>(k);
+    std::transform(key.begin(), key.end(), key.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    explicit_lower.insert(std::move(key));
+  }
+
+  auto is_xmm_base = [](const std::string& low) -> bool {
+    if (low.rfind("xmm", 0) != 0) return false;
+    const size_t suffix_len = low.size() - 3;
+    if (suffix_len < 1 || suffix_len > 2) return false;
+    if (suffix_len == 2 && low[3] == '0') return false;
+    int idx = 0;
+    for (size_t i = 3; i < low.size(); ++i) {
+      const char c = low[i];
+      if (c < '0' || c > '9') return false;
+      idx = idx * 10 + (c - '0');
+    }
+    return idx >= 0 && idx <= 15;
+  };
+
+  nb::int_ zero(0);
+  nb::int_ shift64(64);
+
+  for (auto [k, v] : d) {
+    std::string name = nb::cast<std::string>(k);
+    std::string low = name;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    if (is_xmm_base(low) && PyLong_Check(v.ptr()) && !PyBool_Check(v.ptr())) {
+      int non_neg = PyObject_RichCompareBool(v.ptr(), zero.ptr(), Py_GE);
+      if (non_neg < 0) throw nb::python_error();
+      out[name] = py_to_u64_mask(v);
+      if (non_neg == 1 && explicit_lower.count(low + "_hi") == 0) {
+        PyObject* hi_raw = PyNumber_Rshift(v.ptr(), shift64.ptr());
+        if (!hi_raw) throw nb::python_error();
+        nb::object hi_obj = nb::steal<nb::object>(hi_raw);
+        uint64_t hi = py_to_u64_mask(hi_obj);
+        if (hi != 0) {
+          out[low + "_hi"] = hi;
+        }
+      }
+      continue;
+    }
+
+    out[std::move(name)] = py_to_u64_mask(v);
   }
   return out;
+}
+
+void merge_reg_map_ci(std::map<std::string, uint64_t>& dst, const std::map<std::string, uint64_t>& src) {
+  auto to_lower = [](const std::string& s) {
+    std::string low = s;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return low;
+  };
+  for (const auto& [k, v] : src) {
+    const std::string k_low = to_lower(k);
+    for (auto it = dst.begin(); it != dst.end();) {
+      if (to_lower(it->first) == k_low && it->first != k) {
+        it = dst.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    dst[k] = v;
+  }
 }
 
 karyo::CpuidMap parse_cpuid_map(nb::handle obj, const char* name) {
@@ -1739,7 +1810,9 @@ NB_MODULE(_karyo_native, m) {
   nb::class_<karyo::EmulationOptions>(m, "EmulationOptions", nb::type_slots(emu_opts_gc_slots),
                                       nb::is_weak_referenceable())
       .def(nb::init<>())
-      .def_rw("initial_regs", &karyo::EmulationOptions::initial_regs)
+      .def_prop_rw(
+          "initial_regs", [](const karyo::EmulationOptions& o) { return o.initial_regs; },
+          [](karyo::EmulationOptions& o, nb::handle v) { o.initial_regs = parse_reg_map(v); })
       .def_rw("stack_args", &karyo::EmulationOptions::stack_args)
       .def_rw("stop_va", &karyo::EmulationOptions::stop_va)
       .def_rw("max_insns", &karyo::EmulationOptions::max_insns)
@@ -3292,7 +3365,9 @@ NB_MODULE(_karyo_native, m) {
           "arch", [](const karyo::TraceSnapshot& s) { return std::string(karyo::arch_name(s.arch)); },
           [](karyo::TraceSnapshot& s, const std::string& a) { s.arch = parse_arch(a); })
       .def_rw("entry_pc", &karyo::TraceSnapshot::entry_pc)
-      .def_rw("regs", &karyo::TraceSnapshot::regs)
+      .def_prop_rw(
+          "regs", [](const karyo::TraceSnapshot& s) { return s.regs; },
+          [](karyo::TraceSnapshot& s, nb::handle v) { s.regs = parse_reg_map(v); })
       .def_rw("memory", &karyo::TraceSnapshot::memory)
       .def_rw("tags", &karyo::TraceSnapshot::tags)
       .def_prop_rw(
@@ -3967,7 +4042,7 @@ NB_MODULE(_karyo_native, m) {
               opts.max_bp_hits = max_bp_hits;
             }
             if (!regs.is_none()) {
-              for (const auto& [k, v] : parse_reg_map(regs)) opts.initial_regs[k] = v;
+              merge_reg_map_ci(opts.initial_regs, parse_reg_map(regs));
             }
             if (stop_va.has_value()) opts.stop_va = stop_va;
             if (snaps) opts.snapshot_ranges.insert(opts.snapshot_ranges.end(), snaps->begin(), snaps->end());

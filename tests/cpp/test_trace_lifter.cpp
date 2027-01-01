@@ -4,6 +4,7 @@
 #include <karyo/intrinsics.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/overlay.hpp>
+#include <karyo/pcode_lowering.hpp>
 #include <karyo/pe_image.hpp>
 #include <karyo/project.hpp>
 #include <karyo/smt_engine.hpp>
@@ -1657,6 +1658,418 @@ TEST(TraceLifter, PcHooksInObserveOracleAndLiftTraceWithTaintDiscipline) {
     EXPECT_FALSE(rdf.ok);
     EXPECT_EQ(rdf.stop_reason, "unsupported");
     EXPECT_NE(rdf.error.find("tainted eflags"), std::string::npos) << rdf.error;
+  }
+}
+
+TEST(TraceLifter, Sse41AndAvx2BlendUseropsDifferentialAndGuards) {
+  TraceLifter lifter(Arch::X86_64);
+
+  // 1) Differential verification against Unicorn for SSE4.1 immediate and variable blends:
+  //    pblendw, pblendvb, blendps, blendpd, blendvps, blendvpd.
+  struct BlendCase {
+    const char* name;
+    std::vector<uint8_t> insn;
+  };
+  const std::vector<BlendCase> sse_cases = {
+      {"pblendw_aa", {0x66, 0x0F, 0x3A, 0x0E, 0xC1, 0xAA}},  // pblendw xmm0, xmm1, 0xaa
+      {"pblendw_55", {0x66, 0x0F, 0x3A, 0x0E, 0xC1, 0x55}},  // pblendw xmm0, xmm1, 0x55
+      {"pblendvb", {0x66, 0x0F, 0x38, 0x10, 0xCA}},          // pblendvb xmm1, xmm2, <xmm0>
+      {"blendps_05", {0x66, 0x0F, 0x3A, 0x0C, 0xC1, 0x05}},  // blendps xmm0, xmm1, 0x5
+      {"blendpd_01", {0x66, 0x0F, 0x3A, 0x0D, 0xC1, 0x01}},  // blendpd xmm0, xmm1, 0x1
+      {"blendpd_02", {0x66, 0x0F, 0x3A, 0x0D, 0xC1, 0x02}},  // blendpd xmm0, xmm1, 0x2
+      {"blendvps", {0x66, 0x0F, 0x38, 0x14, 0xCA}},          // blendvps xmm1, xmm2, <xmm0>
+      {"blendvpd", {0x66, 0x0F, 0x38, 0x15, 0xCA}},          // blendvpd xmm1, xmm2, <xmm0>
+  };
+
+  for (const auto& bc : sse_cases) {
+    // Result is in xmm0 for imm blends and xmm1 for var blends; store into [rdi] and read low/high qwords into rax/rdx.
+    const bool res_in_xmm1 = (std::string(bc.name).find('v') != std::string::npos);
+    std::vector<uint8_t> code = bc.insn;
+    if (res_in_xmm1) {
+      // movdqu [rdi], xmm1
+      code.insert(code.end(), {0xF3, 0x0F, 0x7F, 0x0F});
+    } else {
+      // movdqu [rdi], xmm0
+      code.insert(code.end(), {0xF3, 0x0F, 0x7F, 0x07});
+    }
+    // mov rax, [rdi]; mov rdx, [rdi + 8]; ret
+    code.insert(code.end(), {0x48, 0x8B, 0x07, 0x48, 0x8B, 0x57, 0x08, 0xC3});
+
+    constexpr VA kOutBuf = 0x140020000ULL;
+    const std::map<std::string, uint64_t> init_regs = {
+        {"rdi", kOutBuf},
+        {"xmm0", 0x80017F0281037E04ULL},
+        {"xmm0_hi", 0x0580067F820708FFULL},
+        {"xmm1", 0x1112131415161718ULL},
+        {"xmm1_hi", 0x2122232425262728ULL},
+        {"xmm2", 0xA1A2A3A4A5A6A7A8ULL},
+        {"xmm2_hi", 0xB1B2B3B4B5B6B7B8ULL},
+    };
+
+    auto ws_dir = std::filesystem::temp_directory_path() / (std::string("karyo_test_blend_") + bc.name);
+    std::filesystem::remove_all(ws_dir);
+    auto proj = Project::from_raw_code(Arch::X86_64, 0x140000000ULL, kCodeBase, code, ws_dir.string());
+    OverlayMap ov = proj->image().clone_overlay();
+    ov.add_region(kOutBuf, std::vector<uint8_t>(16, 0), MemoryMutability::Mutable, "out");
+
+    EmulationOptions eopts;
+    eopts.initial_regs = init_regs;
+    eopts.stop_va = kCodeBase + code.size() - 1;
+    eopts.max_insns = 32;
+    auto eres = proj->emulate_function(kCodeBase, &ov, eopts);
+    ASSERT_TRUE(eres.halted_cleanly) << bc.name << ": " << eres.error;
+
+    TraceSnapshot snap;
+    snap.arch = Arch::X86_64;
+    snap.entry_pc = kCodeBase;
+    snap.regs = init_regs;
+    snap.regs["rsp"] = kStackInit;
+    snap.memory = ov;
+    snap.memory.add_region(kStackBase, std::vector<uint8_t>(0x8000, 0), MemoryMutability::Mutable, "stack");
+
+    TraceLiftOptions lopts;
+    lopts.injects.push_back(InjectSpec{"a", InjectKind::Reg, "xmm1", 0, 64, init_regs.at("xmm1"), false});
+    lopts.captures.push_back(CaptureSpec{"lo", CaptureKind::Reg, "rax", 0, 64});
+    lopts.captures.push_back(CaptureSpec{"hi", CaptureKind::Reg, "rdx", 0, 64});
+    lopts.stop = TraceStopSpec{32, {kCodeBase + code.size() - 1}, 1, std::nullopt, 1};
+    lopts.optimize_ir = true;
+    auto lr = lifter.lift_trace(snap, lopts);
+    ASSERT_TRUE(lr.ok) << bc.name << ": " << lr.error;
+    EXPECT_EQ(lr.concrete_outputs.at("lo"), eres.final_regs.at("rax")) << bc.name;
+    EXPECT_EQ(lr.concrete_outputs.at("hi"), eres.final_regs.at("rdx")) << bc.name;
+
+    auto ev = eval_trace_slice(*lr.module, {init_regs.at("xmm1")});
+    ASSERT_TRUE(ev.ok && !ev.trapped) << bc.name << ": " << ev.error;
+    EXPECT_EQ(ev.outputs[0], eres.final_regs.at("rax")) << bc.name;
+    EXPECT_EQ(ev.outputs[1], eres.final_regs.at("rdx")) << bc.name;
+
+    proj.reset();
+    std::filesystem::remove_all(ws_dir);
+  }
+
+  // 2) Direct concrete + IR lowering equivalence for 256-bit AVX2 blend userops:
+  //    `vpblendw_avx2` repeats imm8 per 128-bit lane; `vpblendd_avx2`/`vblendps_avx`/`vblendpd_avx`
+  //    use flat imm8 bits across all 256 bits; `vpblendvb_avx2`/`vblendvps_avx`/`vblendvpd_avx` use MSB per lane.
+  {
+    uint8_t s1[32]{};
+    uint8_t s2[32]{};
+    uint8_t mask[32]{};
+    for (uint8_t i = 0; i < 32; ++i) {
+      s1[i] = static_cast<uint8_t>(0x10u + i);
+      s2[i] = static_cast<uint8_t>(0xA0u + i);
+      mask[i] = (i % 3 == 0) ? 0x80u : 0x7Fu;
+    }
+
+    // vpblendw_avx2 with imm8 = 0xA5 (binary 10100101): words 0,2,5,7 from s2 in BOTH 128-bit halves.
+    uint8_t imm_w = 0xA5u;
+    uint8_t out_w[32]{};
+    ASSERT_TRUE(eval_pure_pcode_userop("vpblendw_avx2", s1, 32, s2, 32, out_w, 32, &imm_w, 1));
+    for (unsigned half = 0; half < 2; ++half) {
+      for (unsigned w = 0; w < 8; ++w) {
+        const uint8_t* exp = ((imm_w >> w) & 1u) ? s2 : s1;
+        const unsigned off = half * 16 + w * 2;
+        EXPECT_EQ(out_w[off], exp[off]);
+        EXPECT_EQ(out_w[off + 1], exp[off + 1]);
+      }
+    }
+
+    // vpblendd_avx2 with imm8 = 0xC3 (binary 11000011): dwords 0,1,6,7 from s2 (NOT repeated per 128-bit half!).
+    uint8_t imm_d = 0xC3u;
+    uint8_t out_d[32]{};
+    ASSERT_TRUE(eval_pure_pcode_userop("vpblendd_avx2", s1, 32, s2, 32, out_d, 32, &imm_d, 1));
+    for (unsigned d = 0; d < 8; ++d) {
+      const uint8_t* exp = ((imm_d >> d) & 1u) ? s2 : s1;
+      for (unsigned b = 0; b < 4; ++b) {
+        EXPECT_EQ(out_d[d * 4 + b], exp[d * 4 + b]);
+      }
+    }
+
+    // vpblendvb_avx2: byte i comes from s2 iff (mask[i] & 0x80) != 0.
+    uint8_t out_vb[32]{};
+    ASSERT_TRUE(eval_pure_pcode_userop("vpblendvb_avx2", s1, 32, s2, 32, out_vb, 32, mask, 32));
+    for (unsigned i = 0; i < 32; ++i) {
+      EXPECT_EQ(out_vb[i], (mask[i] & 0x80u) ? s2[i] : s1[i]);
+    }
+
+    // vblendvpd_avx: qword q comes from s2 iff (mask[q*8+7] & 0x80) != 0.
+    uint8_t out_vpd[32]{};
+    ASSERT_TRUE(eval_pure_pcode_userop("vblendvpd_avx", s1, 32, s2, 32, out_vpd, 32, mask, 32));
+    for (unsigned q = 0; q < 4; ++q) {
+      const uint8_t* exp = (mask[q * 8 + 7] & 0x80u) ? s2 : s1;
+      for (unsigned b = 0; b < 8; ++b) {
+        EXPECT_EQ(out_vpd[q * 8 + b], exp[q * 8 + b]);
+      }
+    }
+
+    // Fail-closed negative guards: unsupported widths, mismatched widths, and missing/empty imm.
+    EXPECT_FALSE(eval_pure_pcode_userop("pblendw", s1, 8, s2, 8, out_w, 8, &imm_w, 1));
+    EXPECT_FALSE(eval_pure_pcode_userop("pblendw", s1, 16, s2, 16, out_w, 16, &imm_w, 0));
+    EXPECT_FALSE(eval_pure_pcode_userop("pblendvb", s1, 16, s2, 16, out_vb, 16, mask, 8));
+    EXPECT_FALSE(eval_pure_pcode_userop("vpblendw_avx2", s1, 16, s2, 32, out_w, 32, &imm_w, 1));
+
+    // Shared width-support predicate matches all width-changing & same-width pure userops.
+    EXPECT_TRUE(pure_pcode_userop_supports_widths("pblendw", {16, 16, 8}, 16));
+    EXPECT_TRUE(pure_pcode_userop_supports_widths("vpblendw_avx2", {32, 32, 1}, 32));
+    EXPECT_TRUE(pure_pcode_userop_supports_widths("vpblendd_avx2", {32, 32, 1}, 32));
+    EXPECT_TRUE(pure_pcode_userop_supports_widths("pblendvb", {16, 16, 16}, 16));
+    EXPECT_TRUE(pure_pcode_userop_supports_widths("pmovmskb", {4, 16}, 4));
+    EXPECT_TRUE(pure_pcode_userop_supports_widths("vpmovmskb_avx", {16}, 4));
+    EXPECT_TRUE(pure_pcode_userop_supports_widths("vpshufd_avx", {16, 1}, 16));
+    EXPECT_FALSE(pure_pcode_userop_supports_widths("pblendw", {8, 8, 1}, 8));
+    EXPECT_FALSE(pure_pcode_userop_supports_widths("pblendw", {16, 16}, 16));
+    EXPECT_FALSE(pure_pcode_userop_supports_widths("pblendvb", {16, 16, 8}, 16));
+  }
+
+  // 3) Sibling propagation: karyo_concolic lowers width-changing `pblendw` as PureUserop
+  //    without degrading to an opaque `@karyo.x86.userop` call.
+  {
+    const std::vector<uint8_t> code = {
+        0x66, 0x0F, 0x3A, 0x0E, 0xC1, 0xAA,  // pblendw xmm0, xmm1, 0xaa
+        0x66, 0x48, 0x0F, 0x7E, 0xC0,        // movq rax, xmm0
+        0xC3,                                // ret
+    };
+    const auto ws_dir = std::filesystem::temp_directory_path() / "karyo_test_concolic_pblendw";
+    std::filesystem::remove_all(ws_dir);
+    auto proj = Project::from_raw_code(Arch::X86_64, 0x140000000ULL, kCodeBase, code, ws_dir.string());
+    ConcolicOptions cfg;
+    cfg.entry_va = kCodeBase;
+    cfg.initial_regs = {{"xmm0", 0x1111222233334444ULL}, {"xmm1", 0xAAAABBBBCCCCDDDDULL}};
+    auto cres = proj->explore_concolic(cfg);
+    ASSERT_NE(cres.module, nullptr);
+    const std::string ir_text = cres.module->to_ir_string();
+    EXPECT_EQ(ir_text.find("karyo.x86.userop"), std::string::npos) << ir_text;
+    proj.reset();
+    std::filesystem::remove_all(ws_dir);
+  }
+}
+
+TEST(TraceLifter, OnlineRotationFusionFeistelMulPeelingAndPostOptGuards) {
+  TraceLifter lifter(Arch::X86_64);
+
+  // 1) 200-round loop of complementary rotations (`rol rax, 13; rol rax, 51`) cancels online to `%x`
+  //    without post-opt InstCombine and stays within a tiny `max_tainted_ops` budget.
+  {
+    const std::vector<uint8_t> rot_loop = {
+        0x48, 0xC1, 0xC0, 0x0D,  // rol rax, 13
+        0x48, 0xC1, 0xC0, 0x33,  // rol rax, 51
+        0x48, 0xFF, 0xC9,        // dec rcx
+        0x75, 0xF3,              // jnz -13
+        0xC3,                    // ret
+    };
+    auto snap = make_raw_x64_snapshot(rot_loop, {{"rax", 0x123456789ABCDEF0ULL}, {"rcx", 200ULL}});
+    TraceLiftOptions opts;
+    opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 0x123456789ABCDEF0ULL, false});
+    opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rax", 0, 64});
+    opts.stop = TraceStopSpec{4000, {kCodeBase + rot_loop.size() - 1}, 1, std::nullopt, 1};
+    opts.optimize_ir = false;
+    opts.max_tainted_ops = 16;
+    auto lr = lifter.lift_trace(snap, opts);
+    ASSERT_TRUE(lr.ok) << lr.error;
+    EXPECT_LE(lr.stats.tainted_ops_emitted, 16u);
+    auto ev = eval_trace_slice(*lr.module, {0xFEDCBA9876543210ULL});
+    ASSERT_TRUE(ev.ok && !ev.trapped) << ev.error;
+    EXPECT_EQ(ev.outputs[0], 0xFEDCBA9876543210ULL);
+  }
+
+  // 2) Chained rotations (`rol 13; rol 17; ror 5` -> `fshl(..., 25)`, and `rol 42; rol 43; rol 43` -> `%x`).
+  {
+    const std::vector<uint8_t> rot_chain = {
+        0x48, 0xC1, 0xC0, 0x0D,  // rol rax, 13
+        0x48, 0xC1, 0xC0, 0x11,  // rol rax, 17
+        0x48, 0xC1, 0xC8, 0x05,  // ror rax, 5
+        0xC3,
+    };
+    auto snap = make_raw_x64_snapshot(rot_chain, {{"rax", 0x0123456789ABCDEFULL}});
+    TraceLiftOptions opts;
+    opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 0x0123456789ABCDEFULL, false});
+    opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rax", 0, 64});
+    opts.stop = TraceStopSpec{32, {kCodeBase + rot_chain.size() - 1}, 1, std::nullopt, 1};
+    opts.optimize_ir = true;
+    auto lr = lifter.lift_trace(snap, opts);
+    ASSERT_TRUE(lr.ok) << lr.error;
+    const std::string ir = lr.module->to_ir_string();
+    EXPECT_NE(ir.find("@llvm.fshl.i64(i64 %x, i64 %x, i64 25)"), std::string::npos) << ir;
+    const uint64_t inp = 0xDEADBEEFCAFEBABEULL;
+    auto ev = eval_trace_slice(*lr.module, {inp});
+    ASSERT_TRUE(ev.ok && !ev.trapped) << ev.error;
+    EXPECT_EQ(ev.outputs[0], (inp << 25) | (inp >> 39));
+  }
+  {
+    // 42 + 43 + 43 = 128 == 0 (mod 64) with intervening add/sub masks so post-instcombine fusion also gets exercised.
+    const std::vector<uint8_t> rot128 = {
+        0x48, 0xC1, 0xC0, 0x2A,  // rol rax, 42
+        0x48, 0xC1, 0xC0, 0x2B,  // rol rax, 43
+        0x48, 0xC1, 0xC0, 0x2B,  // rol rax, 43
+        0xC3,
+    };
+    auto snap = make_raw_x64_snapshot(rot128, {{"rax", 0x0123456789ABCDEFULL}});
+    TraceLiftOptions opts;
+    opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 0x0123456789ABCDEFULL, false});
+    opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rax", 0, 64});
+    opts.stop = TraceStopSpec{32, {kCodeBase + rot128.size() - 1}, 1, std::nullopt, 1};
+    opts.optimize_ir = true;
+    auto lr = lifter.lift_trace(snap, opts);
+    ASSERT_TRUE(lr.ok) << lr.error;
+    EXPECT_NE(lr.module->to_ir_string().find("ret i64 %x"), std::string::npos) << lr.module->to_ir_string();
+  }
+
+  // 3) High-half Feistel involution (`x ^= ((x >> 32) + 5)^2 >> 32`, repeated twice) cancels online to `%x`.
+  {
+    const std::vector<uint8_t> round = {
+        0x48, 0x89, 0xC2,        // mov rdx, rax
+        0x48, 0xC1, 0xEA, 0x20,  // shr rdx, 32
+        0x48, 0x83, 0xC2, 0x05,  // add rdx, 5
+        0x48, 0x0F, 0xAF, 0xD2,  // imul rdx, rdx
+        0x48, 0xC1, 0xEA, 0x20,  // shr rdx, 32
+        0x48, 0x31, 0xD0,        // xor rax, rdx
+    };
+    std::vector<uint8_t> code = round;
+    code.insert(code.end(), round.begin(), round.end());
+    code.insert(code.end(), {0xEB, 0x00, 0xC3});
+    auto snap = make_raw_x64_snapshot(code, {{"rax", 0x1122334455667788ULL}});
+    TraceLiftOptions opts;
+    opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 0x1122334455667788ULL, false});
+    opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rax", 0, 64});
+    opts.stop = TraceStopSpec{64, {kCodeBase + code.size() - 1}, 1, std::nullopt, 1};
+    opts.optimize_ir = true;
+    opts.max_tainted_ops = 16;
+    auto lr = lifter.lift_trace(snap, opts);
+    ASSERT_TRUE(lr.ok) << lr.error;
+    EXPECT_NE(lr.module->to_ir_string().find("ret i64 %x"), std::string::npos) << lr.module->to_ir_string();
+  }
+
+  // 4) Low-half additive Feistel involution (`x += ((x & 0xFFFFFFFF) + 7) << 32; x -= ...`) cancels online to `%x`.
+  {
+    const std::vector<uint8_t> add_feistel = {
+        0x89, 0xC2,              // mov edx, eax
+        0x48, 0x83, 0xC2, 0x07,  // add rdx, 7
+        0x48, 0xC1, 0xE2, 0x20,  // shl rdx, 32
+        0x48, 0x01, 0xD0,        // add rax, rdx
+        0x89, 0xC2,              // mov edx, eax
+        0x48, 0x83, 0xC2, 0x07,  // add rdx, 7
+        0x48, 0xC1, 0xE2, 0x20,  // shl rdx, 32
+        0x48, 0x29, 0xD0,        // sub rax, rdx
+        0xEB, 0x00, 0xC3,
+    };
+    auto snap = make_raw_x64_snapshot(add_feistel, {{"rax", 0xABCDEF0123456789ULL}});
+    TraceLiftOptions opts;
+    opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 0xABCDEF0123456789ULL, false});
+    opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rax", 0, 64});
+    opts.stop = TraceStopSpec{64, {kCodeBase + add_feistel.size() - 1}, 1, std::nullopt, 1};
+    opts.optimize_ir = true;
+    opts.max_tainted_ops = 16;
+    auto lr = lifter.lift_trace(snap, opts);
+    ASSERT_TRUE(lr.ok) << lr.error;
+    EXPECT_NE(lr.module->to_ir_string().find("ret i64 %x"), std::string::npos) << lr.module->to_ir_string();
+  }
+
+  // 5) Feistel `mul`-by-`odd<<k` involution (`t = ((x + 0x13)^2 * (0x9E3779B9 << 32)); x ^= t`, repeated twice)
+  //    peels irrelevant high bits through `add` + `mul(z, z)` + `mul(..., C)` and cancels online to `%x`!
+  {
+    // mov rdx, rax
+    // add rdx, 0x13
+    // imul rdx, rdx
+    // mov r8, 0x9E3779B900000000
+    // imul rdx, r8
+    // xor rax, rdx
+    const std::vector<uint8_t> mul_round = {
+        0x48, 0x89, 0xC2,                                            // mov rdx, rax
+        0x48, 0x83, 0xC2, 0x13,                                      // add rdx, 0x13
+        0x48, 0x0F, 0xAF, 0xD2,                                      // imul rdx, rdx
+        0x49, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xB9, 0x79, 0x37, 0x9E,  // mov r8, 0x9E3779B900000000
+        0x49, 0x0F, 0xAF, 0xD0,                                      // imul rdx, r8
+        0x48, 0x31, 0xD0,                                            // xor rax, rdx
+    };
+    std::vector<uint8_t> code = mul_round;
+    code.insert(code.end(), mul_round.begin(), mul_round.end());
+    code.insert(code.end(), {0xEB, 0x00, 0xC3});
+    auto snap = make_raw_x64_snapshot(code, {{"rax", 0xCAFEBABE12345678ULL}});
+    TraceLiftOptions opts;
+    opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 0xCAFEBABE12345678ULL, false});
+    opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rax", 0, 64});
+    opts.stop = TraceStopSpec{64, {kCodeBase + code.size() - 1}, 1, std::nullopt, 1};
+    opts.optimize_ir = true;
+    opts.max_tainted_ops = 24;
+    auto lr = lifter.lift_trace(snap, opts);
+    ASSERT_TRUE(lr.ok) << lr.error;
+    EXPECT_NE(lr.module->to_ir_string().find("ret i64 %x"), std::string::npos) << lr.module->to_ir_string();
+  }
+
+  // 6) Adversarial negative soundness guards:
+  //    (a) `lshr(add(x, y >> 32), 32)` MUST NOT strip `y >> 32` (low-half carry affects bit 32).
+  {
+    const std::vector<uint8_t> carry_code = {
+        0x48, 0x89, 0xF2, 0x48, 0xC1, 0xEA, 0x20, 0x48, 0x01, 0xD0, 0x48, 0xC1, 0xE8, 0x20, 0xC3,
+    };
+    auto snap = make_raw_x64_snapshot(carry_code, {{"rax", 0x00000000FFFFFFFFULL}, {"rsi", 0x0000000100000000ULL}});
+    TraceLiftOptions opts;
+    opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 0x00000000FFFFFFFFULL, false});
+    opts.injects.push_back(InjectSpec{"y", InjectKind::Reg, "rsi", 0, 64, 0x0000000100000000ULL, false});
+    opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rax", 0, 64});
+    opts.stop = TraceStopSpec{32, {kCodeBase + carry_code.size() - 1}, 1, std::nullopt, 1};
+    opts.optimize_ir = false;
+    auto lr = lifter.lift_trace(snap, opts);
+    ASSERT_TRUE(lr.ok) << lr.error;
+    auto ev = eval_trace_slice(*lr.module, {0x00000000FFFFFFFFULL, 0x0000000100000000ULL});
+    ASSERT_TRUE(ev.ok && !ev.trapped) << ev.error;
+    EXPECT_EQ(ev.outputs[0], 1ULL);
+  }
+  //    (b) `mul(x ^ (y << 30), 3 << 31)`: ctz(C)=31 -> lo_bits=33, while y<<30 only has 30 trailing zeros (< 33);
+  //        bits 30..32 of (y << 30) DO affect bits 61..63 of the product and MUST NOT be stripped!
+  {
+    // shl rsi, 30; xor rax, rsi; mov r8, 0x0000000180000000 (3 << 31); imul rax, r8; ret
+    const std::vector<uint8_t> boundary_mul = {
+        0x48, 0xC1, 0xE6, 0x1E,                                      // shl rsi, 30
+        0x48, 0x31, 0xF0,                                            // xor rax, rsi
+        0x49, 0xB8, 0x00, 0x00, 0x00, 0x80, 0x01, 0x00, 0x00, 0x00,  // mov r8, 3 << 31
+        0x49, 0x0F, 0xAF, 0xC0,                                      // imul rax, r8
+        0xC3,
+    };
+    auto snap = make_raw_x64_snapshot(boundary_mul, {{"rax", 0x11ULL}, {"rsi", 0x5ULL}});
+    TraceLiftOptions opts;
+    opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 0x11ULL, false});
+    opts.injects.push_back(InjectSpec{"y", InjectKind::Reg, "rsi", 0, 64, 0x5ULL, false});
+    opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rax", 0, 64});
+    opts.stop = TraceStopSpec{32, {kCodeBase + boundary_mul.size() - 1}, 1, std::nullopt, 1};
+    opts.optimize_ir = true;
+    auto lr = lifter.lift_trace(snap, opts);
+    ASSERT_TRUE(lr.ok) << lr.error;
+    for (uint64_t yv : {0ULL, 1ULL, 5ULL, 7ULL}) {
+      const uint64_t xv = 0x12345678ULL;
+      const uint64_t expected = (xv ^ (yv << 30)) * (3ULL << 31);
+      auto ev = eval_trace_slice(*lr.module, {xv, yv});
+      ASSERT_TRUE(ev.ok && !ev.trapped) << ev.error;
+      EXPECT_EQ(ev.outputs[0], expected) << "yv=" << yv;
+    }
+  }
+  //    (c) `mul(lshr(x ^ (y << 32), 1), 3 << 32)`: `lshr` shifts bit 32 into bit 31 (demanded low 32 bits),
+  //        so `peel_low_bits` MUST NOT recurse into `lshr`!
+  {
+    // shl rsi, 32; xor rax, rsi; shr rax, 1; mov r8, 0x0000000300000000; imul rax, r8; ret
+    const std::vector<uint8_t> lshr_mul = {
+        0x48, 0xC1, 0xE6, 0x20,                                      // shl rsi, 32
+        0x48, 0x31, 0xF0,                                            // xor rax, rsi
+        0x48, 0xD1, 0xE8,                                            // shr rax, 1
+        0x49, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,  // mov r8, 3 << 32
+        0x49, 0x0F, 0xAF, 0xC0,                                      // imul rax, r8
+        0xC3,
+    };
+    auto snap = make_raw_x64_snapshot(lshr_mul, {{"rax", 0x22ULL}, {"rsi", 0x1ULL}});
+    TraceLiftOptions opts;
+    opts.injects.push_back(InjectSpec{"x", InjectKind::Reg, "rax", 0, 64, 0x22ULL, false});
+    opts.injects.push_back(InjectSpec{"y", InjectKind::Reg, "rsi", 0, 64, 0x1ULL, false});
+    opts.captures.push_back(CaptureSpec{"out", CaptureKind::Reg, "rax", 0, 64});
+    opts.stop = TraceStopSpec{32, {kCodeBase + lshr_mul.size() - 1}, 1, std::nullopt, 1};
+    opts.optimize_ir = true;
+    auto lr = lifter.lift_trace(snap, opts);
+    ASSERT_TRUE(lr.ok) << lr.error;
+    for (uint64_t yv : {0ULL, 1ULL, 3ULL}) {
+      const uint64_t xv = 0x10203040ULL;
+      const uint64_t expected = ((xv ^ (yv << 32)) >> 1) * (3ULL << 32);
+      auto ev = eval_trace_slice(*lr.module, {xv, yv});
+      ASSERT_TRUE(ev.ok && !ev.trapped) << ev.error;
+      EXPECT_EQ(ev.outputs[0], expected) << "yv=" << yv;
+    }
   }
 }
 
