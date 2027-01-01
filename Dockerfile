@@ -35,6 +35,16 @@ RUN mkdir -p /opt/lief \
 COPY devtools/install-bitwuzla.sh /tmp/install-bitwuzla.sh
 RUN bash /tmp/install-bitwuzla.sh /opt/bitwuzla && rm -f /tmp/install-bitwuzla.sh
 
+# Install Unicorn 2.1.4 (Ubuntu 24.04 ships 2.0.1 which lacks rdrand & PC-sync fixes required by Karyo v0.3.0)
+RUN apt-get update && apt-get install -y --no-install-recommends p7zip-full \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/unicorn \
+    && curl -fsSL https://github.com/unicorn-engine/unicorn/releases/download/2.1.4/ubuntu-cmake-shared-x64.7z -o /tmp/unicorn.7z \
+    && 7z x /tmp/unicorn.7z -o/opt/unicorn 'include/*' 'lib/*' -y >/dev/null \
+    && rm -f /tmp/unicorn.7z \
+    && cp -a /opt/unicorn/lib/libunicorn.so* /usr/local/lib/ \
+    && ldconfig
+
 WORKDIR /opt/karyo
 COPY . /opt/karyo
 
@@ -67,6 +77,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /opt/bitwuzla/lib /opt/bitwuzla/lib
+COPY --from=builder /opt/unicorn/lib/libunicorn.so* /usr/local/lib/
+RUN ldconfig
 COPY --from=builder /opt/karyo/build/python /opt/karyo/build/python
 COPY --from=builder /opt/karyo/python /opt/karyo/python
 COPY --from=builder /opt/karyo/third_party/sleigh/specs /opt/karyo/third_party/sleigh/specs
