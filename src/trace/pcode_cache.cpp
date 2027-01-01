@@ -122,6 +122,18 @@ TraceSnapshot TraceSnapshot::from_emulation(const PEImage& image, const Emulatio
   return snap;
 }
 
+TraceSnapshot TraceSnapshot::from_ttd(const TtdStateSnapshot& ttd_snap) {
+  TraceSnapshot snap;
+  snap.arch = ttd_snap.arch;
+  snap.entry_pc = ttd_snap.entry_pc;
+  snap.regs = ttd_snap.regs;
+  snap.memory = ttd_snap.memory.clone();
+  snap.cpuid = ttd_snap.cpuid;
+  snap.bp_hits = ttd_snap.bp_hits;
+  snap.tags["ttd_step"] = ttd_snap.step;
+  return snap;
+}
+
 // ---------------------------------------------------------------------------
 // PCodeTraceCache & PCodeTraceCache::Impl
 // ---------------------------------------------------------------------------

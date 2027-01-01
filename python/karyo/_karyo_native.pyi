@@ -132,6 +132,7 @@ class PcHookContext:
     arch: Final[str]
     pc: Final[int]
     hit_count: Final[int]
+    step: Final[int]
     def read_reg(self, name: str) -> int: ...
     def write_reg(self, name: str, value: int) -> None: ...
     def read_mem(self, va: int, size: int) -> bytes: ...
@@ -165,6 +166,69 @@ class PcHookSpec:
     ) -> PcHookSpec: ...
 
 
+class Win32EnvConfig:
+    command_line: str
+    module_name: str
+    stdin_bytes: bytes
+    env_vars: Dict[str, str]
+    virtual_files: Dict[str, bytes]
+    enable_seh_veh: bool
+    max_exceptions: int
+    record_api_calls: bool
+    max_api_calls: int
+    tick_base: int
+    process_id: int
+    thread_id: int
+    allow_dynamic_virtual_alloc: bool
+    max_dynamic_alloc_bytes: int
+    def __init__(
+        self,
+        command_line: str = "target.exe",
+        module_name: str = "target.exe",
+        stdin_bytes: Optional[bytes] = None,
+        env_vars: Optional[Dict[str, str]] = None,
+        virtual_files: Optional[Dict[str, bytes]] = None,
+        enable_seh_veh: bool = True,
+        max_exceptions: int = 64,
+        record_api_calls: bool = True,
+        max_api_calls: int = 16384,
+        tick_base: int = 100000,
+        process_id: int = 0x1004,
+        thread_id: int = 0x1008,
+        allow_dynamic_virtual_alloc: bool = True,
+        max_dynamic_alloc_bytes: int = 67108864,
+    ) -> None: ...
+
+
+class Win32CallEvent:
+    step: Final[int]
+    call_site_va: Final[int]
+    api_va: Final[int]
+    dll: Final[str]
+    name: Final[str]
+    args: Final[List[int]]
+    ret_val: Final[int]
+    handled: Final[bool]
+
+
+class Win32ExceptionEvent:
+    step: Final[int]
+    code: Final[int]
+    exception_address: Final[int]
+    fault_address: Final[int]
+    access_type: Final[int]
+    handler_va: Final[int]
+    handled: Final[bool]
+    kind: Final[str]
+
+
+class Win32DynamicRegion:
+    va: Final[int]
+    size: Final[int]
+    perm: Final[str]
+    is_guard: Final[bool]
+
+
 class EmulationOptions:
     initial_regs: Dict[str, int]
     stack_args: List[int]
@@ -192,6 +256,7 @@ class EmulationOptions:
     cpuid: Dict[Union[int, Tuple[int, int]], Tuple[int, int, int, int]]
     protect_ranges: List[Tuple[int, int, str]]
     pc_hooks: Any
+    win32_env: Optional[Union[bool, Win32EnvConfig]]
     def __init__(self) -> None: ...
 
 
@@ -209,6 +274,12 @@ class EmulationResult:
     mem_writes: Final[List[MemWriteEvent]]
     mem_reads: Final[List[MemReadEvent]]
     bp_hits: Final[List[BreakpointHit]]
+    api_calls: Final[List[Win32CallEvent]]
+    exceptions: Final[List[Win32ExceptionEvent]]
+    dynamic_regions: Final[List[Win32DynamicRegion]]
+    stdout_bytes: Final[bytes]
+    stderr_bytes: Final[bytes]
+    exit_code: Final[Optional[int]]
     error: Final[str]
     def apply_snapshots(self, overlay: Any, const: bool = True, label: str = "emu_snap") -> None: ...
 
@@ -1091,6 +1162,71 @@ class TraceLiftResult:
     observations: Final[TraceObservationReport]
 
 
+class TtdMemEvent:
+    step: Final[int]
+    pc: Final[int]
+    addr: Final[int]
+    size: Final[int]
+    old_value: Final[int]
+    new_value: Final[int]
+    is_write: Final[bool]
+    from_host_hook: Final[bool]
+    regs: Final[Dict[str, int]]
+
+
+class TtdPcEvent:
+    step: Final[int]
+    pc: Final[int]
+    regs: Final[Dict[str, int]]
+
+
+class TtdStateSnapshot:
+    arch: Final[str]
+    step: Final[int]
+    entry_pc: Final[int]
+    regs: Final[Dict[str, int]]
+    memory: Final[OverlayMap]
+    cpuid: Final[Dict[Any, Any]]
+    bp_hits: Final[Tuple[BreakpointHit, ...]]
+
+
+class TtdReplayHookSummary:
+    step: Final[int]
+    pc: Final[int]
+    next_pc: Final[int]
+    step_advance: Final[int]
+    is_exception: Final[bool]
+    is_redirect: Final[bool]
+    is_nondet_insn: Final[bool]
+    label: Final[str]
+    reg_writes: Final[Dict[str, int]]
+    mem_writes: Final[List[Tuple[int, bytes]]]
+
+
+class TtdForkOptions:
+    reg_overrides: Dict[str, int]
+    mem_overrides: Dict[int, bytes]
+    stop_va: Optional[int]
+    max_insns: Optional[int]
+    checkpoint_interval: Optional[int]
+    pc_hooks: Any
+    replace_pc_hooks: bool
+    win32_env: Optional[Union[bool, Win32EnvConfig]]
+    def __init__(self) -> None: ...
+
+
+class TtdRecordOptions:
+    emu: EmulationOptions
+    checkpoint_interval: int
+    max_memory_mb: int
+    concrete_tsc_base: int
+    concrete_tsc_stride: int
+    rdrand_seed: int
+    compress_checkpoints: bool
+    index_reads: bool
+    def __init__(self) -> None: ...
+
+
 class TraceSnapshot:
     arch: str
     entry_pc: int
@@ -1105,6 +1241,139 @@ class TraceSnapshot:
     def from_emulation(
         project: Project, emu: EmulationResult, base_overlay: Optional[OverlayMap] = None
     ) -> TraceSnapshot: ...
+    @staticmethod
+    def from_ttd(ttd_snap: TtdStateSnapshot) -> TraceSnapshot: ...
+
+
+class TtdSession:
+    arch: Final[str]
+    entry_pc: Final[int]
+    final_pc: Final[int]
+    total_steps: Final[int]
+    current_step: Final[int]
+    checkpoint_count: Final[int]
+    checkpoint_bytes: Final[int]
+    halted_cleanly: Final[bool]
+    hit_insn_limit: Final[bool]
+    halted_at_noreturn: Final[bool]
+    stop_reason: Final[str]
+    error: Final[str]
+    exit_code: Final[Optional[int]]
+    stdout_bytes: Final[bytes]
+    stderr_bytes: Final[bytes]
+    api_calls: Final[List[Win32CallEvent]]
+    exceptions: Final[List[Win32ExceptionEvent]]
+    bp_hits: Final[List[BreakpointHit]]
+    def seek(self, step: int) -> bool: ...
+    def step_forward(self, n: int = 1) -> bool: ...
+    def step_back(self, n: int = 1) -> bool: ...
+    def regs(self) -> Dict[str, int]: ...
+    def regs_at(self, step: int) -> Dict[str, int]: ...
+    def read_mem(self, va: int, size: int, step: Optional[int] = None) -> Optional[bytes]: ...
+    def state_snapshot_at(self, step: Optional[int] = None) -> TtdStateSnapshot: ...
+    def snapshot_at(self, step: Optional[int] = None) -> TraceSnapshot: ...
+    def find_bytes(
+        self,
+        pattern: bytes,
+        step: Optional[int] = None,
+        start_va: Optional[int] = None,
+        end_va: Optional[int] = None,
+        max_hits: int = 4096,
+    ) -> List[int]: ...
+    def find_pattern(
+        self,
+        pattern: str,
+        step: Optional[int] = None,
+        start_va: Optional[int] = None,
+        end_va: Optional[int] = None,
+        max_hits: int = 4096,
+    ) -> List[int]: ...
+    def write_history(
+        self,
+        va: int,
+        size: int = 1,
+        start_step: int = 0,
+        end_step: Optional[int] = None,
+        limit: int = 1024,
+        capture_regs: bool = False,
+    ) -> List[TtdMemEvent]: ...
+    def last_write(
+        self,
+        va: int,
+        size: int = 1,
+        before_step: Optional[int] = None,
+        capture_regs: bool = True,
+    ) -> Optional[TtdMemEvent]: ...
+    def next_write(
+        self,
+        va: int,
+        size: int = 1,
+        after_step: Optional[int] = None,
+        capture_regs: bool = True,
+    ) -> Optional[TtdMemEvent]: ...
+    def read_history(
+        self,
+        va: int,
+        size: int = 1,
+        start_step: int = 0,
+        end_step: Optional[int] = None,
+        limit: int = 1024,
+        capture_regs: bool = False,
+    ) -> List[TtdMemEvent]: ...
+    def last_read(
+        self,
+        va: int,
+        size: int = 1,
+        before_step: Optional[int] = None,
+        capture_regs: bool = True,
+    ) -> Optional[TtdMemEvent]: ...
+    def next_read(
+        self,
+        va: int,
+        size: int = 1,
+        after_step: Optional[int] = None,
+        capture_regs: bool = True,
+    ) -> Optional[TtdMemEvent]: ...
+    def pc_hits(
+        self,
+        pc: int,
+        start_step: int = 0,
+        end_step: Optional[int] = None,
+        limit: int = 1024,
+        capture_regs: bool = False,
+    ) -> List[TtdPcEvent]: ...
+    def prev_hit(
+        self,
+        pc: int,
+        before_step: Optional[int] = None,
+        capture_regs: bool = True,
+    ) -> Optional[TtdPcEvent]: ...
+    def next_hit(
+        self,
+        pc: int,
+        after_step: Optional[int] = None,
+        capture_regs: bool = True,
+    ) -> Optional[TtdPcEvent]: ...
+    def calls(
+        self,
+        api_name: str = "",
+        start_step: int = 0,
+        end_step: Optional[int] = None,
+    ) -> List[Win32CallEvent]: ...
+    def replay_events_in_range(
+        self, start_step: int, end_step: int
+    ) -> List[TtdReplayHookSummary]: ...
+    def fork_at(
+        self,
+        step: Optional[int] = None,
+        regs: Optional[Dict[str, int]] = None,
+        mem: Optional[Dict[int, bytes]] = None,
+        stop_va: Optional[int] = None,
+        max_insns: Optional[int] = None,
+        checkpoint_interval: Optional[int] = None,
+        pc_hooks: Any = None,
+        win32_env: Optional[Union[bool, Win32EnvConfig]] = None,
+    ) -> TtdSession: ...
 
 
 class PCodeTraceCache:
@@ -1292,7 +1561,37 @@ class Project:
         break_on_pc_hits: Optional[Sequence[Any]] = None,
         stack_size: Optional[int] = None,
         pc_hooks: Any = None,
+        win32_env: Optional[Union[bool, Win32EnvConfig]] = None,
     ) -> EmulationResult: ...
+    def record_ttd(
+        self,
+        va: int,
+        overlay: Optional[OverlayMap] = None,
+        regs: Optional[Dict[str, int]] = None,
+        stop_va: Optional[int] = None,
+        max_insns: int = 2000000,
+        stack_args: Optional[Sequence[int]] = None,
+        stub_iat: bool = False,
+        map_teb_peb: bool = True,
+        stack_base_override: Optional[int] = None,
+        stack_size: Optional[int] = None,
+        break_on_pcs: Optional[Sequence[int]] = None,
+        break_on_pc_hits: Optional[Sequence[Any]] = None,
+        watch_pcs: Optional[Sequence[int]] = None,
+        max_bp_hits: int = 256,
+        input_case: Any = None,
+        cpuid: Optional[Dict[Union[int, Tuple[int, int]], Sequence[int]]] = None,
+        protect_ranges: Optional[Sequence[Tuple[int, int, str]]] = None,
+        pc_hooks: Any = None,
+        win32_env: Optional[Union[bool, Win32EnvConfig]] = None,
+        checkpoint_interval: int = 50000,
+        max_memory_mb: int = 512,
+        concrete_tsc_base: int = 16777216,
+        concrete_tsc_stride: int = 100,
+        rdrand_seed: int = 0x517CC1B727220A95,
+        compress_checkpoints: bool = True,
+        index_reads: bool = False,
+    ) -> TtdSession: ...
     def capture_trace_snapshot(
         self,
         va: int,
@@ -1315,6 +1614,7 @@ class Project:
         options: Optional[EmulationOptions] = None,
         stack_size: Optional[int] = None,
         pc_hooks: Any = None,
+        win32_env: Optional[Union[bool, Win32EnvConfig]] = None,
     ) -> TraceSnapshot: ...
     def trace_observe(
         self,

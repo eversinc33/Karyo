@@ -18,7 +18,9 @@
 #include <karyo/project.hpp>
 #include <karyo/smt_engine.hpp>
 #include <karyo/trace_lifter.hpp>
+#include <karyo/ttd.hpp>
 #include <karyo/win32_abi_db.hpp>
+#include <karyo/win32_env.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -501,6 +503,55 @@ nb::dict cpuid_map_to_py_dict(const karyo::CpuidMap& cpuid) {
   return out;
 }
 
+std::map<std::string, std::vector<uint8_t>> parse_virtual_files(nb::handle obj) {
+  std::map<std::string, std::vector<uint8_t>> out;
+  if (!obj || obj.is_none()) return out;
+  if (!nb::isinstance<nb::dict>(obj)) {
+    throw nb::type_error("virtual_files must be a dict mapping path (str) -> bytes");
+  }
+  for (auto [k, v] : nb::cast<nb::dict>(obj)) {
+    out[cast_or_type_error<std::string>(k, "virtual_files keys must be str")] = from_py_bytes(v);
+  }
+  return out;
+}
+
+nb::dict virtual_files_to_py_dict(const std::map<std::string, std::vector<uint8_t>>& files) {
+  nb::dict d;
+  for (const auto& [k, v] : files)
+    d[py_str_lossy(k)] = to_py_bytes(v);
+  return d;
+}
+
+std::map<karyo::VA, std::vector<uint8_t>> parse_mem_overrides(nb::handle obj) {
+  std::map<karyo::VA, std::vector<uint8_t>> out;
+  if (!obj || obj.is_none()) return out;
+  if (!nb::isinstance<nb::dict>(obj)) {
+    throw nb::type_error("mem overrides must be a dict mapping VA (int) -> bytes");
+  }
+  for (auto [k, v] : nb::cast<nb::dict>(obj)) {
+    out[py_to_va(k, "mem override keys must be int VA")] = from_py_bytes(v);
+  }
+  return out;
+}
+
+nb::dict mem_overrides_to_py_dict(const std::map<karyo::VA, std::vector<uint8_t>>& mem) {
+  nb::dict d;
+  for (const auto& [va, bytes] : mem)
+    d[nb::cast(va)] = to_py_bytes(bytes);
+  return d;
+}
+
+std::optional<karyo::Win32EnvConfig> parse_win32_env_opt(nb::handle obj) {
+  if (!obj || obj.is_none()) return std::nullopt;
+  if (PyBool_Check(obj.ptr())) {
+    return (obj.ptr() == Py_True) ? std::optional<karyo::Win32EnvConfig>(karyo::Win32EnvConfig{}) : std::nullopt;
+  }
+  if (nb::isinstance<karyo::Win32EnvConfig>(obj)) {
+    return nb::cast<karyo::Win32EnvConfig>(obj);
+  }
+  throw nb::type_error("win32_env must be Win32EnvConfig, bool, or None");
+}
+
 std::string mem_perm_to_string(karyo::MemPerm perm) {
   std::string out;
   out += karyo::has_perm(perm, karyo::MemPerm::Read) ? 'r' : '-';
@@ -820,7 +871,7 @@ int visit_pc_hook_spec(const karyo::PcHookSpec& spec, visitproc visit, void* arg
 void clear_pc_hook_spec(karyo::PcHookSpec& spec) {
   auto owner = std::move(spec.callback_owner);
   spec.callback = nullptr;
-  if (owner) {
+  if (owner && owner.use_count() == 1) {
     if (auto* slot = static_cast<PyCallbackSlot*>(owner.get())) slot->reset();
   }
 }
@@ -874,7 +925,10 @@ int concrete_oracle_clear(PyObject* self) {
   }
   oracle->clear_pc_hooks();
   for (auto& o : owners) {
-    if (auto* slot = static_cast<PyCallbackSlot*>(o.get())) slot->reset();
+    auto cur = std::move(o);
+    if (cur && cur.use_count() == 1) {
+      if (auto* slot = static_cast<PyCallbackSlot*>(cur.get())) slot->reset();
+    }
   }
   return 0;
 }
@@ -897,9 +951,71 @@ PyType_Slot trace_lift_opts_gc_slots[] = {
     {0, nullptr},
 };
 
+int ttd_record_opts_traverse(PyObject* self, visitproc visit, void* arg) {
+  Py_VISIT(Py_TYPE(self));
+  if (!nb::inst_ready(self)) return 0;
+  for (const auto& h : nb::inst_ptr<karyo::TtdRecordOptions>(self)->emu.pc_hooks) {
+    if (int rc = visit_pc_hook_spec(h, visit, arg); rc != 0) return rc;
+  }
+  return 0;
+}
+
+int ttd_record_opts_clear(PyObject* self) {
+  if (!nb::inst_ready(self)) return 0;
+  auto hooks = std::move(nb::inst_ptr<karyo::TtdRecordOptions>(self)->emu.pc_hooks);
+  for (auto& h : hooks)
+    clear_pc_hook_spec(h);
+  return 0;
+}
+
+int ttd_session_traverse(PyObject* self, visitproc visit, void* arg) {
+  Py_VISIT(Py_TYPE(self));
+  if (!nb::inst_ready(self)) return 0;
+  auto* session = nb::inst_ptr<karyo::TtdSession>(self);
+  for (const auto& h : session->recorded_pc_hooks()) {
+    if (int rc = visit_pc_hook_spec(h, visit, arg); rc != 0) return rc;
+  }
+  return 0;
+}
+
+int ttd_session_clear(PyObject* self) {
+  if (!nb::inst_ready(self)) return 0;
+  auto* session = nb::inst_ptr<karyo::TtdSession>(self);
+  std::vector<std::shared_ptr<void>> owners;
+  for (const auto& h : session->recorded_pc_hooks()) {
+    if (h.callback_owner) owners.push_back(h.callback_owner);
+  }
+  session->clear_recorded_pc_hooks();
+  for (auto& o : owners) {
+    auto cur = std::move(o);
+    if (cur && cur.use_count() == 1) {
+      if (auto* slot = static_cast<PyCallbackSlot*>(cur.get())) slot->reset();
+    }
+  }
+  return 0;
+}
+
+PyType_Slot ttd_session_gc_slots[] = {
+    {Py_tp_traverse, reinterpret_cast<void*>(ttd_session_traverse)},
+    {Py_tp_clear, reinterpret_cast<void*>(ttd_session_clear)},
+    {0, nullptr},
+};
+
 PyType_Slot concrete_oracle_gc_slots[] = {
     {Py_tp_traverse, reinterpret_cast<void*>(concrete_oracle_traverse)},
     {Py_tp_clear, reinterpret_cast<void*>(concrete_oracle_clear)},
+    {0, nullptr},
+};
+
+PyType_Slot ttd_fork_opts_gc_slots[] = {
+    {Py_tp_traverse, reinterpret_cast<void*>(pc_hook_vec_traverse<karyo::TtdForkOptions>)},
+    {Py_tp_clear, reinterpret_cast<void*>(pc_hook_vec_clear<karyo::TtdForkOptions>)},
+    {0, nullptr},
+};
+
+PyType_Slot ttd_record_opts_gc_slots[] = {
+    {Py_tp_traverse, reinterpret_cast<void*>(ttd_record_opts_traverse)},
+    {Py_tp_clear, reinterpret_cast<void*>(ttd_record_opts_clear)},
     {0, nullptr},
 };
 
@@ -1490,6 +1606,7 @@ NB_MODULE(_karyo_native, m) {
       .def_prop_ro("arch", [](const PyPcHookContextProxy& p) { return std::string(karyo::arch_name(p.live().arch())); })
       .def_prop_ro("pc", [](const PyPcHookContextProxy& p) { return p.live().pc(); })
       .def_prop_ro("hit_count", [](const PyPcHookContextProxy& p) { return p.live().hit_count(); })
+      .def_prop_ro("step", [](const PyPcHookContextProxy& p) { return p.live().step(); })
       .def(
           "read_reg", [](const PyPcHookContextProxy& p, const std::string& name) { return p.live().read_reg(name); },
           nb::arg("name"))
@@ -1542,6 +1659,83 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("pc"), nb::arg("ret_value") = std::nullopt, nb::arg("pop_bytes") = 0,
           nb::arg("allow_tainted_inputs") = false);
 
+  nb::class_<karyo::Win32EnvConfig>(m, "Win32EnvConfig")
+      .def(
+          "__init__",
+          [](karyo::Win32EnvConfig* self, std::string command_line, std::string module_name, nb::object stdin_bytes,
+             std::optional<std::map<std::string, std::string>> env_vars, nb::object virtual_files, bool enable_seh_veh,
+             uint32_t max_exceptions, bool record_api_calls, size_t max_api_calls, uint64_t tick_base,
+             uint32_t process_id, uint32_t thread_id, bool allow_dynamic_virtual_alloc,
+             size_t max_dynamic_alloc_bytes) {
+            new (self) karyo::Win32EnvConfig{};
+            self->command_line = std::move(command_line);
+            self->module_name = std::move(module_name);
+            if (!stdin_bytes.is_none()) self->stdin_bytes = from_py_bytes(stdin_bytes);
+            if (env_vars) self->env_vars = std::move(*env_vars);
+            if (!virtual_files.is_none()) self->virtual_files = parse_virtual_files(virtual_files);
+            self->enable_seh_veh = enable_seh_veh;
+            self->max_exceptions = max_exceptions;
+            self->record_api_calls = record_api_calls;
+            self->max_api_calls = max_api_calls;
+            self->tick_base = tick_base;
+            self->process_id = process_id;
+            self->thread_id = thread_id;
+            self->allow_dynamic_virtual_alloc = allow_dynamic_virtual_alloc;
+            self->max_dynamic_alloc_bytes = max_dynamic_alloc_bytes;
+          },
+          nb::arg("command_line") = "target.exe", nb::arg("module_name") = "target.exe",
+          nb::arg("stdin_bytes") = nb::none(), nb::arg("env_vars") = std::nullopt,
+          nb::arg("virtual_files") = nb::none(), nb::arg("enable_seh_veh") = true, nb::arg("max_exceptions") = 64,
+          nb::arg("record_api_calls") = true, nb::arg("max_api_calls") = 16384, nb::arg("tick_base") = 100000,
+          nb::arg("process_id") = 0x1004, nb::arg("thread_id") = 0x1008, nb::arg("allow_dynamic_virtual_alloc") = true,
+          nb::arg("max_dynamic_alloc_bytes") = size_t{64} << 20)
+      .def_rw("command_line", &karyo::Win32EnvConfig::command_line)
+      .def_rw("module_name", &karyo::Win32EnvConfig::module_name)
+      .def_prop_rw(
+          "stdin_bytes", [](const karyo::Win32EnvConfig& c) { return to_py_bytes(c.stdin_bytes); },
+          [](karyo::Win32EnvConfig& c, nb::handle v) {
+            c.stdin_bytes = (!v || v.is_none()) ? std::vector<uint8_t>{} : from_py_bytes(v);
+          })
+      .def_rw("env_vars", &karyo::Win32EnvConfig::env_vars)
+      .def_prop_rw(
+          "virtual_files", [](const karyo::Win32EnvConfig& c) { return virtual_files_to_py_dict(c.virtual_files); },
+          [](karyo::Win32EnvConfig& c, nb::handle v) { c.virtual_files = parse_virtual_files(v); })
+      .def_rw("enable_seh_veh", &karyo::Win32EnvConfig::enable_seh_veh)
+      .def_rw("max_exceptions", &karyo::Win32EnvConfig::max_exceptions)
+      .def_rw("record_api_calls", &karyo::Win32EnvConfig::record_api_calls)
+      .def_rw("max_api_calls", &karyo::Win32EnvConfig::max_api_calls)
+      .def_rw("tick_base", &karyo::Win32EnvConfig::tick_base)
+      .def_rw("process_id", &karyo::Win32EnvConfig::process_id)
+      .def_rw("thread_id", &karyo::Win32EnvConfig::thread_id)
+      .def_rw("allow_dynamic_virtual_alloc", &karyo::Win32EnvConfig::allow_dynamic_virtual_alloc)
+      .def_rw("max_dynamic_alloc_bytes", &karyo::Win32EnvConfig::max_dynamic_alloc_bytes);
+
+  nb::class_<karyo::Win32CallEvent>(m, "Win32CallEvent")
+      .def_ro("step", &karyo::Win32CallEvent::step)
+      .def_ro("call_site_va", &karyo::Win32CallEvent::call_site_va)
+      .def_ro("api_va", &karyo::Win32CallEvent::api_va)
+      .def_prop_ro("dll", [](const karyo::Win32CallEvent& e) { return py_str_lossy(e.dll); })
+      .def_prop_ro("name", [](const karyo::Win32CallEvent& e) { return py_str_lossy(e.name); })
+      .def_ro("args", &karyo::Win32CallEvent::args)
+      .def_ro("ret_val", &karyo::Win32CallEvent::ret_val)
+      .def_ro("handled", &karyo::Win32CallEvent::handled);
+
+  nb::class_<karyo::Win32ExceptionEvent>(m, "Win32ExceptionEvent")
+      .def_ro("step", &karyo::Win32ExceptionEvent::step)
+      .def_ro("code", &karyo::Win32ExceptionEvent::code)
+      .def_ro("exception_address", &karyo::Win32ExceptionEvent::exception_address)
+      .def_ro("fault_address", &karyo::Win32ExceptionEvent::fault_address)
+      .def_ro("access_type", &karyo::Win32ExceptionEvent::access_type)
+      .def_ro("handler_va", &karyo::Win32ExceptionEvent::handler_va)
+      .def_ro("handled", &karyo::Win32ExceptionEvent::handled)
+      .def_ro("kind", &karyo::Win32ExceptionEvent::kind);
+
+  nb::class_<karyo::Win32DynamicRegion>(m, "Win32DynamicRegion")
+      .def_ro("va", &karyo::Win32DynamicRegion::va)
+      .def_ro("size", &karyo::Win32DynamicRegion::size)
+      .def_prop_ro("perm", [](const karyo::Win32DynamicRegion& r) { return mem_perm_to_string(r.perm); })
+      .def_ro("is_guard", &karyo::Win32DynamicRegion::is_guard);
+
   nb::class_<karyo::EmulationOptions>(m, "EmulationOptions", nb::type_slots(emu_opts_gc_slots),
                                       nb::is_weak_referenceable())
       .def(nb::init<>())
@@ -1583,7 +1777,11 @@ NB_MODULE(_karyo_native, m) {
           [](karyo::EmulationOptions& o, nb::handle v) { o.protect_ranges = parse_protect_ranges(v); })
       .def_prop_rw(
           "pc_hooks", [](const karyo::EmulationOptions& o) { return clone_pc_hooks_for_py(o.pc_hooks); },
-          [](karyo::EmulationOptions& o, nb::handle v) { o.pc_hooks = parse_pc_hooks(v); });
+          [](karyo::EmulationOptions& o, nb::handle v) { o.pc_hooks = parse_pc_hooks(v); })
+      .def_prop_rw(
+          "win32_env",
+          [](const karyo::EmulationOptions& o) -> std::optional<karyo::Win32EnvConfig> { return o.win32_env; },
+          [](karyo::EmulationOptions& o, nb::handle v) { o.win32_env = parse_win32_env_opt(v); });
 
   nb::class_<karyo::EmulationResult>(m, "EmulationResult")
       .def_ro("halted_cleanly", &karyo::EmulationResult::halted_cleanly)
@@ -1605,6 +1803,12 @@ NB_MODULE(_karyo_native, m) {
       .def_ro("mem_writes", &karyo::EmulationResult::mem_writes)
       .def_ro("mem_reads", &karyo::EmulationResult::mem_reads)
       .def_ro("bp_hits", &karyo::EmulationResult::bp_hits)
+      .def_ro("api_calls", &karyo::EmulationResult::api_calls)
+      .def_ro("exceptions", &karyo::EmulationResult::exceptions)
+      .def_ro("dynamic_regions", &karyo::EmulationResult::dynamic_regions)
+      .def_prop_ro("stdout_bytes", [](const karyo::EmulationResult& r) { return to_py_bytes(r.stdout_bytes); })
+      .def_prop_ro("stderr_bytes", [](const karyo::EmulationResult& r) { return to_py_bytes(r.stderr_bytes); })
+      .def_ro("exit_code", &karyo::EmulationResult::exit_code)
       .def_ro("error", &karyo::EmulationResult::error)
       .def(
           "apply_snapshots",
@@ -3004,6 +3208,84 @@ NB_MODULE(_karyo_native, m) {
       .def_ro("stats", &NativeTraceLiftResult::stats)
       .def_ro("observations", &NativeTraceLiftResult::observations);
 
+  nb::class_<karyo::TtdMemEvent>(m, "TtdMemEvent")
+      .def_ro("step", &karyo::TtdMemEvent::step)
+      .def_ro("pc", &karyo::TtdMemEvent::pc)
+      .def_ro("addr", &karyo::TtdMemEvent::addr)
+      .def_ro("size", &karyo::TtdMemEvent::size)
+      .def_ro("old_value", &karyo::TtdMemEvent::old_value)
+      .def_ro("new_value", &karyo::TtdMemEvent::new_value)
+      .def_ro("is_write", &karyo::TtdMemEvent::is_write)
+      .def_ro("from_host_hook", &karyo::TtdMemEvent::from_host_hook)
+      .def_ro("regs", &karyo::TtdMemEvent::regs);
+
+  nb::class_<karyo::TtdPcEvent>(m, "TtdPcEvent")
+      .def_ro("step", &karyo::TtdPcEvent::step)
+      .def_ro("pc", &karyo::TtdPcEvent::pc)
+      .def_ro("regs", &karyo::TtdPcEvent::regs);
+
+  nb::class_<karyo::TtdStateSnapshot>(m, "TtdStateSnapshot")
+      .def_prop_ro("arch", [](const karyo::TtdStateSnapshot& s) { return std::string(karyo::arch_name(s.arch)); })
+      .def_ro("step", &karyo::TtdStateSnapshot::step)
+      .def_ro("entry_pc", &karyo::TtdStateSnapshot::entry_pc)
+      .def_ro("regs", &karyo::TtdStateSnapshot::regs)
+      .def_ro("memory", &karyo::TtdStateSnapshot::memory)
+      .def_prop_ro("cpuid", [](const karyo::TtdStateSnapshot& s) { return cpuid_map_to_py_dict(s.cpuid); })
+      .def_prop_ro("bp_hits", [](const karyo::TtdStateSnapshot& s) { return vec_to_tuple(s.bp_hits); });
+
+  nb::class_<karyo::TtdReplayHookSummary>(m, "TtdReplayHookSummary")
+      .def_ro("step", &karyo::TtdReplayHookSummary::step)
+      .def_ro("pc", &karyo::TtdReplayHookSummary::pc)
+      .def_ro("next_pc", &karyo::TtdReplayHookSummary::next_pc)
+      .def_ro("step_advance", &karyo::TtdReplayHookSummary::step_advance)
+      .def_ro("is_exception", &karyo::TtdReplayHookSummary::is_exception)
+      .def_ro("is_redirect", &karyo::TtdReplayHookSummary::is_redirect)
+      .def_ro("is_nondet_insn", &karyo::TtdReplayHookSummary::is_nondet_insn)
+      .def_prop_ro("label", [](const karyo::TtdReplayHookSummary& s) { return py_str_lossy(s.label); })
+      .def_ro("reg_writes", &karyo::TtdReplayHookSummary::reg_writes)
+      .def_prop_ro("mem_writes", [](const karyo::TtdReplayHookSummary& s) {
+        nb::list out;
+        for (const auto& [va, bytes] : s.mem_writes)
+          out.append(nb::make_tuple(va, to_py_bytes(bytes)));
+        return out;
+      });
+
+  nb::class_<karyo::TtdForkOptions>(m, "TtdForkOptions", nb::type_slots(ttd_fork_opts_gc_slots),
+                                    nb::is_weak_referenceable())
+      .def(nb::init<>())
+      .def_prop_rw(
+          "reg_overrides", [](const karyo::TtdForkOptions& o) { return o.reg_overrides; },
+          [](karyo::TtdForkOptions& o, nb::handle v) { o.reg_overrides = parse_reg_map(v); })
+      .def_prop_rw(
+          "mem_overrides", [](const karyo::TtdForkOptions& o) { return mem_overrides_to_py_dict(o.mem_overrides); },
+          [](karyo::TtdForkOptions& o, nb::handle v) { o.mem_overrides = parse_mem_overrides(v); })
+      .def_rw("stop_va", &karyo::TtdForkOptions::stop_va)
+      .def_rw("max_insns", &karyo::TtdForkOptions::max_insns)
+      .def_rw("checkpoint_interval", &karyo::TtdForkOptions::checkpoint_interval)
+      .def_rw("replace_pc_hooks", &karyo::TtdForkOptions::replace_pc_hooks)
+      .def_prop_rw(
+          "pc_hooks", [](const karyo::TtdForkOptions& o) { return clone_pc_hooks_for_py(o.pc_hooks); },
+          [](karyo::TtdForkOptions& o, nb::handle v) {
+            o.pc_hooks = parse_pc_hooks(v);
+            o.replace_pc_hooks = !v.is_none();
+          })
+      .def_prop_rw(
+          "win32_env",
+          [](const karyo::TtdForkOptions& o) -> std::optional<karyo::Win32EnvConfig> { return o.win32_env; },
+          [](karyo::TtdForkOptions& o, nb::handle v) { o.win32_env = parse_win32_env_opt(v); });
+
+  nb::class_<karyo::TtdRecordOptions>(m, "TtdRecordOptions", nb::type_slots(ttd_record_opts_gc_slots),
+                                      nb::is_weak_referenceable())
+      .def(nb::init<>())
+      .def_rw("emu", &karyo::TtdRecordOptions::emu)
+      .def_rw("checkpoint_interval", &karyo::TtdRecordOptions::checkpoint_interval)
+      .def_rw("max_memory_mb", &karyo::TtdRecordOptions::max_memory_mb)
+      .def_rw("concrete_tsc_base", &karyo::TtdRecordOptions::concrete_tsc_base)
+      .def_rw("concrete_tsc_stride", &karyo::TtdRecordOptions::concrete_tsc_stride)
+      .def_rw("rdrand_seed", &karyo::TtdRecordOptions::rdrand_seed)
+      .def_rw("compress_checkpoints", &karyo::TtdRecordOptions::compress_checkpoints)
+      .def_rw("index_reads", &karyo::TtdRecordOptions::index_reads);
+
   nb::class_<karyo::TraceSnapshot>(m, "TraceSnapshot")
       .def(nb::init<>())
       .def_prop_rw(
@@ -3034,7 +3316,217 @@ NB_MODULE(_karyo_native, m) {
           [](const karyo::Project& proj, const karyo::EmulationResult& emu, const karyo::OverlayMap* base_ov) {
             return karyo::TraceSnapshot::from_emulation(proj.image(), emu, base_ov);
           },
-          nb::arg("project"), nb::arg("emu"), nb::arg("base_overlay").none() = nullptr);
+          nb::arg("project"), nb::arg("emu"), nb::arg("base_overlay").none() = nullptr)
+      .def_static(
+          "from_ttd", [](const karyo::TtdStateSnapshot& ttd_snap) { return karyo::TraceSnapshot::from_ttd(ttd_snap); },
+          nb::arg("ttd_snap"));
+
+  nb::class_<karyo::TtdSession>(m, "TtdSession", nb::type_slots(ttd_session_gc_slots), nb::is_weak_referenceable())
+      .def_prop_ro("arch", [](const karyo::TtdSession& s) { return std::string(karyo::arch_name(s.arch())); })
+      .def_prop_ro("entry_pc", &karyo::TtdSession::entry_pc)
+      .def_prop_ro("final_pc", &karyo::TtdSession::final_pc)
+      .def_prop_ro("total_steps", &karyo::TtdSession::total_steps)
+      .def_prop_ro("current_step", &karyo::TtdSession::current_step)
+      .def_prop_ro("checkpoint_count", &karyo::TtdSession::checkpoint_count)
+      .def_prop_ro("checkpoint_bytes", &karyo::TtdSession::checkpoint_bytes)
+      .def_prop_ro("halted_cleanly", &karyo::TtdSession::halted_cleanly)
+      .def_prop_ro("hit_insn_limit", &karyo::TtdSession::hit_insn_limit)
+      .def_prop_ro("halted_at_noreturn", &karyo::TtdSession::halted_at_noreturn)
+      .def_prop_ro("stop_reason", [](const karyo::TtdSession& s) { return py_str_lossy(s.stop_reason()); })
+      .def_prop_ro("error", [](const karyo::TtdSession& s) { return py_str_lossy(s.error()); })
+      .def_prop_ro("exit_code", &karyo::TtdSession::exit_code)
+      .def_prop_ro("stdout_bytes", [](const karyo::TtdSession& s) { return to_py_bytes(s.stdout_bytes()); })
+      .def_prop_ro("stderr_bytes", [](const karyo::TtdSession& s) { return to_py_bytes(s.stderr_bytes()); })
+      .def_prop_ro("api_calls", &karyo::TtdSession::api_calls)
+      .def_prop_ro("exceptions", &karyo::TtdSession::exceptions)
+      .def_prop_ro("bp_hits", &karyo::TtdSession::bp_hits)
+      .def(
+          "seek",
+          [](karyo::TtdSession& s, uint64_t step) {
+            nb::gil_scoped_release rel;
+            return s.seek(step);
+          },
+          nb::arg("step"))
+      .def(
+          "step_forward",
+          [](karyo::TtdSession& s, uint64_t n) {
+            nb::gil_scoped_release rel;
+            return s.step_forward(n);
+          },
+          nb::arg("n") = 1)
+      .def(
+          "step_back",
+          [](karyo::TtdSession& s, uint64_t n) {
+            nb::gil_scoped_release rel;
+            return s.step_back(n);
+          },
+          nb::arg("n") = 1)
+      .def("regs",
+           [](karyo::TtdSession& s) {
+             nb::gil_scoped_release rel;
+             return s.regs();
+           })
+      .def(
+          "regs_at",
+          [](karyo::TtdSession& s, uint64_t step) {
+            nb::gil_scoped_release rel;
+            return s.regs_at(step);
+          },
+          nb::arg("step"))
+      .def(
+          "read_mem",
+          [](karyo::TtdSession& s, karyo::VA va, size_t size, std::optional<uint64_t> step) -> nb::object {
+            std::optional<std::vector<uint8_t>> data;
+            {
+              nb::gil_scoped_release rel;
+              data = s.read_mem(va, size, step);
+            }
+            return data ? nb::object(to_py_bytes(*data)) : nb::none();
+          },
+          nb::arg("va"), nb::arg("size"), nb::arg("step") = std::nullopt)
+      .def(
+          "state_snapshot_at",
+          [](karyo::TtdSession& s, std::optional<uint64_t> step) {
+            nb::gil_scoped_release rel;
+            return s.snapshot_at(step);
+          },
+          nb::arg("step") = std::nullopt)
+      .def(
+          "snapshot_at",
+          [](karyo::TtdSession& s, std::optional<uint64_t> step) {
+            nb::gil_scoped_release rel;
+            return karyo::TraceSnapshot::from_ttd(s.snapshot_at(step));
+          },
+          nb::arg("step") = std::nullopt)
+      .def(
+          "find_bytes",
+          [](karyo::TtdSession& s, nb::handle pattern_obj, std::optional<uint64_t> step,
+             std::optional<karyo::VA> start_va, std::optional<karyo::VA> end_va, size_t max_hits) {
+            auto pat = from_py_bytes(pattern_obj);
+            nb::gil_scoped_release rel;
+            return s.find_bytes(pat, step, start_va, end_va, max_hits);
+          },
+          nb::arg("pattern"), nb::arg("step") = std::nullopt, nb::arg("start_va") = std::nullopt,
+          nb::arg("end_va") = std::nullopt, nb::arg("max_hits") = 4096)
+      .def(
+          "find_pattern",
+          [](karyo::TtdSession& s, const std::string& pattern, std::optional<uint64_t> step,
+             std::optional<karyo::VA> start_va, std::optional<karyo::VA> end_va, size_t max_hits) {
+            nb::gil_scoped_release rel;
+            return s.find_pattern(pattern, step, start_va, end_va, max_hits);
+          },
+          nb::arg("pattern"), nb::arg("step") = std::nullopt, nb::arg("start_va") = std::nullopt,
+          nb::arg("end_va") = std::nullopt, nb::arg("max_hits") = 4096)
+      .def(
+          "write_history",
+          [](karyo::TtdSession& s, karyo::VA va, size_t size, uint64_t start_step, std::optional<uint64_t> end_step,
+             size_t limit, bool capture_regs) {
+            nb::gil_scoped_release rel;
+            return s.write_history(va, size, start_step, end_step, limit, capture_regs);
+          },
+          nb::arg("va"), nb::arg("size") = 1, nb::arg("start_step") = 0, nb::arg("end_step") = std::nullopt,
+          nb::arg("limit") = 1024, nb::arg("capture_regs") = false)
+      .def(
+          "last_write",
+          [](karyo::TtdSession& s, karyo::VA va, size_t size, std::optional<uint64_t> before_step, bool capture_regs) {
+            nb::gil_scoped_release rel;
+            return s.last_write(va, size, before_step, capture_regs);
+          },
+          nb::arg("va"), nb::arg("size") = 1, nb::arg("before_step") = std::nullopt, nb::arg("capture_regs") = true)
+      .def(
+          "next_write",
+          [](karyo::TtdSession& s, karyo::VA va, size_t size, std::optional<uint64_t> after_step, bool capture_regs) {
+            nb::gil_scoped_release rel;
+            return s.next_write(va, size, after_step, capture_regs);
+          },
+          nb::arg("va"), nb::arg("size") = 1, nb::arg("after_step") = std::nullopt, nb::arg("capture_regs") = true)
+      .def(
+          "read_history",
+          [](karyo::TtdSession& s, karyo::VA va, size_t size, uint64_t start_step, std::optional<uint64_t> end_step,
+             size_t limit, bool capture_regs) {
+            nb::gil_scoped_release rel;
+            return s.read_history(va, size, start_step, end_step, limit, capture_regs);
+          },
+          nb::arg("va"), nb::arg("size") = 1, nb::arg("start_step") = 0, nb::arg("end_step") = std::nullopt,
+          nb::arg("limit") = 1024, nb::arg("capture_regs") = false)
+      .def(
+          "last_read",
+          [](karyo::TtdSession& s, karyo::VA va, size_t size, std::optional<uint64_t> before_step, bool capture_regs) {
+            nb::gil_scoped_release rel;
+            return s.last_read(va, size, before_step, capture_regs);
+          },
+          nb::arg("va"), nb::arg("size") = 1, nb::arg("before_step") = std::nullopt, nb::arg("capture_regs") = true)
+      .def(
+          "next_read",
+          [](karyo::TtdSession& s, karyo::VA va, size_t size, std::optional<uint64_t> after_step, bool capture_regs) {
+            nb::gil_scoped_release rel;
+            return s.next_read(va, size, after_step, capture_regs);
+          },
+          nb::arg("va"), nb::arg("size") = 1, nb::arg("after_step") = std::nullopt, nb::arg("capture_regs") = true)
+      .def(
+          "pc_hits",
+          [](karyo::TtdSession& s, karyo::VA pc, uint64_t start_step, std::optional<uint64_t> end_step, size_t limit,
+             bool capture_regs) {
+            nb::gil_scoped_release rel;
+            return s.pc_hits(pc, start_step, end_step, limit, capture_regs);
+          },
+          nb::arg("pc"), nb::arg("start_step") = 0, nb::arg("end_step") = std::nullopt, nb::arg("limit") = 1024,
+          nb::arg("capture_regs") = false)
+      .def(
+          "prev_hit",
+          [](karyo::TtdSession& s, karyo::VA pc, std::optional<uint64_t> before_step, bool capture_regs) {
+            nb::gil_scoped_release rel;
+            return s.prev_hit(pc, before_step, capture_regs);
+          },
+          nb::arg("pc"), nb::arg("before_step") = std::nullopt, nb::arg("capture_regs") = true)
+      .def(
+          "next_hit",
+          [](karyo::TtdSession& s, karyo::VA pc, std::optional<uint64_t> after_step, bool capture_regs) {
+            nb::gil_scoped_release rel;
+            return s.next_hit(pc, after_step, capture_regs);
+          },
+          nb::arg("pc"), nb::arg("after_step") = std::nullopt, nb::arg("capture_regs") = true)
+      .def(
+          "calls",
+          [](const karyo::TtdSession& s, const std::string& api_name, uint64_t start_step,
+             std::optional<uint64_t> end_step) {
+            nb::gil_scoped_release rel;
+            return s.calls(api_name, start_step, end_step);
+          },
+          nb::arg("api_name") = "", nb::arg("start_step") = 0, nb::arg("end_step") = std::nullopt)
+      .def(
+          "replay_events_in_range",
+          [](const karyo::TtdSession& s, uint64_t start_step, uint64_t end_step) {
+            nb::gil_scoped_release rel;
+            return s.replay_events_in_range(start_step, end_step);
+          },
+          nb::arg("start_step"), nb::arg("end_step"))
+      .def(
+          "fork_at",
+          [](karyo::TtdSession& s, std::optional<uint64_t> step, nb::object regs, nb::object mem,
+             std::optional<karyo::VA> stop_va, std::optional<size_t> max_insns,
+             std::optional<uint64_t> checkpoint_interval, nb::object pc_hooks, nb::object win32_env) {
+            karyo::TtdForkOptions opts;
+            opts.reg_overrides = parse_reg_map(regs);
+            opts.mem_overrides = parse_mem_overrides(mem);
+            opts.stop_va = stop_va;
+            opts.max_insns = max_insns;
+            opts.checkpoint_interval = checkpoint_interval;
+            if (pc_hooks.is_none()) {
+              opts.pc_hooks = clone_pc_hooks_for_py(s.recorded_pc_hooks());
+              opts.replace_pc_hooks = true;
+            } else {
+              opts.pc_hooks = parse_pc_hooks(pc_hooks);
+              opts.replace_pc_hooks = true;
+            }
+            opts.win32_env = parse_win32_env_opt(win32_env);
+            nb::gil_scoped_release rel;
+            return s.fork_at(step, opts);
+          },
+          nb::arg("step") = std::nullopt, nb::arg("regs") = nb::none(), nb::arg("mem") = nb::none(),
+          nb::arg("stop_va") = std::nullopt, nb::arg("max_insns") = std::nullopt,
+          nb::arg("checkpoint_interval") = std::nullopt, nb::arg("pc_hooks") = nb::none(),
+          nb::arg("win32_env") = nb::none());
 
   nb::class_<karyo::PCodeTraceCache>(m, "PCodeTraceCache")
       .def(
@@ -3361,7 +3853,7 @@ NB_MODULE(_karyo_native, m) {
              nb::object input_case_obj, nb::object cpuid, nb::object protect_ranges,
              std::optional<std::vector<std::pair<karyo::VA, size_t>>> watch_read_ranges, size_t max_read_events,
              bool capture_read_regs, bool fast_forward, nb::object break_on_pc_hits,
-             std::optional<size_t> stack_size, nb::object pc_hooks) {
+             std::optional<size_t> stack_size, nb::object pc_hooks, nb::object win32_env) {
             PyCallbackSlotGuard slot_guard;
             karyo::EmulationOptions opts;
             opts.initial_regs = parse_reg_map(regs);
@@ -3389,6 +3881,7 @@ NB_MODULE(_karyo_native, m) {
             opts.cpuid = parse_cpuid_map(cpuid, "cpuid");
             opts.protect_ranges = parse_protect_ranges(protect_ranges);
             opts.pc_hooks = parse_pc_hooks(pc_hooks, &slot_guard.slots);
+            opts.win32_env = parse_win32_env_opt(win32_env);
             std::optional<karyo::EmulationInputCase> ic;
             if (!input_case_obj.is_none()) ic = parse_input_case_py(input_case_obj);
             nb::gil_scoped_release rel;
@@ -3405,7 +3898,56 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("watch_read_ranges") = std::nullopt, nb::arg("max_read_events") = 4096,
           nb::arg("capture_read_regs") = false, nb::arg("fast_forward") = false,
           nb::arg("break_on_pc_hits") = nb::none(), nb::arg("stack_size") = std::nullopt,
-          nb::arg("pc_hooks") = nb::none())
+          nb::arg("pc_hooks") = nb::none(), nb::arg("win32_env") = nb::none())
+      .def(
+          "record_ttd",
+          [](const karyo::Project& p, karyo::VA va, const karyo::OverlayMap* ov, nb::object regs,
+             std::optional<karyo::VA> stop_va, size_t max_insns, nb::object stack_args, bool stub_iat,
+             bool map_teb_peb, std::optional<karyo::VA> stack_base, std::optional<size_t> stack_size,
+             std::optional<std::vector<karyo::VA>> break_pcs, nb::object break_on_pc_hits,
+             std::optional<std::vector<karyo::VA>> watch_pcs, size_t max_bp_hits, nb::object input_case_obj,
+             nb::object cpuid, nb::object protect_ranges, nb::object pc_hooks, nb::object win32_env,
+             uint64_t checkpoint_interval, size_t max_memory_mb, uint64_t concrete_tsc_base,
+             uint64_t concrete_tsc_stride, uint64_t rdrand_seed, bool compress_checkpoints, bool index_reads) {
+            karyo::TtdRecordOptions opts;
+            opts.emu.initial_regs = parse_reg_map(regs);
+            opts.emu.stop_va = stop_va;
+            opts.emu.max_insns = max_insns;
+            opts.emu.stack_args = parse_u64_mask_vec(stack_args);
+            opts.emu.stub_iat = stub_iat;
+            opts.emu.map_teb_peb = map_teb_peb;
+            opts.emu.stack_base_override = stack_base;
+            if (stack_size.has_value()) opts.emu.stack_size = *stack_size;
+            if (break_pcs) opts.emu.break_on_pcs = std::move(*break_pcs);
+            opts.emu.break_on_pc_hits = parse_break_on_pc_hits(break_on_pc_hits);
+            if (watch_pcs) opts.emu.watch_pcs = std::move(*watch_pcs);
+            opts.emu.max_bp_hits = max_bp_hits;
+            opts.emu.cpuid = parse_cpuid_map(cpuid, "cpuid");
+            opts.emu.protect_ranges = parse_protect_ranges(protect_ranges);
+            opts.emu.pc_hooks = parse_pc_hooks(pc_hooks);
+            opts.emu.win32_env = parse_win32_env_opt(win32_env);
+            opts.checkpoint_interval = checkpoint_interval;
+            opts.max_memory_mb = max_memory_mb;
+            opts.concrete_tsc_base = concrete_tsc_base;
+            opts.concrete_tsc_stride = concrete_tsc_stride;
+            opts.rdrand_seed = rdrand_seed;
+            opts.compress_checkpoints = compress_checkpoints;
+            opts.index_reads = index_reads;
+            std::optional<karyo::EmulationInputCase> ic;
+            if (!input_case_obj.is_none()) ic = parse_input_case_py(input_case_obj);
+            nb::gil_scoped_release rel;
+            return p.record_ttd(va, ov, opts, ic ? &(*ic) : nullptr);
+          },
+          nb::arg("va"), nb::arg("overlay").none() = nullptr, nb::arg("regs") = nb::none(),
+          nb::arg("stop_va") = std::nullopt, nb::arg("max_insns") = 2000000, nb::arg("stack_args") = nb::none(),
+          nb::arg("stub_iat") = false, nb::arg("map_teb_peb") = true, nb::arg("stack_base_override") = std::nullopt,
+          nb::arg("stack_size") = std::nullopt, nb::arg("break_on_pcs") = std::nullopt,
+          nb::arg("break_on_pc_hits") = nb::none(), nb::arg("watch_pcs") = std::nullopt, nb::arg("max_bp_hits") = 256,
+          nb::arg("input_case") = nb::none(), nb::arg("cpuid") = nb::none(), nb::arg("protect_ranges") = nb::none(),
+          nb::arg("pc_hooks") = nb::none(), nb::arg("win32_env") = nb::none(), nb::arg("checkpoint_interval") = 50000,
+          nb::arg("max_memory_mb") = 512, nb::arg("concrete_tsc_base") = uint64_t{1} << 24,
+          nb::arg("concrete_tsc_stride") = 100, nb::arg("rdrand_seed") = uint64_t{0x517cc1b727220a95ULL},
+          nb::arg("compress_checkpoints") = true, nb::arg("index_reads") = false)
       .def(
           "capture_trace_snapshot",
           [](const karyo::Project& p, karyo::VA va, const karyo::OverlayMap* ov, nb::object regs,
@@ -3414,7 +3956,8 @@ NB_MODULE(_karyo_native, m) {
              bool map_teb_peb, std::optional<karyo::VA> stack_base, std::optional<std::vector<karyo::VA>> break_pcs,
              nb::object break_on_pc_hits, std::optional<std::vector<karyo::VA>> watch_pcs, size_t max_bp_hits,
              nb::object input_case_obj, nb::object cpuid, nb::object protect_ranges,
-             const karyo::EmulationOptions* base_options, std::optional<size_t> stack_size, nb::object pc_hooks) {
+             const karyo::EmulationOptions* base_options, std::optional<size_t> stack_size, nb::object pc_hooks,
+             nb::object win32_env) {
             PyCallbackSlotGuard slot_guard;
             karyo::EmulationOptions opts = base_options ? *base_options : karyo::EmulationOptions{};
             if (!base_options) {
@@ -3441,6 +3984,7 @@ NB_MODULE(_karyo_native, m) {
               opts.pc_hooks.insert(opts.pc_hooks.end(), std::make_move_iterator(extra.begin()),
                                    std::make_move_iterator(extra.end()));
             }
+            if (!win32_env.is_none()) opts.win32_env = parse_win32_env_opt(win32_env);
             std::optional<karyo::EmulationInputCase> ic;
             if (!input_case_obj.is_none()) ic = parse_input_case_py(input_case_obj);
             nb::gil_scoped_release rel;
@@ -3452,7 +3996,8 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("stack_base_override") = std::nullopt, nb::arg("break_on_pcs") = std::nullopt,
           nb::arg("break_on_pc_hits") = nb::none(), nb::arg("watch_pcs") = std::nullopt, nb::arg("max_bp_hits") = 256,
           nb::arg("input_case") = nb::none(), nb::arg("cpuid") = nb::none(), nb::arg("protect_ranges") = nb::none(),
-          nb::arg("options").none() = nullptr, nb::arg("stack_size") = std::nullopt, nb::arg("pc_hooks") = nb::none())
+          nb::arg("options").none() = nullptr, nb::arg("stack_size") = std::nullopt, nb::arg("pc_hooks") = nb::none(),
+          nb::arg("win32_env") = nb::none())
       .def(
           "trace_observe",
           [](karyo::Project& p, const karyo::TraceSnapshot& snap, const karyo::TraceStopSpec& stop,

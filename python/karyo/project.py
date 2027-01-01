@@ -25,6 +25,7 @@ from .trace import (
     _to_native_mem_policy,
     _to_native_stop,
 )
+from .ttd import TtdSession, Win32EnvConfig
 from .types import (
     CallEffect,
     ConcolicConfig,
@@ -333,6 +334,7 @@ class Project:
         break_on_pc_hits: Optional[Sequence[Any]] = None,
         stack_size: Optional[int] = None,
         pc_hooks: Optional[Any] = None,
+        win32_env: Optional[Union[bool, Win32EnvConfig]] = None,
     ) -> EmulationResult:
         va = self._resolve_va(va_or_fn)
         ov_handle = overlay._handle if overlay is not None else None
@@ -365,7 +367,71 @@ class Project:
             list(break_on_pc_hits) if break_on_pc_hits is not None else None,
             int(stack_size) if stack_size is not None else None,
             pc_hooks,
+            win32_env,
         )
+
+    def record_ttd(
+        self,
+        va_or_fn: Union[int, str, Function],
+        *,
+        regs: Optional[Dict[str, int]] = None,
+        stop_va: Optional[int] = None,
+        max_insns: int = 2000000,
+        overlay: Optional[OverlayMap] = None,
+        stack_args: Optional[Sequence[int]] = None,
+        stub_iat: bool = False,
+        map_teb_peb: bool = True,
+        stack_base_override: Optional[int] = None,
+        stack_size: Optional[int] = None,
+        break_on_pcs: Optional[Sequence[int]] = None,
+        break_on_pc_hits: Optional[Sequence[Any]] = None,
+        watch_pcs: Optional[Sequence[int]] = None,
+        max_bp_hits: int = 256,
+        input_case: Optional[InputCase] = None,
+        cpuid: Optional[Dict[Union[int, tuple[int, int]], Sequence[int]]] = None,
+        protect_ranges: Optional[Sequence[tuple[int, int, str]]] = None,
+        pc_hooks: Optional[Any] = None,
+        win32_env: Optional[Union[bool, Win32EnvConfig]] = None,
+        checkpoint_interval: int = 50000,
+        max_memory_mb: int = 512,
+        concrete_tsc_base: int = 1 << 24,
+        concrete_tsc_stride: int = 100,
+        rdrand_seed: int = 0x517CC1B727220A95,
+        compress_checkpoints: bool = True,
+        index_reads: bool = False,
+    ) -> TtdSession:
+        """Record a native Unicorn Time-Travel Debugging (TTD) session starting at `va_or_fn`."""
+        va = self._resolve_va(va_or_fn)
+        ov_handle = overlay._handle if overlay is not None else None
+        native_sess = self._handle.record_ttd(
+            va,
+            ov_handle,
+            regs,
+            stop_va,
+            int(max_insns),
+            stack_args,
+            bool(stub_iat),
+            bool(map_teb_peb),
+            stack_base_override,
+            int(stack_size) if stack_size is not None else None,
+            list(break_on_pcs) if break_on_pcs is not None else None,
+            list(break_on_pc_hits) if break_on_pc_hits is not None else None,
+            list(watch_pcs) if watch_pcs is not None else None,
+            int(max_bp_hits),
+            input_case,
+            cpuid,
+            protect_ranges,
+            pc_hooks,
+            win32_env,
+            int(checkpoint_interval),
+            int(max_memory_mb),
+            int(concrete_tsc_base),
+            int(concrete_tsc_stride),
+            int(rdrand_seed),
+            bool(compress_checkpoints),
+            bool(index_reads),
+        )
+        return TtdSession(native_sess, project=self)
 
     def capture_trace_snapshot(
         self,
@@ -389,6 +455,7 @@ class Project:
         cpuid: Optional[Dict[Union[int, tuple[int, int]], Sequence[int]]] = None,
         protect_ranges: Optional[Sequence[tuple[int, int, str]]] = None,
         pc_hooks: Optional[Any] = None,
+        win32_env: Optional[Union[bool, Win32EnvConfig]] = None,
     ) -> TraceSnapshot:
         """Fast-forward concrete execution and capture a `TraceSnapshot` (regs + stack + writable sections)."""
         va = self._resolve_va(va_or_fn)
@@ -414,6 +481,7 @@ class Project:
             None,
             int(stack_size) if stack_size is not None else None,
             pc_hooks,
+            win32_env,
         )
         return TraceSnapshot(native_snap)
 

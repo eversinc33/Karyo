@@ -203,11 +203,18 @@ karyo_configure_lib(karyo_passes)
 
 add_library(karyo_emulator STATIC
   src/emulator.cpp
+  src/emulator/uc_setup.cpp
+  src/emulator/win32_env.cpp
+  src/emulator/win32_api_dispatch.cpp
+  src/emulator/seh_dispatch.cpp
+  src/emulator/ttd_record.cpp
+  src/emulator/ttd_query.cpp
 )
 target_link_libraries(karyo_emulator
   PUBLIC
     karyo_base
     ${UNICORN_LIBRARY}
+    PkgConfig::ZSTD
 )
 karyo_configure_lib(karyo_emulator)
 
@@ -381,6 +388,7 @@ if(KARYO_BUILD_TESTS)
     tests/cpp/test_project_discovery.cpp
     tests/cpp/test_region_slice_and_loop_invariants.cpp
     tests/cpp/test_trace_lifter.cpp
+    tests/cpp/test_win32_env_and_ttd.cpp
     tests/cpp/test_xmm_abi.cpp
     tests/cpp/test_general_pass_upgrades.cpp
     tests/cpp/test_report_fixes.cpp

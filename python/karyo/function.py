@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence,
 
 if TYPE_CHECKING:
     from .project import Project
+    from .ttd import TtdSession, Win32EnvConfig
 
 from ._native_loader import _native
 from .ir import LiftedIR
@@ -176,6 +177,7 @@ class Function:
         capture_read_regs: bool = False,
         stack_size: Optional[int] = None,
         pc_hooks: Optional[Any] = None,
+        win32_env: Optional[Union[bool, Win32EnvConfig]] = None,
     ) -> EmulationResult:
         return self._project.emulate(
             self.va,
@@ -203,6 +205,66 @@ class Function:
             capture_read_regs=capture_read_regs,
             stack_size=stack_size,
             pc_hooks=pc_hooks,
+            win32_env=win32_env,
+        )
+
+    def record_ttd(
+        self,
+        *,
+        regs: Optional[Dict[str, int]] = None,
+        stop_va: Optional[int] = None,
+        max_insns: int = 2000000,
+        overlay: Optional[OverlayMap] = None,
+        stack_args: Optional[Sequence[int]] = None,
+        stub_iat: bool = False,
+        map_teb_peb: bool = True,
+        stack_base_override: Optional[int] = None,
+        stack_size: Optional[int] = None,
+        break_on_pcs: Optional[Sequence[int]] = None,
+        break_on_pc_hits: Optional[Sequence[Any]] = None,
+        watch_pcs: Optional[Sequence[int]] = None,
+        max_bp_hits: int = 256,
+        input_case: Optional[InputCase] = None,
+        cpuid: Optional[Dict[Union[int, tuple[int, int]], Sequence[int]]] = None,
+        protect_ranges: Optional[Sequence[tuple[int, int, str]]] = None,
+        pc_hooks: Optional[Any] = None,
+        win32_env: Optional[Union[bool, Win32EnvConfig]] = None,
+        checkpoint_interval: int = 50000,
+        max_memory_mb: int = 512,
+        concrete_tsc_base: int = 1 << 24,
+        concrete_tsc_stride: int = 100,
+        rdrand_seed: int = 0x517CC1B727220A95,
+        compress_checkpoints: bool = True,
+        index_reads: bool = False,
+    ) -> TtdSession:
+        """Record a native Unicorn Time-Travel Debugging (TTD) session starting at this function."""
+        return self._project.record_ttd(
+            self.va,
+            regs=regs,
+            stop_va=stop_va,
+            max_insns=max_insns,
+            overlay=overlay,
+            stack_args=stack_args,
+            stub_iat=stub_iat,
+            map_teb_peb=map_teb_peb,
+            stack_base_override=stack_base_override,
+            stack_size=stack_size,
+            break_on_pcs=break_on_pcs,
+            break_on_pc_hits=break_on_pc_hits,
+            watch_pcs=watch_pcs,
+            max_bp_hits=max_bp_hits,
+            input_case=input_case,
+            cpuid=cpuid,
+            protect_ranges=protect_ranges,
+            pc_hooks=pc_hooks,
+            win32_env=win32_env,
+            checkpoint_interval=checkpoint_interval,
+            max_memory_mb=max_memory_mb,
+            concrete_tsc_base=concrete_tsc_base,
+            concrete_tsc_stride=concrete_tsc_stride,
+            rdrand_seed=rdrand_seed,
+            compress_checkpoints=compress_checkpoints,
+            index_reads=index_reads,
         )
 
     def verify_by_emulation(

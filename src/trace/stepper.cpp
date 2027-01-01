@@ -260,8 +260,8 @@ uint64_t deterministic_rdrand_u64(uint64_t step, VA pc, bool is_rdseed) {
 class TracePcHookContext final : public PcHookContext {
  public:
   TracePcHookContext(Arch arch, PCodeTraceCache::Impl& cache, PagedMemory& mem, RegFile& regs, TaintState* taint, VA pc,
-                     uint64_t hit_count, bool allow_tainted, const std::unordered_set<uint64_t>& code_pages,
-                     bool& modified_code)
+                     uint64_t hit_count, uint64_t step, bool allow_tainted,
+                     const std::unordered_set<uint64_t>& code_pages, bool& modified_code)
       : arch_(arch),
         cache_(cache),
         mem_(mem),
@@ -269,6 +269,7 @@ class TracePcHookContext final : public PcHookContext {
         taint_(taint),
         pc_(pc),
         hit_count_(hit_count),
+        step_(step),
         allow_tainted_(allow_tainted),
         code_pages_(code_pages),
         modified_code_(modified_code) {}
@@ -276,6 +277,7 @@ class TracePcHookContext final : public PcHookContext {
   Arch arch() const override { return arch_; }
   VA pc() const override { return pc_; }
   uint64_t hit_count() const override { return hit_count_; }
+  uint64_t step() const override { return step_; }
 
   uint64_t read_reg(std::string_view name) const override {
     auto slot = cache_.resolve_reg(std::string(name));
@@ -395,6 +397,7 @@ class TracePcHookContext final : public PcHookContext {
   TaintState* taint_;
   VA pc_;
   uint64_t hit_count_;
+  uint64_t step_;
   bool allow_tainted_;
   const std::unordered_set<uint64_t>& code_pages_;
   bool& modified_code_;
@@ -622,8 +625,8 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
           if (ah.spec == nullptr) continue;
           const uint64_t hit_no = ++ah.hits;
           bool hook_smc = false;
-          TracePcHookContext tctx(arch, cache, mem, regs, taint, pc, hit_no, ah.spec->allow_tainted_inputs, code_pages,
-                                  hook_smc);
+          TracePcHookContext tctx(arch, cache, mem, regs, taint, pc, hit_no, steps, ah.spec->allow_tainted_inputs,
+                                  code_pages, hook_smc);
           try {
             if (ah.spec->callback) {
               ah.spec->callback(tctx);
@@ -668,6 +671,9 @@ StepperResult run_trace_stepper(Arch arch, PCodeTraceCache::Impl& cache, PagedMe
             local_blk_cache.fill(nullptr);
           }
           if (tctx.stopped) {
+            if (tctx.redirected) {
+              pc = tctx.next_va;
+            }
             stop_reason = "hook_stop";
             stopped_by_hook = true;
             done = true;

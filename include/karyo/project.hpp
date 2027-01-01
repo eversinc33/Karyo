@@ -9,6 +9,7 @@
 #include <karyo/pe_image.hpp>
 #include <karyo/pe_patcher.hpp>
 #include <karyo/trace_lifter.hpp>
+#include <karyo/ttd.hpp>
 #include <karyo/types.hpp>
 #include <karyo/workspace.hpp>
 #include <karyo/smt_engine.hpp>
@@ -131,6 +132,10 @@ class Project {
   /// Concrete Unicorn micro-emulation of `va` for unpacking, trace capture, and snapshots.
   EmulationResult emulate_function(VA va, const OverlayMap* overlay = nullptr, const EmulationOptions& opts = {},
                                    const EmulationInputCase* input_case = nullptr) const;
+
+  /// Records a native Unicorn Time-Travel Debugging (TTD) session starting at `va`.
+  std::shared_ptr<TtdSession> record_ttd(VA va, const OverlayMap* overlay = nullptr, const TtdRecordOptions& opts = {},
+                                         const EmulationInputCase* input_case = nullptr) const;
 
   /// Fast-forwards concrete execution via `MicroEmulator` (`fast_forward=true`) and captures a
   /// `TraceSnapshot` (registers + active stack + writable sections + optional extra ranges).

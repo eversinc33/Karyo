@@ -5,6 +5,7 @@
 #include <karyo/overlay.hpp>
 #include <karyo/pc_hook.hpp>
 #include <karyo/pe_image.hpp>
+#include <karyo/ttd.hpp>
 #include <karyo/types.hpp>
 
 #include <cstdint>
@@ -38,6 +39,9 @@ struct TraceSnapshot {
   /// Builds a snapshot from a completed `MicroEmulator` run layered onto `base_overlay` (or `image`).
   static TraceSnapshot from_emulation(const PEImage& image, const EmulationResult& emu,
                                       const OverlayMap* base_overlay = nullptr);
+
+  /// Builds a `TraceSnapshot` from a materialized `TtdStateSnapshot`.
+  static TraceSnapshot from_ttd(const TtdStateSnapshot& ttd_snap);
 };
 
 enum class TraceEventKind : uint8_t {
