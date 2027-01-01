@@ -24,6 +24,8 @@ class PcHookContext {
   virtual VA pc() const = 0;
   /// 1-indexed hit count for this hook invocation.
   virtual uint64_t hit_count() const = 0;
+  /// 0-indexed instruction step at which this hook fired.
+  virtual uint64_t step() const { return 0; }
 
   virtual uint64_t read_reg(std::string_view name) const = 0;
   virtual void write_reg(std::string_view name, uint64_t value) = 0;

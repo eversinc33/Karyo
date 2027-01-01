@@ -422,6 +422,17 @@ EmulationResult Project::emulate_function(VA va, const OverlayMap* overlay, cons
   return emu.emulate(*image_, va, &eff_ov, eff_opts);
 }
 
+std::shared_ptr<TtdSession> Project::record_ttd(VA va, const OverlayMap* overlay, const TtdRecordOptions& opts,
+                                                const EmulationInputCase* input_case) const {
+  if (!input_case) {
+    return TtdSession::record(*image_, va, overlay, opts);
+  }
+  OverlayMap eff_ov = overlay ? overlay->clone() : image_->clone_overlay();
+  TtdRecordOptions eff_opts = opts;
+  MicroEmulator::marshal_input_case(image_->arch(), *input_case, eff_opts.emu, eff_ov, nullptr, image_.get());
+  return TtdSession::record(*image_, va, &eff_ov, eff_opts);
+}
+
 TraceSnapshot Project::capture_trace_snapshot(VA va, const OverlayMap* overlay, const EmulationOptions& opts,
                                               const EmulationInputCase* input_case) const {
   EmulationOptions run_opts = opts;
@@ -477,8 +488,9 @@ TraceSnapshot Project::capture_trace_snapshot(VA va, const OverlayMap* overlay, 
     }
   }
 
-  // Snapshot synthetic IAT stubs when enabled so calls into stubbed imports remain mapped.
-  if (run_opts.stub_iat && !image_->imports().empty()) {
+  // Snapshot synthetic IAT stubs when enabled (explicitly or via Win32 Mini-OS) so calls into
+  // stubbed imports remain mapped.
+  if ((run_opts.stub_iat || run_opts.win32_env.has_value()) && !image_->imports().empty()) {
     const size_t iat_bytes = image_->imports().size() * static_cast<size_t>(PEImage::kSyntheticImportStride);
     ensure_snapshot_range(PEImage::kSyntheticImportBase, iat_bytes);
   }

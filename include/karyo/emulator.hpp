@@ -4,6 +4,7 @@
 #include <karyo/pc_hook.hpp>
 #include <karyo/pe_image.hpp>
 #include <karyo/types.hpp>
+#include <karyo/win32_env.hpp>
 
 #include <array>
 #include <cstddef>
@@ -100,6 +101,9 @@ struct EmulationOptions {
   std::vector<MemProtectRange> protect_ranges;
   /// Optional PC/call hooks invoked via ranged `UC_HOOK_CODE(pc, pc)` with zero overhead on unhooked PCs.
   std::vector<PcHookSpec> pc_hooks;
+  /// Optional opt-in Windows Mini-OS environment (heap, VirtualAlloc, PEB.Ldr, GetProcAddress,
+  /// TLS, virtual stdio/files, CRT shims, and SEH/VEH/guard-page exception dispatch).
+  std::optional<Win32EnvConfig> win32_env;
 };
 
 struct EmulationArg {
@@ -146,6 +150,12 @@ struct EmulationResult {
   std::vector<MemWriteEvent> mem_writes;
   std::vector<MemReadEvent> mem_reads;
   std::vector<BreakpointHit> bp_hits;
+  std::vector<Win32CallEvent> api_calls;
+  std::vector<Win32ExceptionEvent> exceptions;
+  std::vector<Win32DynamicRegion> dynamic_regions;
+  std::vector<uint8_t> stdout_bytes;
+  std::vector<uint8_t> stderr_bytes;
+  std::optional<uint32_t> exit_code;
   std::string error;
 
   /// Layers all captured `snapshots` onto `ov` (defaulting to `Constant` for VM bytecode folding).

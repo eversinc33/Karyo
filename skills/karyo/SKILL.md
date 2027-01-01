@@ -62,6 +62,7 @@ Never dump raw disassembly or full LLVM IR for an entire binary. Follow this lad
 | Surviving `addrspace(1)` loads after post-opt | Mutable/volatile image bytes, unlocalized stack pointers, or intervening unknown writes blocking `.rdata` folding | Run `ir.diagnose_residual_loads(overlay=ov)` / `ir.inspect_global_memory(overlay=ov)`; promote constant data via `OverlayMap.add_const` + `passes.OverlayFold(trust_const=True)` / `passes.FoldLuts(trust_const=True)`, or run `passes.LocalizeStackFrame` + `passes.ForwardAllocaLoads` |
 | Monolithic escaped stack frame or noisy local slots after lifting | `ptrtoint`-escaped frame prevents standard LLVM SROA/DSE on disjoint local slots | Run `passes.ScalarizeAllocas()` (or `passes.ScalarizeAllocas(assume_isolated_slots=True)` when constant-offset locals are known unaliased) followed by `SROA, InstCombine, DSE, ADCE` |
 | OOM or runaway node count on large functions | Unbounded inlining/unrolling of large helpers or data pointers hashed into `NodeKey` | Exclude data sections from `NodeKeySpec.hash_regs_in_ranges`, isolate heavy helpers via `CallBoundarySpec` (`external_ranges`, `callee_effects`, `defer_vas`), and stitch independently lifted functions via `ir.link(...)` |
+| Target relies on Win32 heap/`VirtualAlloc`, dynamic `GetProcAddress`, SEH/VEH/`PAGE_GUARD`/HW-BP tricks, or needs reverse dataflow root-causing | Stock bare Unicorn emulation lacks user-mode OS/exception dispatch, and forward re-runs waste time locating the writer of a corrupted/decrypted byte | Pass `win32_env=karyo.Win32EnvConfig(...)` to `proj.emulate` / `proj.capture_trace_snapshot` / `proj.record_ttd`, then use `ttd.last_write` / `ttd.prev_hit` / `ttd.seek` / `ttd.fork_at` / `ttd.lift_slice` to root-cause and hand off the exact slice to `TraceLifter` + Bitwuzla |
 
 ## 2. Core OOP API Quick Reference
 
@@ -262,6 +263,7 @@ emu = proj.emulate(
     fast_forward=False,       # set True (with record_trace=False) to skip global UC_HOOK_BLOCK for maximum JIT speed
     break_on_pc_hits=[karyo.BreakpointHitSpec(target_va, stop_on_hit=5)],  # stop on Nth hit of target_va
     pc_hooks={helper_va: lambda ctx: ctx.return_from_call(ret_val=1)},     # or `[karyo.PcHookSpec.return_const(va, 1)]` (zero-GIL); also supported in `capture_trace_snapshot`, `trace_observe`, `lift_trace`, `concrete_oracle`
+    win32_env=None,           # opt-in `karyo.Win32EnvConfig(...)` for Win32 Mini-OS (heap/VirtualAlloc/PEB.Ldr/GetProcAddress/stdio/files/CRT/SEH+VEH); also supported on `fn.emulate`, `capture_trace_snapshot`, `record_ttd`
     max_insns=50000,
 )
 # Check `emu.halted_cleanly`, `emu.hit_insn_limit`, and `emu.halted_at_noreturn`. Passing `rsp`/`esp` in `regs`
@@ -434,6 +436,59 @@ emu_eq = fn.verify_by_emulation(inputs=[karyo.InputCase(args=[b"hello\x00"], com
 assert emu_eq.passed, emu_eq.to_dict()
 
 proj.patch_binary("sample_devirt.exe", [fn], wipe_ranges=[(vm_lo, vm_hi - vm_lo)])
+```
+
+### Win32 Mini-OS (SEH/VEH) & Native Time-Travel Debugging (TTD)
+
+Use opt-in `Win32EnvConfig` when a Windows target allocates buffers (`VirtualAlloc`/heap), resolves APIs dynamically via `PEB.Ldr` / `GetProcAddress`, reads `stdin`/virtual files, or uses SEH/VEH/`PAGE_GUARD`/`Dr0..Dr3`/`TF` exception-driven control flow. Combine it with `proj.record_ttd(...)` (or `fn.record_ttd(...)`) for reverse dataflow debugging (`last_write`, `prev_hit`, `seek`, `fork_at`) and direct symbolic slicing (`ttd.lift_slice` / `TraceSnapshot.from_ttd`) into `TraceLifter` + Bitwuzla:
+
+```python
+# 1. Opt-in Win32 Mini-OS + SEH/VEH on `emulate`, `capture_trace_snapshot`, or `record_ttd`
+env = karyo.Win32EnvConfig(
+    command_line="chal.exe --check",
+    stdin_bytes=b"FLAG{0123456789abcdef}\n",
+    virtual_files={"key.bin": b"\x11\x22\x33\x44"},
+    enable_seh_veh=True,          # dispatches SEH, VEH, UEF, PAGE_GUARD, Dr0..Dr3, TF
+    record_api_calls=True,
+)
+
+# Record a deterministic Time-Travel Debugging session (sparse zstd COW 4KB checkpoints)
+ttd = proj.record_ttd(
+    proj.entry_point,
+    win32_env=env,
+    max_insns=5_000_000,
+    checkpoint_interval=50_000,   # O(checkpoint_interval) seek & reverse queries
+    compress_checkpoints=True,
+)
+print(ttd.total_steps, ttd.stop_reason, ttd.stdout_bytes, len(ttd.calls("VirtualAlloc")), len(ttd.exceptions))
+
+# 2. Reverse-query who wrote the decrypted/checked buffer or last hit a PC
+# Tip: for multi-million-step traces, coalesce adjacent slots into one range scan (e.g. `size=112` once instead
+# of 14 separate `size=8` calls) and pass tight `[start_step, end_step)` bounds + moderate `checkpoint_interval`.
+hits = ttd.find_bytes(b"Wrong!", step=ttd.total_steps)
+ev = ttd.last_write(check_buf_va, size=16)           # also: next_write, write_history, last_read, next_read, read_history
+prev = ttd.prev_hit(dispatch_pc, before_step=ev.step)  # also: next_hit, pc_hits
+ttd.seek(ev.step)                                    # also: step_back(n), step_forward(n), regs(), regs_at(step), read_mem(va, n)
+
+# 3. Counterfactual "what-if" fork from any historical step without re-running startup/unpacking
+alt = ttd.fork_at(
+    ev.step,
+    regs={"rax": 1},
+    mem={check_buf_va: b"\x00" * 16},
+    max_insns=500_000,
+)
+
+# 4. Bridge the exact [start_step, end_step] window into TraceLifter + Bitwuzla SMT
+# `ttd.snapshot_at(step)` returns a `TraceSnapshot` directly (`ttd.state_snapshot_at(step)` returns the raw `TtdStateSnapshot`).
+# `ttd.lift_slice(...)` wraps snapshot_at -> proj.lift_trace (and auto-synthesizes recorded non-exception replay hooks):
+slice_res = ttd.lift_slice(
+    start_step=prev.step,
+    end_step=ev.step,
+    injects=[karyo.InjectSpec.mem("flag0", flag_va, bit_width=64)],
+    captures=[karyo.CaptureSpec.reg("chk", "rax", bit_width=64)],
+)
+assert slice_res.ok and slice_res.ir is not None
+# Now simplify `slice_res.ir` or solve for `flag0` directly with Bitwuzla (`karyo.smt`)!
 ```
 
 ### Compiling & Patching Deobfuscated Functions Back into PE Executables

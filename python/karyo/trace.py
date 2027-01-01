@@ -97,6 +97,13 @@ class TraceSnapshot:
         ov_handle = base_overlay._handle if isinstance(base_overlay, OverlayMap) else base_overlay
         return cls(_native.TraceSnapshot.from_emulation(project._handle, emu, ov_handle))
 
+    @classmethod
+    def from_ttd(cls, ttd_snap: Any) -> "TraceSnapshot":
+        """Build a `TraceSnapshot` from a materialized `TtdStateSnapshot` (or `TraceSnapshot`)."""
+        if isinstance(ttd_snap, TraceSnapshot):
+            return ttd_snap.clone()
+        return cls(_native.TraceSnapshot.from_ttd(ttd_snap))
+
     def clone(self) -> "TraceSnapshot":
         """Return an independent deep copy of this snapshot."""
         return TraceSnapshot(self._handle.clone())
