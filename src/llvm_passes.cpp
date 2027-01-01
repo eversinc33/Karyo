@@ -3,6 +3,7 @@
 #include <karyo/llvm_passes.hpp>
 #include <karyo/smt_engine.hpp>
 
+#include <llvm/Config/llvm-config.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
@@ -61,6 +62,10 @@ std::string normalize_instcombine_tokens(const std::string& pipeline) {
       const std::string_view tok(pipeline.data() + i, j - i);
       if (tok == "instcombine") {
         out.append("instcombine<max-iterations=8;no-verify-fixpoint>");
+#if LLVM_VERSION_MAJOR >= 23
+      } else if (tok == "default<Oz>" || tok == "default<Os>") {
+        out.append("default<O2>");
+#endif
       } else {
         out.append(tok);
       }

@@ -3,6 +3,7 @@
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/types.hpp>
 
 #include <llvm/ADT/DenseMap.h>
@@ -340,8 +341,9 @@ bool alloca_has_lifetime_intrinsics(const llvm::AllocaInst* ai) {
     for (const llvm::Instruction& I : BB) {
       const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(&I);
       if (!ii || !ii->isLifetimeStartOrEnd()) continue;
-      if (ii->arg_size() < 2) return true;
-      const llvm::Value* base = ii->getArgOperand(1)->stripPointerCastsAndAliases();
+      const llvm::Value* lptr = llvm_compat::lifetime_ptr_arg(ii);
+      if (!lptr) return true;
+      const llvm::Value* base = lptr->stripPointerCastsAndAliases();
       const auto* other_ai = llvm::dyn_cast<llvm::AllocaInst>(base);
       if (!other_ai || other_ai == ai) return true;
     }

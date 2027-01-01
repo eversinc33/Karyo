@@ -3,6 +3,7 @@
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
+#include <karyo/llvm_compat.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
 #include <karyo/smt_engine.hpp>
@@ -235,7 +236,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
     env[F.getArg(0)] = llvm::APInt(ptr_bits, kStateBase);
     for (size_t i = 0; i < rnames.size(); ++i) {
       uint64_t v = inputs.contains(rnames[i]) ? inputs.at(rnames[i]) : 0;
-      write_le(local_mem, kStateBase + i * ptr_bytes, llvm::APInt(ptr_bits, v));
+      write_le(local_mem, kStateBase + i * ptr_bytes, llvm_compat::apint_trunc_u64(ptr_bits, v));
     }
   } else {
     std::unordered_set<std::string> used_arg_keys;
@@ -246,7 +247,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
       unsigned bw = arg->getType()->isIntegerTy() ? arg->getType()->getIntegerBitWidth() : ptr_bits;
       std::string key = resolve_unique_arg_key(arg, i, arg_keys, used_arg_keys);
       uint64_t v = inputs.contains(key) ? inputs.at(key) : 0;
-      env[arg] = llvm::APInt(bw, v, /*isSigned=*/false, /*implicitTrunc=*/true);
+      env[arg] = llvm_compat::apint_trunc_u64(bw, v);
     }
   }
 
@@ -997,10 +998,10 @@ std::vector<ConcreteTermEnv> make_concrete_term_samples(const std::vector<bitwuz
 
   auto make_rand_apint = [&](unsigned bw) -> llvm::APInt {
     if (bw <= 64) {
-      return llvm::APInt(bw, next_u64(), /*isSigned=*/false, /*implicitTrunc=*/true);
+      return llvm_compat::apint_trunc_u64(bw, next_u64());
     }
     llvm::APInt lo(64, next_u64());
-    llvm::APInt hi(bw - 64, next_u64(), /*isSigned=*/false, /*implicitTrunc=*/true);
+    llvm::APInt hi = llvm_compat::apint_trunc_u64(bw - 64, next_u64());
     return hi.concat(lo);
   };
 
@@ -1017,7 +1018,7 @@ std::vector<ConcreteTermEnv> make_concrete_term_samples(const std::vector<bitwuz
       case 4:
         return llvm::APInt::getSignedMaxValue(bw);
       default:
-        return llvm::APInt(bw, 2, /*isSigned=*/false, /*implicitTrunc=*/true);
+        return llvm_compat::apint_trunc_u64(bw, 2);
     }
   };
 
@@ -1055,14 +1056,14 @@ std::vector<ConcreteTermEnv> make_concrete_term_samples(const std::vector<bitwuz
       if (s <= 4) {
         val = make_boundary_apint(bw, s);
       } else if (s == 5) {
-        val = llvm::APInt(bw, static_cast<uint64_t>(j + 2), /*isSigned=*/false, /*implicitTrunc=*/true);
+        val = llvm_compat::apint_trunc_u64(bw, static_cast<uint64_t>(j + 2));
       } else if (s == 6) {
-        val = llvm::APInt(bw, static_cast<uint64_t>(leaves.size() + 2 - j), /*isSigned=*/false, /*implicitTrunc=*/true);
+        val = llvm_compat::apint_trunc_u64(bw, static_cast<uint64_t>(leaves.size() + 2 - j));
       } else if (s == 7) {
-        val = -llvm::APInt(bw, static_cast<uint64_t>(j + 2), /*isSigned=*/false, /*implicitTrunc=*/true);
+        val = -llvm_compat::apint_trunc_u64(bw, static_cast<uint64_t>(j + 2));
       } else if (s < 12) {
         const uint64_t mask = (s < 10) ? 0xFu : 0xFFu;
-        val = llvm::APInt(bw, next_u64() & mask, /*isSigned=*/false, /*implicitTrunc=*/true);
+        val = llvm_compat::apint_trunc_u64(bw, next_u64() & mask);
       } else if (s < 16) {
         const uint64_t r = next_u64();
         if ((r & 3u) == 0) {

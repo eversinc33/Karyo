@@ -3180,7 +3180,7 @@ exit:
 #else
     EXPECT_NE(out_ir.find("ret i32 101"), std::string::npos) << out_ir;
 #endif
-    EXPECT_EQ(out_ir.find("ret i32 102"), std::string::npos) << out_ir;
+    EXPECT_EQ(out_ir.find("102"), std::string::npos) << out_ir;
   }
 
   // (b) Normal nested-loop br/switch dispatcher where a secondary PHI saves %v across loop iteration.
@@ -18403,6 +18403,98 @@ entry:
     EXPECT_EQ(out.find("getelementptr inbounds i8, ptr %karyo_cstack_frame, i64"), std::string::npos) << out;
     EXPECT_EQ(out.find("getelementptr inbounds i8, ptr %karyo_cstack_priv, i64"), std::string::npos) << out;
   }
+
+  // 7. Regression: intermediate dynamic GEP chains stepping outside compacted `[esc_lo, esc_hi]`
+  //    (with delta == 0 negative offset, delta > 0 overshoot, or via `select`) must drop `inbounds`/nowrap
+  //    on themselves and all reachable descendant GEPs instead of producing poison/UB.
+  {
+    // (a) delta == 0 with negative dynamic offset: `%base` at 96, `%dg = gep inbounds %base, %neg` in [80, 96],
+    //     `%leaf = gep inbounds %dg, 16` in [96, 112], plus private slot at 0 so compaction shrinks `esc_lo` to 96.
+    const std::string ir_neg = R"(
+define i32 @compact_dyn_gep_neg_delta0(i64 %idx, i32 %v) {
+entry:
+  %karyo_cstack = alloca [256 x i8], align 16
+  %priv = getelementptr inbounds i8, ptr %karyo_cstack, i64 0
+  store i32 %v, ptr %priv, align 4
+  %clamped = and i64 %idx, 15
+  %neg = sub nsw i64 0, %clamped
+  %base = getelementptr inbounds i8, ptr %karyo_cstack, i64 96
+  %dg = getelementptr inbounds i8, ptr %base, i64 %neg
+  %leaf = getelementptr inbounds i8, ptr %dg, i64 16
+  store i32 77, ptr %leaf, align 4
+  %ld = load i32, ptr %leaf, align 4
+  %pv = load i32, ptr %priv, align 4
+  %sum = add i32 %ld, %pv
+  ret i32 %sum
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(lm->compact_stack_frame(), 1u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    auto* fn = lm->module().getFunction("compact_dyn_gep_neg_delta0");
+    ASSERT_NE(fn, nullptr);
+    for (const llvm::BasicBlock& bb : *fn) {
+      for (const llvm::Instruction& inst : bb) {
+        if (const auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&inst)) {
+          if (gep->getName().starts_with("dg") || gep->getName().starts_with("leaf")) {
+            EXPECT_FALSE(gep->isInBounds()) << lm->to_ir_string();
+            EXPECT_FALSE(gep->hasNoUnsignedWrap()) << lm->to_ir_string();
+            EXPECT_FALSE(gep->hasNoUnsignedSignedWrap()) << lm->to_ir_string();
+          }
+        }
+      }
+    }
+  }
+  {
+    // (b) delta > 0 overshoot above `esc_hi` (when `stack_top` bounds `esc_hi`), plus `select` carrying
+    //     an OOB-derived pointer to a `nuw inbounds` child GEP.
+    const std::string ir_hi = R"(
+define i32 @compact_dyn_gep_overshoot_and_select(i1 %cond, i64 %idx, i32 %v) {
+entry:
+  %karyo_cstack = alloca [256 x i8], align 16
+  %priv = getelementptr inbounds i8, ptr %karyo_cstack, i64 0
+  store i32 %v, ptr %priv, align 4
+  %clamped = and i64 %idx, 15
+  %off = add nuw nsw i64 %clamped, 32
+  %base = getelementptr inbounds i8, ptr %karyo_cstack, i64 128
+  %dg = getelementptr inbounds i8, ptr %base, i64 %off
+  %mid = getelementptr inbounds i8, ptr %dg, i64 -64
+  %alt = getelementptr inbounds i8, ptr %karyo_cstack, i64 112
+  %sel = select i1 %cond, ptr %mid, ptr %alt
+  %leaf = getelementptr inbounds nuw i8, ptr %sel, i64 4
+  store i32 88, ptr %leaf, align 4
+  %ld = load i32, ptr %leaf, align 4
+  %pv = load i32, ptr %priv, align 4
+  %sum = add i32 %ld, %pv
+  ret i32 %sum
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_hi, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    auto* fn = lm->module().getFunction("compact_dyn_gep_overshoot_and_select");
+    ASSERT_NE(fn, nullptr);
+    karyo::passes::StackCompactionOptions copts;
+    copts.arena_base = 0x10000ULL;
+    copts.stack_top = 0x10090ULL;  // stack_top_off = 144 < dg.range [160, 175]
+    auto cres = karyo::passes::compact_stack_frame_in_func(*fn, karyo::Arch::X86_64, copts);
+    EXPECT_TRUE(cres.changed);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    for (const llvm::BasicBlock& bb : *fn) {
+      for (const llvm::Instruction& inst : bb) {
+        if (const auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&inst)) {
+          if (gep->getName().starts_with("dg") || gep->getName().starts_with("mid") ||
+              gep->getName().starts_with("leaf")) {
+            EXPECT_FALSE(gep->isInBounds()) << lm->to_ir_string();
+            EXPECT_FALSE(gep->hasNoUnsignedWrap()) << lm->to_ir_string();
+            EXPECT_FALSE(gep->hasNoUnsignedSignedWrap()) << lm->to_ir_string();
+          }
+        }
+      }
+    }
+  }
 }
 
 TEST(Phase2PassesTest, ReplaceSymbolAddrIatArityAndCCNormalization) {
@@ -19928,8 +20020,8 @@ dom_block:
 
   // 2. Lifetime intrinsics reaching an alloca through `freeze` or `inttoptr(ptrtoint)` must fail
   //    closed and force the guarded diamond CFG split instead of the zero-CFG-split fast path.
-  //    LLVM 21+ requires lifetime intrinsics to take an alloca directly and drops non-alloca calls on parse.
-#if LLVM_VERSION_MAJOR < 21
+  //    LLVM 22+ requires lifetime intrinsics to take an alloca directly (1-arg form).
+#if LLVM_VERSION_MAJOR < 22
   {
     const std::string ir = R"(
 declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
@@ -19966,6 +20058,51 @@ entry:
     EXPECT_EQ(fn->size(), 5u) << mod->to_ir_string();
   }
 #endif
+
+  // 2b. Direct alloca lifetime intrinsics must mark only the targeted alloca (both 2-arg and 1-arg LLVM 22+ forms),
+  //     never poisoning unrelated sibling allocas in the same function.
+  {
+    const std::string ir =
+#if LLVM_VERSION_MAJOR >= 22
+        R"(
+declare void @llvm.lifetime.end.p0(ptr)
+define void @direct_lifetime_isolation() {
+entry:
+  %stk_dead = alloca [16 x i8], align 8
+  %stk_clean = alloca [16 x i8], align 8
+  call void @llvm.lifetime.end.p0(ptr %stk_dead)
+  ret void
+}
+)";
+#else
+        R"(
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
+define void @direct_lifetime_isolation() {
+entry:
+  %stk_dead = alloca [16 x i8], align 8
+  %stk_clean = alloca [16 x i8], align 8
+  call void @llvm.lifetime.end.p0(i64 16, ptr %stk_dead)
+  ret void
+}
+)";
+#endif
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    auto* fn = mod->module().getFunction("direct_lifetime_isolation");
+    ASSERT_NE(fn, nullptr);
+    const llvm::AllocaInst* ai_dead = nullptr;
+    const llvm::AllocaInst* ai_clean = nullptr;
+    for (const llvm::Instruction& inst : fn->getEntryBlock()) {
+      if (const auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&inst)) {
+        if (ai->getName() == "stk_dead") ai_dead = ai;
+        if (ai->getName() == "stk_clean") ai_clean = ai;
+      }
+    }
+    ASSERT_NE(ai_dead, nullptr);
+    ASSERT_NE(ai_clean, nullptr);
+    EXPECT_TRUE(karyo::ir::alloca_has_lifetime_intrinsics(ai_dead));
+    EXPECT_FALSE(karyo::ir::alloca_has_lifetime_intrinsics(ai_clean));
+  }
 
   // 3. 2-const multi-use `undef` guard + cross-block hoisted-select loop-sinking `undef` guard.
   {
